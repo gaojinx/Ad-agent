@@ -67,6 +67,25 @@ def resolve_date_range_detail(
         except ValueError:
             pass
 
+    # 不带年份的月/日：12/7、12-7、12月7日（多个日期视为区间，如 12/1-12/7）
+    day_matches = re.findall(
+        r"(?<!\d)(\d{1,2})\s*[/\-月]\s*(\d{1,2})\s*[日号]?(?!\d)", text
+    )
+    if day_matches:
+        parsed: list[date] = []
+        for month_text, day_text in day_matches:
+            month, day = int(month_text), int(day_text)
+            if not (1 <= month <= 12 and 1 <= day <= 31):
+                continue
+            # 未来月份视为上一年，避免 1 月问 11 月时算到今年
+            year = base.year if month <= base.month else base.year - 1
+            try:
+                parsed.append(date(year, month, day))
+            except ValueError:
+                continue
+        if parsed:
+            return min(parsed), max(parsed), True
+
     # 多日组合：以数据最新日作为“今天”，避免只取到今天
     if ("今天" in text) and ("昨天" in text or "昨日" in text):
         return base - timedelta(days=1), base, True
@@ -149,6 +168,12 @@ def find_time_expression(text: str) -> str | None:
     match = re.search(r"\d{4}\s*[-/年]\s*\d{1,2}\s*月?", t)
     if match:
         return match.group(0)
+    # 12/7、12-7、12月7日；多个日期返回整段，保留区间语义
+    day_matches = list(
+        re.finditer(r"(?<!\d)\d{1,2}\s*[/\-月]\s*\d{1,2}\s*[日号]?(?!\d)", t)
+    )
+    if day_matches:
+        return t[day_matches[0].start(): day_matches[-1].end()]
     if ("今天" in t) and ("昨天" in t or "昨日" in t):
         return "昨天和今天"
     for word in (

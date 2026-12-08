@@ -6,6 +6,7 @@ import { Close, Document, Loading, Paperclip, Picture, Top } from '@element-plus
 import { ElMessage } from 'element-plus'
 
 import type { AttachmentKind, AttachmentMeta } from '@/api/types'
+import { useHealthStore } from '@/stores/health'
 
 const props = defineProps<{
   loading: boolean
@@ -24,6 +25,7 @@ const attachments = ref<AttachmentMeta[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
 const inputRef = ref<{ focus: () => void } | null>(null)
 const dragging = ref(false)
+const healthStore = useHealthStore()
 
 function focusInput(): void {
   void nextTick(() => inputRef.value?.focus())
@@ -78,6 +80,13 @@ function addFiles(files: Iterable<File>): void {
     const kind = kindOf(file)
     if (!kind) {
       ElMessage.warning(`不支持的文件类型：${file.name}`)
+      continue
+    }
+    // 视觉模型未配置时图片必然解析失败，发送前就拦下并给出去处
+    if (kind === 'image' && healthStore.loaded && !healthStore.visionReady) {
+      ElMessage.warning(
+        `未配置视觉模型，暂不能解析图片（${file.name}）；可在「设置 → AI 模型」配置后重试`,
+      )
       continue
     }
     if (file.size > MAX_SIZE) {
@@ -170,7 +179,7 @@ function onKeydown(event: KeyboardEvent): void {
       ref="inputRef"
       v-model="text"
       type="textarea"
-      :autosize="{ minRows: 2, maxRows: 8 }"
+      :autosize="{ minRows: 3, maxRows: 10 }"
       maxlength="500"
       resize="none"
       placeholder="用一句话问投放数据，也可以粘贴或拖入图片 / 文档"

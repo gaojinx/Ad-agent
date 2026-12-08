@@ -100,6 +100,27 @@ def test_absolute_date_and_month():
     )
 
 
+def test_month_day_without_year():
+    base = date(2026, 12, 8)
+    for question in ("重新把数据发我12/7的数据", "12-7 的消耗", "12月7日消耗"):
+        assert resolve_date_range(question, base) == (
+            date(2026, 12, 7),
+            date(2026, 12, 7),
+        ), question
+
+
+def test_month_day_range_and_cross_year():
+    assert resolve_date_range("12/1-12/7的消耗", date(2026, 12, 8)) == (
+        date(2026, 12, 1),
+        date(2026, 12, 7),
+    )
+    # 1 月问 11/20，应回到上一年
+    assert resolve_date_range("11/20 的消耗", date(2026, 1, 5)) == (
+        date(2025, 11, 20),
+        date(2025, 11, 20),
+    )
+
+
 def test_yesterday_and_today_combined():
     # 以数据最新日作为“今天”，组合表达应返回两天而不是只取今天
     assert resolve_date_range("昨天和今天的消耗对比", date(2026, 12, 9)) == (
