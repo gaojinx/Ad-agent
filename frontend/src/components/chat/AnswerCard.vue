@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { ArrowDown, CopyDocument, Loading, RefreshRight, VideoPlay } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
+import { useChatStore } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import type { ChatMessage } from '@/stores/chat'
 
@@ -134,7 +135,7 @@ const execMeta = computed(() => {
 })
 
 const speaking = ref(false)
-const feedback = ref<'up' | 'down' | null>(null)
+const chatStore = useChatStore()
 
 /** 工作中已用秒数：pending 期间每秒刷新 */
 const elapsed = ref(0)
@@ -192,9 +193,35 @@ function toggleSpeak(): void {
   speaking.value = true
 }
 
-function setFeedback(value: 'up' | 'down'): void {
-  feedback.value = feedback.value === value ? null : value
-  if (feedback.value) ElMessage.success('感谢反馈')
+/** 反馈随消息持久化；点踩时可选填原因，便于后续优化问题模板 */
+async function setFeedback(value: 'up' | 'down'): Promise<void> {
+  const current = props.message.feedback ?? null
+  if (current === value) {
+    chatStore.setMessageFeedback(props.message.id, null)
+    return
+  }
+  if (value === 'down') {
+    let reason = ''
+    try {
+      const { value: input } = await ElMessageBox.prompt(
+        '哪里不满意？（选填，如：数据不对 / 答非所问 / SQL 有误）',
+        '反馈原因',
+        {
+          confirmButtonText: '提交',
+          cancelButtonText: '取消',
+          inputPlaceholder: '选填，直接提交也可以',
+        },
+      )
+      reason = input?.trim() ?? ''
+    } catch {
+      return // 取消弹窗视为放弃本次反馈
+    }
+    chatStore.setMessageFeedback(props.message.id, 'down', reason || undefined)
+    ElMessage.success('感谢反馈，会用来改进回答')
+    return
+  }
+  chatStore.setMessageFeedback(props.message.id, 'up')
+  ElMessage.success('感谢反馈')
 }
 
 onBeforeUnmount(() => {
@@ -338,7 +365,7 @@ const intentLabel = computed(() => {
 
         <PeriodChanges v-if="periodChanges.length" :items="periodChanges" />
 
-        <AnomalyList :anomalies="anomalies" />
+        <AnomalyList :anomalies="anomalies" @ask="emit('ask', $event)" />
 
         <p v-if="truncated" class="truncated-note">
           结果已按最大行数截断，仅展示前 {{ rows.length }} 行；完整数据请缩小时间范围或加过滤条件。
@@ -350,6 +377,7 @@ const intentLabel = computed(() => {
           :column-meta="columnMeta"
           :rows="rows"
           :filename="filename"
+          @ask="emit('ask', $event)"
         />
 
         <div v-if="(view?.sql && sqlValid) || trace.length" class="detail-links">
@@ -422,14 +450,19 @@ const intentLabel = computed(() => {
           </el-button>
         </el-tooltip>
         <el-tooltip content="有用" placement="top" :show-after="150" :hide-after="0">
-          <el-button text class="tool-btn" :class="{ active: feedback === 'up' }" aria-label="回答有用" @click="setFeedback('up')">
+          <el-button text class="tool-btn" :class="{ active: message.feedback === 'up' }" aria-label="回答有用" @click="setFeedback('up')">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
               <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
             </svg>
           </el-button>
         </el-tooltip>
-        <el-tooltip content="没用" placement="top" :show-after="150" :hide-after="0">
-          <el-button text class="tool-btn" :class="{ active: feedback === 'down' }" aria-label="回答没用" @click="setFeedback('down')">
+        <el-tooltip
+          :content="message.feedback === 'down' && message.feedbackReason ? `已记录：${message.feedbackReason}` : '没用'"
+          placement="top"
+          :show-after="150"
+          :hide-after="0"
+        >
+          <el-button text class="tool-btn" :class="{ active: message.feedback === 'down' }" aria-label="回答没用" @click="setFeedback('down')">
             <svg class="thumb-down" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
               <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
             </svg>

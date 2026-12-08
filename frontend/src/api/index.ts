@@ -54,6 +54,7 @@ interface MockSettings {
   llm_api_key: string
   llm_models: ModelProfile[]
   llm_active_model: string
+  vision_model: string
   sql_timeout_sec: number
   sql_max_rows: number
   mysql_host: string
@@ -76,6 +77,7 @@ const DEFAULT_MOCK_SETTINGS: MockSettings = {
     },
   ],
   llm_active_model: 'LongCat-2.5',
+  vision_model: '',
   sql_timeout_sec: 10,
   sql_max_rows: 500,
   mysql_host: '127.0.0.1',
