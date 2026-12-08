@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from app.config import BASE_DIR, get_settings, update_runtime_settings
+from app.core.meta_store import load_metrics_config
 from app.skills.base import Skill
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,18 @@ def _disabled_names() -> set[str]:
         return set()
 
 
+@lru_cache(maxsize=1)
+def _metric_words() -> frozenset[str]:
+    """指标口径里出现过的词（key/中文名/别名），用于识别“只堆指标”的自动技能。"""
+    words: set[str] = set()
+    for key, meta in load_metrics_config().items():
+        words.add(str(key).lower())
+        words.add(str(meta.get("display_name", "")).lower())
+        for alias in meta.get("aliases") or []:
+            words.add(str(alias).lower())
+    return frozenset(word for word in words if word)
+
+
 def select_skill(question: str) -> Skill | None:
     """返回得分最高的技能；无命中返回 None。"""
     text = (question or "").strip()
@@ -103,10 +116,14 @@ def select_skill(question: str) -> Skill | None:
         return None
 
     disabled = _disabled_names()
+    metric_words = _metric_words()
     best: Skill | None = None
     best_score = 0
     for skill in load_skills():
         if skill.name in disabled:
+            continue
+        # 自动学习技能必须有维度/指标以外的意图词，否则不参与路由
+        if skill.auto and not skill.has_specific_keyword(metric_words):
             continue
         score = skill.score(text)
         if score <= 0:

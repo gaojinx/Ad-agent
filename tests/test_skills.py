@@ -2,8 +2,20 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from app.core import nodes
 from app.skills import list_skills, reload_skills, select_skill
+
+
+@pytest.fixture
+def auto_skills(monkeypatch):
+    """临时加载自动学习技能，用于验证路由边界。"""
+    monkeypatch.setenv("SKILL_LOAD_AUTO", "1")
+    reload_skills()
+    yield
+    monkeypatch.setenv("SKILL_LOAD_AUTO", "0")
+    reload_skills()
 
 
 def test_builtin_skills_loaded():
@@ -29,6 +41,25 @@ def test_select_daily_report_skill():
 
 def test_no_skill_for_plain_question():
     assert select_skill("上周各计划的消耗和线索成本") is None
+
+
+def test_dimension_phrase_not_routed_to_auto_skill(auto_skills):
+    """只有维度短语/指标词的问题不应命中自动技能。"""
+    assert select_skill("最近7天各渠道的平均点击率") is None
+    assert select_skill("最近7天各创意的消耗和线索成本") is None
+
+
+def test_anomaly_skill_beats_auto_metric_skill(auto_skills):
+    """“线索成本异常”“投产比异常”必须落到异常诊断，而不是指标解读技能。"""
+    for question in ("最近7天有没有线索成本异常的计划", "最近7天有没有投产比异常的计划"):
+        skill = select_skill(question)
+        assert skill is not None and skill.name == "anomaly_diagnosis"
+
+
+def test_auto_skill_routes_with_specific_intent(auto_skills):
+    """带明确意图词（最差/排名）的自动技能仍应正常命中。"""
+    skill = select_skill("上周投产比最差的三个计划")
+    assert skill is not None and skill.name == "plan_roi_rank"
 
 
 def test_gen_sql_records_skill_without_llm(monkeypatch):
