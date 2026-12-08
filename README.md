@@ -271,6 +271,28 @@ schtasks /Create /TN "AdAgent日报" /SC DAILY /ST 09:00 ^
 
 日期语义沿用 `time_range`：以 `MAX(stat_date)` 为基准，适配 ETL T+1。
 
+## 上下文管理
+
+多轮对话由 `app/core/context.py` 统一管理（`session_id` 即前端会话 id），四项能力：
+
+1. **槽位继承与追问改写**：从问句抽取渠道/时间/指标/维度/阈值槽位；"那快手呢""换成最近30天"会在上一轮问题上做槽位替换，改写成独立完整问题再进链路（改写句存入 `chat_turn.rewritten`，可链式叠加）。复杂追问落回"结构化上下文提示"模式，不改写、不猜。所有时间/维度正则解析仍以本轮原句为准，不受改写影响。
+2. **历史消息注入**：gen_sql / gen_report / 附件问答调用 LLM 时携带最近 `CONTEXT_HISTORY_TURNS` 轮 user/assistant 消息（默认 3 轮，字符预算 `CONTEXT_HISTORY_CHARS` 内从旧到新裁剪）。
+3. **MySQL 持久化**：`chat_session` / `chat_turn` 两表，内存 L1 + 数据库 L2 读穿透——服务重启或换 worker 后追问仍能正确解析。会话写入是应用自身的参数化 INSERT（RW 账号），LLM 生成的 SQL 仍只走只读账号，安全边界不变。
+4. **长会话摘要**：超过 `CONTEXT_SUMMARY_TURNS`（默认 12）轮后，后台线程把老化轮次 LLM 压缩为 ≤600 字符背景段注入提示词（每积累 4 轮触发一次，失败自动重试）。
+
+相关接口：`GET /sessions`（会话列表）、`GET /sessions/{id}/turns`（轮次记录）；前端"数据管理"页可从服务端恢复本会话最近 50 轮（本地 localStorage 每会话仅保留 20 条）。
+
+```dotenv
+# .env 可调参数（均有默认值）
+CONTEXT_ENABLED=true
+CONTEXT_HISTORY_TURNS=3
+CONTEXT_HISTORY_CHARS=4000
+CONTEXT_SUMMARY_TURNS=12
+CONTEXT_MEMORY_TURNS=12
+```
+
+升级存量库：重跑 `python scripts/init_db.py`（DDL 为 `CREATE TABLE IF NOT EXISTS`，幂等）。多 worker 部署时内存 L1 各 worker 独立、以数据库为准，存在最长一个内存 TTL（1 小时）内的陈旧窗口；会话通常单人串行，实际影响可忽略。
+
 ## 评估
 
 ```bash
