@@ -21,6 +21,8 @@
 - 多模型配置与切换（统一在设置页维护，主页面不展示模型信息）
 - 定时任务：按天/工作日自动生成投放日报，可立即执行并查看上次报告
 - 上传 CSV/Excel/PDF/Word/图片，解析后参与问答
+- 技能库：内置异常诊断 / 渠道对比 / 日报模板，成功问答可自动沉淀新技能，页面支持启停、删除与恢复
+- 页面化操作：数据看板、评估报告、定时任务、技能与回收站，以及模型 / 数据源 / 外观 / 数据管理设置
 - SSE 流式返回节点进度
 
 不支持：归因分析、自动调价/改预算、跨库查询、写操作。
@@ -50,6 +52,18 @@
    ▼
 [trace_log] JSONL 追踪，可选上报 Langfuse，返回结构化响应
 ```
+
+## 技能库
+
+一个技能就是一份 `app/skills/library/<name>/SKILL.md`：front matter 声明 `name / title / keywords / priority / auto`，正文写这类问题该怎么取数、怎么组织结论。技能**不执行 SQL**，只在 `gen_sql` 阶段把指引注入提示词，最终仍要经过 SQL 校验和只读账号，安全边界不变。
+
+- **路由**：按问句命中关键词计分，词越长权重越高；`计划 / 渠道 / 消耗 / 线索` 这类维度通用词单独命中不计分，避免普通聚合问题误命中技能；同分时 `priority` 高者优先。
+- **内置技能**：异常诊断、渠道对比、日报/周期汇报。
+- **自动学习**：一次问答成功（LLM 可用、SQL 有效且有结果、未命中已有技能）后，后台线程让 LLM 判断是否值得沉淀；限频 300 秒、上限 20 个、按名称与关键词去重，生成 `auto: true` 的技能。学习失败不影响本次回答。
+- **管理**：`/skills` 页面可查看指引、启用/停用、删除；删除进回收站保留 30 天，可恢复或彻底删除。修改 SKILL.md 后点“重新加载”或调用 `POST /skills/reload`，无需重启。
+- **开关**：`SKILL_AUTOLEARN=0` 关闭自动学习，`SKILL_LOAD_AUTO=0` 不加载自动生成的技能。评估脚本目前只关闭自动学习（`EVAL_MODE`），不会自动排除已沉淀的 `auto` 技能；需要固定基线时显式设置 `SKILL_LOAD_AUTO=0`。
+
+自动学习会写入 `app/skills/library`，要求运行环境可写；多 worker 或多副本部署建议关闭自动学习，或把技能目录换成共享存储。
 
 ## 快速开始
 
@@ -209,9 +223,18 @@ curl -X POST http://127.0.0.1:8000/chat \
 | `GET /metrics` | 指标口径与表结构 |
 | `GET /dashboard/summary` | 数据看板聚合（KPI、趋势、渠道、计划、异常） |
 | `GET /eval/summary` | 评估报告与最新 `eval_run` 记录 |
+| `GET /skills` | 技能列表（标题、关键词、优先级、启停状态、指引正文） |
+| `PUT /skills/{name}` | 启用 / 停用技能（需 `SETTINGS_TOKEN`） |
+| `DELETE /skills/{name}` | 删除技能并移入回收站，保留 30 天 |
+| `POST /skills/reload` | 重新扫描 `app/skills/library`，无需重启 |
+| `GET /skills/trash`、`POST /skills/trash/{name}/restore` | 技能回收站列表 / 恢复 |
+| `DELETE /skills/trash/{name}`、`DELETE /skills/trash` | 彻底删除单个 / 清空回收站 |
 | `GET/PUT /settings` | 运行时配置（需 `SETTINGS_TOKEN`） |
+| `POST /settings/test`、`POST /settings/test-db` | 测试模型 / 数据库连通性（需 `SETTINGS_TOKEN`） |
 | `GET/POST /tasks` | 定时任务列表 / 创建（需 `SETTINGS_TOKEN`） |
-| `PUT/DELETE /tasks/{id}` | 更新 / 删除定时任务 |
+| `PUT/DELETE /tasks/{id}` | 更新 / 删除定时任务（删除进回收站保留 30 天） |
+| `GET /tasks/trash`、`POST /tasks/trash/{id}/restore` | 任务回收站 / 恢复任务 |
+| `DELETE /tasks/trash/{id}`、`DELETE /tasks/trash` | 彻底删除 / 清空任务回收站 |
 | `POST /tasks/{id}/run` | 立即执行任务并返回最新报告 |
 | `GET /docs` | OpenAPI 文档 |
 
@@ -345,11 +368,18 @@ app/
     session.py      轻量多轮上下文
   main.py           FastAPI 接口
   cli.py            命令行入口
+  skills/
+    base.py         技能定义与关键词打分
+    registry.py     扫描 SKILL.md、启停、回收站
+    learner.py      从成功对话自动沉淀技能
+    library/        技能库（<name>/SKILL.md）
+  prompts/          gen_sql / gen_report / 技能学习等提示词
 scripts/
   init_db.py        建库建表
   gen_data.py       生成模拟数据
   build_meta.py     口径入库
   run_eval.py       Golden Set 评估
+  daily_report.py   日报生成与企业微信推送
   etl_demo.py       staging 去重演示
 deploy/
   docker-compose.yml
@@ -374,6 +404,9 @@ tests/
 - Langfuse 未配置时只写本地 JSONL；启用后上报失败也会自动降级。
 - 环比仅在 SQL 含明确日期区间且结果有 plan_id/channel/creative_id 维度时生效；`CURDATE()` 等动态 SQL 会跳过。
 - 异常识别基于阈值与口径规则，规则外的语义异常需要 LLM 二次判断（当前未默认开启）；异常问句缺指标列时会用确定性模板补查兜底。
+- 技能自动学习直接写 `app/skills/library`，只适合单进程、可写文件系统；多 worker 或只读镜像部署需关闭 `SKILL_AUTOLEARN`，或把技能目录换成共享存储。
+- 自动生成的技能来自演示提问（当前库内有 2 个），会参与关键词路由；追求可复现评估时可设置 `SKILL_LOAD_AUTO=0` 只加载内置技能。
+- 技能只影响提示词与取数角度，不绕过 SQL 校验；命中不准时可在「技能」页停用，立即对后续请求生效。
 - Docker 编排文件已包含 MySQL、agent、frontend，但当前开发机没有 Docker，未做容器实跑验证；首次启动 embedding 模型需联网下载，离线场景可加 `--no-embed` 或挂载模型缓存。
 
 ## 合规声明
