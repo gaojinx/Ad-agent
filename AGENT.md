@@ -1,6 +1,6 @@
 # AGENT.md · 协作状态与操作日志
 
-> 最后更新：2026-12-08 16:26
+> 最后更新：2026-12-08 16:29
 > 维护约定：每次改动先更新本文件的「操作日志」与「验证状态」，再提交；提交后把哈希补进对应行。只记录事实，不写计划性空话。
 
 ## 1. 项目速览
@@ -12,7 +12,7 @@
 
 ## 2. 当前状态
 
-- 分支：`main`，领先 `origin/main` 6 个提交（含本次）。
+- 分支：`main`，尚未 push；本地领先提交见 `git log --oneline origin/main..HEAD`。
 - 工作区：外部会话正在实现「上下文管理」（`app/core/context.py`、`graph.py`、`nodes.py`、`session.py` 删除、`test_context.py` 等，未提交）。本 Agent **不触碰**这批文件，避免与外部会话互相覆盖。
 - 质量门禁：`pytest` 165 passed；`ruff check app/skills tests/test_skills.py` 通过；`vue-tsc` 上一轮通过。
 - 数据库：MySQL 3306 在线；后端 8000 / 前端 8501 当前未启动。
@@ -24,7 +24,8 @@
 | --- | --- | --- | --- | --- |
 | 2026-12-08 15:2x | 读取项目、梳理进度与风险（未改代码） | — | 130 tests / ruff / vue-tsc 通过 | — |
 | 2026-12-08 16:14 | 补技能库文档：能力边界、技能章节、API 表、目录结构、已知限制、`SKILL_*` 开关 | `README.md`、`.env.example` | 文档改动，无代码影响 | `6211c8b` |
-| 2026-12-08 16:26 | 修复技能路由误命中：维度短语不计分；异常词加权；自动技能必须有意图词 | `app/skills/base.py`、`app/skills/registry.py`、`tests/test_skills.py`、`AGENT.md` | 165 tests 通过；ruff 通过；30 条评估问句路由复核 | 本次提交（见 `git log -1`） |
+| 2026-12-08 16:26 | 修复技能路由误命中：维度短语不计分；异常词加权；自动技能必须有意图词 | `app/skills/base.py`、`app/skills/registry.py`、`tests/test_skills.py`、`AGENT.md` | 165 tests 通过；ruff 通过；30 条评估问句路由复核 | `f77a455` |
+| 2026-12-08 16:29 | 回填提交哈希与最终验证结果 | `AGENT.md` | — | 本次文档提交（见 `git log -1`） |
 
 ## 4. 技能路由规则（本次落地）
 
