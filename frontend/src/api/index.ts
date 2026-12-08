@@ -8,6 +8,7 @@ import type {
   ChatRequest,
   ChatResponse,
   DashboardSummary,
+  DbTestResult,
   EvalSummary,
   ExampleResponse,
   HealthResponse,
@@ -137,8 +138,8 @@ function mockSettingsPayload(): SettingsResponse {
     llm_configured: Boolean(settings.llm_api_key),
     llm_models: mockProfiles(settings),
     llm_active_model: settings.llm_active_model || settings.llm_model,
-    vision_model: '',
-    vision_configured: false,
+    vision_model: settings.vision_model,
+    vision_configured: Boolean(settings.vision_model && settings.llm_api_key),
     sql_timeout_sec: settings.sql_timeout_sec,
     sql_max_rows: settings.sql_max_rows,
     mysql_host: settings.mysql_host,
@@ -486,6 +487,7 @@ async function mockUpdateSettings(payload: SettingsUpdate): Promise<SettingsResp
     llm_timeout_sec: payload.llm_timeout_sec ?? current.llm_timeout_sec,
     llm_models: models,
     llm_active_model: active,
+    vision_model: payload.vision_model ?? current.vision_model,
     sql_timeout_sec: payload.sql_timeout_sec ?? current.sql_timeout_sec,
     sql_max_rows: payload.sql_max_rows ?? current.sql_max_rows,
     mysql_host: payload.mysql_host ?? current.mysql_host,
@@ -511,6 +513,11 @@ async function mockTestSettings(): Promise<SettingsTestResult> {
     return { ok: false, latency_ms: 0, model: settings.llm_model, error: '尚未配置 API Key' }
   }
   return { ok: true, latency_ms: 480, model: settings.llm_model, error: '' }
+}
+
+async function mockTestDb(): Promise<DbTestResult> {
+  await delay(300)
+  return { ok: true, latency_ms: 24, message: 'mock：数据库连接正常' }
 }
 
 /* ---------- 数据看板 mock ---------- */
@@ -1020,6 +1027,7 @@ export const getExamples = useMock ? mockGetExamples : realApi.getExamples
 export const getSettings = useMock ? mockGetSettings : realApi.getSettings
 export const updateSettings = useMock ? mockUpdateSettings : realApi.updateSettings
 export const testSettings = useMock ? mockTestSettings : realApi.testSettings
+export const testDbConnection = useMock ? mockTestDb : realApi.testDbConnection
 export const getDashboardSummary = useMock ? mockGetDashboardSummary : realApi.getDashboardSummary
 export const getEvalSummary = useMock ? mockGetEvalSummary : realApi.getEvalSummary
 export const getSkills = useMock ? mockGetSkills : realApi.getSkills
