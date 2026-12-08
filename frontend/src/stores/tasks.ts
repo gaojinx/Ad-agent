@@ -191,21 +191,30 @@ export const useTasksStore = defineStore('tasks', () => {
     }
   }
 
-  /** 立即执行，返回报告文本（供抽屉弹窗展示）。 */
-  async function run(task: ScheduledTask): Promise<{ ok: boolean; report: string; name: string }> {
+  /** 立即执行，返回报告文本与失败原因（供弹窗展示）。 */
+  async function run(
+    task: ScheduledTask,
+  ): Promise<{ ok: boolean; report: string; name: string; error: string }> {
     runningId.value = task.id
     try {
       const updated = await runTask(task.id)
       replace(updated)
       if (updated.last_status === 'success') {
         ElMessage.success('任务执行完成')
-        return { ok: true, report: updated.last_report || '任务已完成，但未返回报告内容。', name: task.name }
+        return {
+          ok: true,
+          report: updated.last_report || '任务已完成，但未返回报告内容。',
+          name: task.name,
+          error: '',
+        }
       }
-      ElMessage.error(updated.last_error || '任务执行失败')
-      return { ok: false, report: '', name: task.name }
+      const error = updated.last_error || '任务执行失败'
+      ElMessage.error(error)
+      return { ok: false, report: '', name: task.name, error }
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : '执行任务失败')
-      return { ok: false, report: '', name: task.name }
+      const message = error instanceof Error ? error.message : '执行任务失败'
+      ElMessage.error(message)
+      return { ok: false, report: '', name: task.name, error: message }
     } finally {
       runningId.value = ''
     }

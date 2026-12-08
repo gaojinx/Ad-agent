@@ -2,6 +2,7 @@
 import type { Anomaly } from '@/api/types'
 
 defineProps<{ anomalies: Anomaly[] }>()
+const emit = defineEmits<{ (event: 'ask', question: string): void }>()
 
 const CHANNEL_LABELS: Record<string, string> = {
   douyin: '抖音',
@@ -23,6 +24,16 @@ function formatValue(value: number, unit?: string): string {
   if (unit === '%') return `${(Number(value) * 100).toFixed(2)}%`
   return `${rounded}${unit}`
 }
+
+/** 点击异常项生成一个追查问题：阈值异常看走势，口径异常核对明细 */
+function followupQuestion(item: Anomaly): string {
+  const label = item.metric_label || item.metric
+  const object = objectLabel(item.object)
+  if (item.kind === 'consistency') {
+    return `近 7 天「${object}」的${label}明细，帮我核对一下口径`
+  }
+  return `近 7 天「${object}」的${label}走势怎么样`
+}
 </script>
 
 <template>
@@ -32,11 +43,28 @@ function formatValue(value: number, unit?: string): string {
       <el-tag v-if="anomalies.length" type="danger" size="small" effect="light">{{ anomalies.length }}</el-tag>
     </div>
 
-    <p v-if="!anomalies.length" class="muted">无</p>
+    <p v-if="!anomalies.length" class="muted">未发现指标异常</p>
 
     <div v-else class="anomaly-list">
-      <div v-for="(item, index) in anomalies" :key="`${item.metric}-${item.object}-${index}`" class="anomaly-item">
-        <el-tag :type="item.level === 'high' ? 'danger' : 'warning'" size="small" effect="dark">
+      <div
+        v-for="(item, index) in anomalies"
+        :key="`${item.metric}-${item.object}-${index}`"
+        class="anomaly-item"
+        role="button"
+        tabindex="0"
+        title="点击追查该对象的走势"
+        @click="emit('ask', followupQuestion(item))"
+        @keydown.enter.prevent="emit('ask', followupQuestion(item))"
+      >
+        <el-tag
+          v-if="item.kind === 'consistency'"
+          type="info"
+          size="small"
+          effect="dark"
+        >
+          口径
+        </el-tag>
+        <el-tag v-else :type="item.level === 'high' ? 'danger' : 'warning'" size="small" effect="dark">
           {{ item.level === 'high' ? '高' : '低' }}
         </el-tag>
         <span class="anomaly-object">{{ objectLabel(item.object) }}</span>

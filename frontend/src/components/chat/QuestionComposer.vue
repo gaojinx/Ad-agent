@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import { Close, Document, Loading, Paperclip, Picture, Top } from '@element-plus/icons-vue'
 
@@ -7,7 +7,11 @@ import { ElMessage } from 'element-plus'
 
 import type { AttachmentKind, AttachmentMeta } from '@/api/types'
 
-defineProps<{ loading: boolean }>()
+const props = defineProps<{
+  loading: boolean
+  /** 外部填充输入框（欢迎页示例 / 编辑重发）；ts 变化触发重新填充 */
+  prefill?: { text: string; ts: number } | null
+}>()
 const emit = defineEmits<{ (event: 'submit', question: string, attachments: AttachmentMeta[]): void }>()
 
 const MAX_FILES = 5
@@ -18,7 +22,25 @@ const ACCEPT = 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.md,.json'
 const text = ref('')
 const attachments = ref<AttachmentMeta[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
+const inputRef = ref<{ focus: () => void } | null>(null)
 const dragging = ref(false)
+
+function focusInput(): void {
+  void nextTick(() => inputRef.value?.focus())
+}
+
+onMounted(focusInput)
+
+watch(
+  () => props.prefill,
+  (value) => {
+    if (!value?.text) return
+    text.value = value.text
+    focusInput()
+  },
+)
+
+defineExpose({ focus: focusInput })
 
 // 处理中仍可发送：新问题会进入队列等待依次执行；附件或文字任一存在即可发送
 const canSubmit = computed(() => text.value.trim().length > 0 || attachments.value.length > 0)
@@ -109,6 +131,7 @@ function submit(): void {
   emit('submit', text.value.trim(), [...attachments.value])
   attachments.value = []
   text.value = ''
+  focusInput()
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -144,6 +167,7 @@ function onKeydown(event: KeyboardEvent): void {
     </div>
 
     <el-input
+      ref="inputRef"
       v-model="text"
       type="textarea"
       :autosize="{ minRows: 2, maxRows: 8 }"

@@ -12,7 +12,7 @@ from langgraph.graph import END, StateGraph
 
 from app.config import get_settings
 from app.core import attachments, meta_store, nodes
-from app.core import session as session_store
+from app.core import context as context_store
 from app.core.state import AgentState
 
 
@@ -122,6 +122,10 @@ def _initial_state(
     attachment_context: str = "",
     attachment_names: list[str] | None = None,
     original_question: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+    context_summary: str = "",
+    context_hint: str = "",
+    inherited_date_range: list[str] | None = None,
 ) -> AgentState:
     return {
         "request_id": request_id,
@@ -145,8 +149,15 @@ def _initial_state(
         "anomalies": [],
         "period_changes": [],
         "time_matched": True,
+        "date_start": "",
+        "date_end": "",
         "truncated": False,
         "boundary_message": "",
+        "history": history or [],
+        "context_summary": context_summary,
+        "context_hint": context_hint,
+        # 追问可继承的上一轮时间范围（ISO 日期对），本轮带时间时不生效
+        "inherited_date_range": list(inherited_date_range or []),
         "report": "",
         "trace": [],
     }
@@ -216,6 +227,9 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "truncated": bool(result.get("truncated", False)),
         "anomalies": _public_anomalies(result.get("anomalies", [])),
         "period_changes": result.get("period_changes", []),
+        "time_matched": bool(result.get("time_matched", True)),
+        "date_start": result.get("date_start", ""),
+        "date_end": result.get("date_end", ""),
         "report": result.get("report", ""),
         "latency_ms": result.get("latency_ms"),
         "model": get_settings().llm_model,
@@ -225,20 +239,59 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _prepare_context(
+    original: str, session_id: str | None
+) -> tuple[context_store.ResolvedQuestion, list[dict[str, Any]], str]:
+    """加载会话上下文：追问改写 + 历史消息 + 摘要。"""
+    context = context_store.load(session_id)
+    resolved = context_store.resolve_question(context, original)
+    history, summary = context_store.build_history(context)
+    return resolved, history, summary
+
+
+def _inherited_range(resolved: context_store.ResolvedQuestion) -> list[str]:
+    """从解析槽位取可继承的时间范围；本轮显式给时间时 gen_sql 不会采用。"""
+    slot = resolved.slots.get("time") if isinstance(resolved.slots, dict) else None
+    if isinstance(slot, dict) and slot.get("start") and slot.get("end"):
+        return [str(slot["start"]), str(slot["end"])]
+    return []
+
+
 def _finalize(
     result: dict[str, Any],
     question: str,
     request_id: str,
     session_id: str | None,
     started: float,
+    resolved: context_store.ResolvedQuestion | None = None,
 ) -> dict[str, Any]:
     result["request_id"] = request_id
     result["question"] = question
     result["session_id"] = session_id
     result["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
     result["created_at"] = datetime.now().isoformat(timespec="seconds")
-    session_store.append_turn(
-        session_id, question, result.get("sql", ""), result.get("columns", [])
+    slots = dict(resolved.slots) if resolved else {}
+    time_slot = slots.get("time")
+    if (
+        isinstance(time_slot, dict)
+        and result.get("date_start")
+        and result.get("date_end")
+    ):
+        # 以 gen_sql 实际生效的区间回写时间槽位，保证追问继承与首轮口径一致
+        slots["time"] = {
+            **time_slot,
+            "start": str(result["date_start"]),
+            "end": str(result["date_end"]),
+        }
+    context_store.record_turn(
+        session_id,
+        question=question,
+        rewritten=resolved.question if resolved else question,
+        answer=result.get("report", ""),
+        sql=result.get("sql", ""),
+        intent=result.get("intent", ""),
+        slots=slots,
+        mode=resolved.mode if resolved else "standalone",
     )
     # 后台从成功对话中沉淀技能，不阻塞本次响应
     try:
@@ -268,7 +321,7 @@ def run_agent(
 
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
-    effective = session_store.compose_question(session_id, original)
+    resolved, history, context_summary = _prepare_context(original, session_id)
     attachment_context, attachment_names = (
         attachments.build_attachment_context(attachment_ids) if attachment_ids else ("", [])
     )
@@ -276,15 +329,19 @@ def run_agent(
     started = time.perf_counter()
     result = get_graph().invoke(
         _initial_state(
-            effective,
+            resolved.question,
             request_id,
             session_id,
             attachment_context,
             attachment_names,
             original_question=original,
+            history=history,
+            context_summary=context_summary,
+            context_hint=resolved.hint,
+            inherited_date_range=_inherited_range(resolved),
         )
     )
-    return _finalize(result, original, request_id, session_id, started)
+    return _finalize(result, original, request_id, session_id, started, resolved)
 
 
 def stream_agent(
@@ -300,19 +357,23 @@ def stream_agent(
 
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
-    effective = session_store.compose_question(session_id, original)
+    resolved, history, context_summary = _prepare_context(original, session_id)
     attachment_context, attachment_names = (
         attachments.build_attachment_context(attachment_ids) if attachment_ids else ("", [])
     )
 
     started = time.perf_counter()
     initial = _initial_state(
-        effective,
+        resolved.question,
         request_id,
         session_id,
         attachment_context,
         attachment_names,
         original_question=original,
+        history=history,
+        context_summary=context_summary,
+        context_hint=resolved.hint,
+        inherited_date_range=_inherited_range(resolved),
     )
     final: dict[str, Any] = dict(initial)
     seen = 0
@@ -331,5 +392,5 @@ def stream_agent(
         seen = len(trace)
 
     yield {"type": "done", "response": public_response(
-        _finalize(final, original, request_id, session_id, started)
+        _finalize(final, original, request_id, session_id, started, resolved)
     )}

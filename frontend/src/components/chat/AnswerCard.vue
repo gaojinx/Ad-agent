@@ -1,18 +1,26 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { CopyDocument, Loading, RefreshRight, VideoPlay } from '@element-plus/icons-vue'
+import { ArrowDown, CopyDocument, Loading, RefreshRight, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
+import { useSkillsStore } from '@/stores/skills'
 import type { ChatMessage } from '@/stores/chat'
 
 import AnomalyList from './AnomalyList.vue'
+import PeriodChanges from './PeriodChanges.vue'
 import ReportMarkdown from './ReportMarkdown.vue'
 import ResultGrid from './ResultGrid.vue'
+import SqlBlock from './SqlBlock.vue'
+import TraceTimeline from './TraceTimeline.vue'
 
 const props = defineProps<{ message: ChatMessage }>()
-const emit = defineEmits<{ (event: 'retry'): void; (event: 'ask', question: string): void }>()
+const emit = defineEmits<{
+  (event: 'retry'): void
+  (event: 'ask', question: string): void
+  (event: 'stop'): void
+}>()
 
 const PIPELINE_STEPS = [
   '理解问题',
@@ -32,16 +40,19 @@ const NODE_LABELS: Record<string, string> = {
   execute_sql: '读取数据',
   check_result: '核对结果',
   gen_report: '生成结论',
+  answer_attachment: '解读附件',
   trace_log: '整理结果',
   reject: '已拦截',
 }
 
 /** SSE 已返回的节点进度；为空时回退到占位动画 */
 const progressSteps = computed(() =>
-  (props.message.progress ?? []).map((event) => ({
+  (props.message.progress ?? []).map((event, index) => ({
+    id: `${event.node}-${index}`,
     node: event.node,
     label: NODE_LABELS[event.node] ?? event.node,
     failed: event.status === 'failed',
+    duration: event.duration_ms > 0 ? `${Math.round(event.duration_ms)} ms` : '',
   })),
 )
 
@@ -51,8 +62,22 @@ const SKILL_LABELS: Record<string, string> = {
   daily_report: '日报汇报',
 }
 
+/** 未识别到时间范围时的快捷重问 */
+const TIME_SUGGESTS = [
+  { label: '昨天', question: '昨天各计划的消耗和线索成本' },
+  { label: '上周', question: '上周各计划的消耗和线索成本' },
+  { label: '本月', question: '本月各渠道的消耗和线索成本' },
+  { label: '最近 30 天', question: '最近30天各计划的消耗和线索成本' },
+]
+
+const skillsStore = useSkillsStore()
 const view = computed(() => props.message.response)
-const skillLabel = computed(() => SKILL_LABELS[view.value?.skill ?? ''] ?? '')
+const skillInfo = computed(
+  () => skillsStore.skills.find((item) => item.name === view.value?.skill) ?? null,
+)
+const skillLabel = computed(
+  () => skillInfo.value?.title ?? SKILL_LABELS[view.value?.skill ?? ''] ?? view.value?.skill ?? '',
+)
 const intent = computed(() => view.value?.intent ?? 'in_scope')
 const intentReason = computed(() => view.value?.intent_reason ?? '我目前只处理短视频投放数据的取数与诊断。')
 const validateMsg = computed(() => view.value?.validate_msg ?? '')
@@ -63,7 +88,50 @@ const rows = computed(() => view.value?.rows ?? [])
 const columns = computed(() => view.value?.columns ?? [])
 const columnMeta = computed(() => view.value?.column_meta ?? [])
 const anomalies = computed(() => view.value?.anomalies ?? [])
+const periodChanges = computed(() => view.value?.period_changes ?? [])
+const trace = computed(() => view.value?.trace ?? [])
 const filename = computed(() => `ad-agent-${requestId.value || 'query'}`)
+const attachmentNames = computed(() => view.value?.attachments ?? [])
+const truncated = computed(() => view.value?.truncated ?? false)
+/** 时间表达未被识别，已按默认最近 7 天兜底 */
+const timeUnmatched = computed(
+  () => intent.value === 'in_scope' && view.value?.time_matched === false,
+)
+const dateRangeText = computed(() => {
+  const start = view.value?.date_start ?? ''
+  const end = view.value?.date_end ?? ''
+  if (!start || !end) return ''
+  const short = (value: string) => value.slice(5).replace('-', '/')
+  return `${short(start)} ~ ${short(end)}`
+})
+
+/** 折叠面板：SQL 与执行链路默认收起，保持答案可读性 */
+const showSql = ref(false)
+const showTrace = ref(false)
+
+const latencyText = computed(() => {
+  const ms = view.value?.latency_ms ?? 0
+  if (!ms) return ''
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`
+})
+
+const createdText = computed(() => (view.value?.created_at ?? '').replace('T', ' ').slice(0, 19))
+
+const traceTotal = computed(() =>
+  trace.value.reduce((sum, step) => sum + (Number(step.duration_ms) || 0), 0),
+)
+
+const execMeta = computed(() => {
+  const items: { label: string; value: string }[] = []
+  if (latencyText.value) items.push({ label: '总耗时', value: latencyText.value })
+  if (columns.value.length) items.push({ label: '结果行数', value: `${rows.value.length} 行` })
+  if ((view.value?.retry_count ?? 0) > 0) {
+    items.push({ label: '重试', value: `${view.value?.retry_count} 次` })
+  }
+  if (view.value?.model) items.push({ label: '模型', value: view.value.model })
+  if (createdText.value) items.push({ label: '生成时间', value: createdText.value })
+  return items
+})
 
 const speaking = ref(false)
 const feedback = ref<'up' | 'down' | null>(null)
@@ -160,16 +228,18 @@ const intentLabel = computed(() => {
             <circle cx="12" cy="12" r="9" stroke-dasharray="40 20" />
           </svg>
           <span>工作中 {{ elapsed }} 秒</span>
+          <el-button link size="small" class="stop-btn" @click="emit('stop')">停止</el-button>
         </div>
       </div>
       <ul class="pipeline">
         <template v-if="progressSteps.length">
           <li
             v-for="step in progressSteps"
-            :key="step.node"
+            :key="step.id"
             :class="step.failed ? 'failed' : 'done'"
           >
             {{ step.label }}
+            <span v-if="step.duration" class="pipeline-ms">{{ step.duration }}</span>
           </li>
           <li class="running">处理中…</li>
         </template>
@@ -195,13 +265,22 @@ const intentLabel = computed(() => {
       <div class="answer-head">
         <span class="status-dot" :class="intent" />
         <span class="head-meta">{{ intentLabel }}</span>
+        <span
+          v-if="dateRangeText"
+          class="range-chip"
+          :title="`实际统计区间 ${view?.date_start} ~ ${view?.date_end}`"
+        >{{ dateRangeText }}</span>
         <span v-if="skillLabel" class="skill-chip">技能 · {{ skillLabel }}</span>
+        <span v-if="skillInfo?.auto" class="skill-chip auto">自动学习</span>
       </div>
 
       <template v-if="intent === 'unsafe'">
         <div class="callout danger">
           <strong>该请求已被安全策略拦截</strong>
           <p>{{ validateMsg || '检测到危险操作，已拦截且未执行。' }}</p>
+        </div>
+        <div v-if="view?.sql" class="blocked-sql">
+          <SqlBlock :sql="view.sql" invalid />
         </div>
       </template>
 
@@ -226,49 +305,137 @@ const intentLabel = computed(() => {
       </template>
 
       <template v-else>
-        <div v-if="!sqlValid" class="callout danger">
+        <div v-if="timeUnmatched" class="callout time-note">
+          <strong>未识别到明确时间范围，已按默认「最近 7 天」统计</strong>
+          <div class="time-suggest">
+            <span class="muted">换个时间再问：</span>
+            <el-tag
+              v-for="item in TIME_SUGGESTS"
+              :key="item.label"
+              size="small"
+              effect="plain"
+              class="suggest-tag"
+              @click="emit('ask', item.question)"
+            >
+              {{ item.label }}
+            </el-tag>
+          </div>
+        </div>
+
+        <!-- 仅在真正生成过 SQL 且未通过时提示；附件问答与能力边界说明由报告本身解释 -->
+        <div v-if="!sqlValid && view?.sql" class="callout danger">
           <strong>{{ validateMsg || 'SQL 校验未通过' }}</strong>
+        </div>
+
+        <div v-if="attachmentNames.length && !view?.sql" class="callout file-note">
+          <strong>基于 {{ attachmentNames.length }} 个附件回答</strong>
+          <p class="file-note-list">
+            <span v-for="name in attachmentNames" :key="name" class="file-chip">{{ name }}</span>
+          </p>
         </div>
 
         <ReportMarkdown v-if="report" :markdown="report" />
 
+        <PeriodChanges v-if="periodChanges.length" :items="periodChanges" />
+
         <AnomalyList :anomalies="anomalies" />
 
-        <ResultGrid :columns="columns" :column-meta="columnMeta" :rows="rows" :filename="filename" />
+        <p v-if="truncated" class="truncated-note">
+          结果已按最大行数截断，仅展示前 {{ rows.length }} 行；完整数据请缩小时间范围或加过滤条件。
+        </p>
 
-        <div class="answer-toolbar">
-          <el-tooltip content="复制报告" placement="top" :show-after="150" :hide-after="0">
-            <el-button text class="tool-btn" @click="copyReport">
-              <el-icon :size="15"><CopyDocument /></el-icon>
-            </el-button>
-          </el-tooltip>
-          <el-tooltip content="重新生成" placement="top" :show-after="150" :hide-after="0">
-            <el-button text class="tool-btn" @click="emit('retry')">
-              <el-icon :size="15"><RefreshRight /></el-icon>
-            </el-button>
-          </el-tooltip>
-          <el-tooltip :content="speaking ? '停止朗读' : '朗读报告'" placement="top" :show-after="150" :hide-after="0">
-            <el-button text class="tool-btn" @click="toggleSpeak">
-              <el-icon v-if="speaking" :size="15" class="is-loading"><Loading /></el-icon>
-              <el-icon v-else :size="15"><VideoPlay /></el-icon>
-            </el-button>
-          </el-tooltip>
-          <el-tooltip content="有用" placement="top" :show-after="150" :hide-after="0">
-            <el-button text class="tool-btn" :class="{ active: feedback === 'up' }" @click="setFeedback('up')">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
-                <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
-              </svg>
-            </el-button>
-          </el-tooltip>
-          <el-tooltip content="没用" placement="top" :show-after="150" :hide-after="0">
-            <el-button text class="tool-btn" :class="{ active: feedback === 'down' }" @click="setFeedback('down')">
-              <svg class="thumb-down" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
-                <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
-              </svg>
-            </el-button>
-          </el-tooltip>
+        <ResultGrid
+          v-if="columns.length || rows.length"
+          :columns="columns"
+          :column-meta="columnMeta"
+          :rows="rows"
+          :filename="filename"
+        />
+
+        <div v-if="(view?.sql && sqlValid) || trace.length" class="detail-links">
+          <button
+            v-if="view?.sql && sqlValid"
+            type="button"
+            class="detail-link"
+            :class="{ open: showSql }"
+            @click="showSql = !showSql"
+          >
+            <el-icon :size="13"><ArrowDown /></el-icon>
+            查看 SQL
+          </button>
+          <div v-if="showSql && view?.sql" class="detail-panel">
+            <SqlBlock :sql="view.sql" />
+          </div>
+
+          <button
+            v-if="trace.length"
+            type="button"
+            class="detail-link"
+            :class="{ open: showTrace }"
+            @click="showTrace = !showTrace"
+          >
+            <el-icon :size="13"><ArrowDown /></el-icon>
+            执行链路 · {{ trace.length }} 步 · {{ (traceTotal / 1000).toFixed(2) }} s
+          </button>
+          <div v-if="showTrace" class="detail-panel">
+            <TraceTimeline :steps="trace" />
+          </div>
+        </div>
+
+        <div v-if="execMeta.length" class="exec-meta">
+          <span v-for="item in execMeta" :key="item.label">{{ item.label }} {{ item.value }}</span>
         </div>
       </template>
+
+      <template v-if="intent !== 'in_scope' && trace.length">
+        <div class="detail-links">
+          <button
+            type="button"
+            class="detail-link"
+            :class="{ open: showTrace }"
+            @click="showTrace = !showTrace"
+          >
+            <el-icon :size="13"><ArrowDown /></el-icon>
+            执行链路 · {{ trace.length }} 步
+          </button>
+          <div v-if="showTrace" class="detail-panel">
+            <TraceTimeline :steps="trace" />
+          </div>
+        </div>
+      </template>
+
+      <div class="answer-toolbar">
+        <el-tooltip content="复制报告" placement="top" :show-after="150" :hide-after="0">
+          <el-button text class="tool-btn" aria-label="复制报告" @click="copyReport">
+            <el-icon :size="15"><CopyDocument /></el-icon>
+          </el-button>
+        </el-tooltip>
+        <el-tooltip content="重新生成" placement="top" :show-after="150" :hide-after="0">
+          <el-button text class="tool-btn" aria-label="重新生成" @click="emit('retry')">
+            <el-icon :size="15"><RefreshRight /></el-icon>
+          </el-button>
+        </el-tooltip>
+        <el-tooltip :content="speaking ? '停止朗读' : '朗读报告'" placement="top" :show-after="150" :hide-after="0">
+          <el-button text class="tool-btn" aria-label="朗读报告" @click="toggleSpeak">
+            <el-icon v-if="speaking" :size="15" class="is-loading"><Loading /></el-icon>
+            <el-icon v-else :size="15"><VideoPlay /></el-icon>
+          </el-button>
+        </el-tooltip>
+        <el-tooltip content="有用" placement="top" :show-after="150" :hide-after="0">
+          <el-button text class="tool-btn" :class="{ active: feedback === 'up' }" aria-label="回答有用" @click="setFeedback('up')">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
+            </svg>
+          </el-button>
+        </el-tooltip>
+        <el-tooltip content="没用" placement="top" :show-after="150" :hide-after="0">
+          <el-button text class="tool-btn" :class="{ active: feedback === 'down' }" aria-label="回答没用" @click="setFeedback('down')">
+            <svg class="thumb-down" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
+            </svg>
+          </el-button>
+        </el-tooltip>
+      </div>
     </template>
   </article>
 </template>

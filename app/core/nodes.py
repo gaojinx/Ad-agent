@@ -17,7 +17,11 @@ import yaml
 
 from app.config import get_settings
 from app.core import db, meta_store
-from app.core.anomalies import check_metric_consistency, detect_anomalies
+from app.core.anomalies import (
+    check_metric_consistency,
+    detect_anomalies,
+    format_metric_value,
+)
 from app.core.llm import extract_json_any, llm_client, render_prompt
 from app.core.sql_guard import validate_sql
 from app.core.state import AgentState
@@ -138,6 +142,13 @@ def _usage() -> dict[str, int]:
     return dict(llm_client.last_usage)
 
 
+def _llm_meta_note() -> str:
+    """LLM 失败降级时附带最近一次响应的元信息，便于定位截断/空内容原因。"""
+    meta = getattr(llm_client, "last_meta", None) or {}
+    parts = [f"{key}={value}" for key, value in meta.items() if value not in (None, "")]
+    return f"（{', '.join(parts)}）" if parts else ""
+
+
 def _known_columns() -> dict[str, set[str]]:
     global _SCHEMA_CACHE
     now = time.time()
@@ -184,6 +195,22 @@ def _resolve_range_detail(question: str) -> tuple[date, date, bool]:
 def _resolve_range(question: str) -> tuple[date, date]:
     start, end, _ = _resolve_range_detail(question)
     return start, end
+
+
+def _range_from_hint(date_range: list[str] | None) -> tuple[date, date] | None:
+    """把 ["YYYY-MM-DD", "YYYY-MM-DD"] 还原为 (start, end)，非法时返回 None。"""
+    if not date_range or len(date_range) != 2:
+        return None
+    try:
+        return date.fromisoformat(str(date_range[0])), date.fromisoformat(str(date_range[1]))
+    except ValueError:
+        return None
+
+
+def _state_date_range(state: AgentState) -> list[str]:
+    """本轮实际生效的时间范围（gen_sql 写入 date_start/date_end），缺省为空。"""
+    start, end = str(state.get("date_start", "")), str(state.get("date_end", ""))
+    return [start, end] if start and end else []
 
 
 def _current_question(state: AgentState) -> str:
@@ -533,14 +560,19 @@ def _apply_ranking(sql: str, question: str) -> str:
     return ranked.rstrip() + f"\nLIMIT {limit}\n"
 
 
-def _fallback_sql(question: str, original_question: str | None = None) -> tuple[str, str]:
+def _fallback_sql(
+    question: str,
+    original_question: str | None = None,
+    date_range: list[str] | None = None,
+) -> tuple[str, str]:
     """未配置 LLM 或调用失败时的确定性模板，保证主链路可演示。
 
     兜底原则：模板覆盖不了的问题形态（如多对象对比）宁可显式告知能力边界，
-    也不输出形状错误的答案。时间解析只使用本轮原句。
+    也不输出形状错误的答案。时间解析只使用本轮原句；追问未带时间时由
+    gen_sql 传入继承自上一轮的 date_range。
     """
     parse_text = original_question or question
-    start, end, _ = _resolve_range_detail(parse_text)
+    start, end = _range_from_hint(date_range) or _resolve_range(parse_text)
     date_filter = to_sql_filter(start, end)
 
     # 两个及以上渠道同时出现时，模板无法给出对比结论（只判本轮原句，
@@ -616,6 +648,12 @@ def gen_sql_node(state: AgentState) -> dict:
     original = _current_question(state)
     validate_msg = state.get("validate_msg", "")
     start, end, time_matched = _resolve_range_detail(original)
+    # 追问未带时间表达时，继承上一轮实际使用的时间范围（来自会话槽位），
+    # 避免退回“最近 7 天”把“上周…→抖音里面呢”查成错误区间
+    inherited = _range_from_hint(state.get("inherited_date_range"))
+    if not time_matched and inherited:
+        start, end = inherited
+        time_matched = True
     user_thresholds = _extract_user_thresholds(original)
     skill = select_skill(original)
     skill_name = skill.name if skill else ""
@@ -641,10 +679,13 @@ def gen_sql_node(state: AgentState) -> dict:
                     validate_msg=validate_msg or "无",
                     question=question,
                     skill_guidance=skill_guidance,
+                    context_summary=state.get("context_summary") or "无",
+                    context_hint=state.get("context_hint") or "无",
                 ),
                 json_mode=True,
                 temperature=0,
                 max_tokens=3000,
+                history=state.get("history"),
             )
             payload = extract_json_any(raw)
             intent = str(payload.get("intent", "")).strip()
@@ -676,6 +717,8 @@ def gen_sql_node(state: AgentState) -> dict:
                     "validate_msg": "",
                     "exec_error": False,
                     "time_matched": time_matched,
+                    "date_start": start.isoformat(),
+                    "date_end": end.isoformat(),
                     "user_thresholds": user_thresholds,
                     "trace": _append_trace(
                         state,
@@ -690,16 +733,18 @@ def gen_sql_node(state: AgentState) -> dict:
                     "skill_name": skill_name,
                 }
         except Exception as exc:
-            fallback_reason = f"LLM 生成失败，模板降级：{exc}"
+            fallback_reason = f"LLM 生成失败，模板降级：{exc}{_llm_meta_note()}"
     else:
         fallback_reason = "未配置 LLM，使用模板"
 
-    sql, reason = _fallback_sql(question, original)
+    sql, reason = _fallback_sql(question, original, [start.isoformat(), end.isoformat()])
     if not sql:
         return {
             "sql": "",
             "boundary_message": reason,
             "time_matched": time_matched,
+            "date_start": start.isoformat(),
+            "date_end": end.isoformat(),
             "skill_name": skill_name,
             "trace": _append_trace(
                 state,
@@ -716,6 +761,8 @@ def gen_sql_node(state: AgentState) -> dict:
         "validate_msg": "",
         "exec_error": False,
         "time_matched": time_matched,
+        "date_start": start.isoformat(),
+        "date_end": end.isoformat(),
         "user_thresholds": user_thresholds,
         "skill_name": skill_name,
         "trace": _append_trace(
@@ -841,10 +888,13 @@ def attachment_answer_node(state: AgentState) -> dict:
                 render_prompt("attachment_answer", context=context, question=question),
                 temperature=0.2,
                 max_tokens=1200,
+                history=state.get("history"),
             )
             if answer.strip():
                 return {
                     "report": answer.strip(),
+                    # 文件问答不执行 SQL，标记为通过避免前端误报“校验未通过”
+                    "sql_valid": True,
                     "trace": _append_trace(
                         state, "answer_attachment", started, "llm", source="llm", tokens=_usage()
                     ),
@@ -857,6 +907,7 @@ def attachment_answer_node(state: AgentState) -> dict:
 
     return {
         "report": f"## 附件解析结果\n\n{context}\n\n> {note}",
+        "sql_valid": True,
         "trace": _append_trace(
             state, "answer_attachment", started, "template", source="template", note=note
         ),
@@ -918,7 +969,10 @@ def _period_changes(state: AgentState) -> list[dict[str, Any]]:
     if not key:
         return []
 
-    start, end = _resolve_range(_current_question(state))
+    # 用本轮实际生效的区间回查上一周期；继承来的时间同样参与环比
+    start, end = _range_from_hint(_state_date_range(state)) or _resolve_range(
+        _current_question(state)
+    )
     if start.isoformat() not in sql or end.isoformat() not in sql:
         return []
 
@@ -1001,12 +1055,14 @@ def _required_dimension_groups(question: str) -> list[set[str]]:
 
 
 def _anomaly_probe(
-    question: str, thresholds: dict[str, dict[str, Any]] | None = None
+    question: str,
+    thresholds: dict[str, dict[str, Any]] | None = None,
+    date_range: list[str] | None = None,
 ) -> tuple[list[str], list[dict], list[dict], bool] | None:
     """完整链路兜底：用确定性模板重查一次，避免模型漏指标列导致异常漏报。"""
     try:
         max_rows = get_settings().sql_max_rows
-        sql, _ = _fallback_sql(question)
+        sql, _ = _fallback_sql(question, date_range=date_range)
         columns, rows = db.execute_select(sql, max_rows=max_rows)
     except Exception:
         return None
@@ -1067,7 +1123,7 @@ def check_result_node(state: AgentState) -> dict:
         missing = requirements - columns
         hit_metric = any(item.get("metric") in requirements for item in anomalies)
         if missing or not hit_metric:
-            probe = _anomaly_probe(question, thresholds)
+            probe = _anomaly_probe(question, thresholds, _state_date_range(state))
             if probe:
                 probe_columns, probe_rows, probe_anomalies, probe_truncated = probe
                 if not rows:
@@ -1201,7 +1257,72 @@ def _template_conclusion(
     return f"本次查询返回 {len(rows)} 行结果。"
 
 
-_OBJECT_COLUMNS = ("channel", "plan_name", "creative_title", "stat_date")
+_RAW_COUNT_COLUMNS = {"impression", "click", "conversion"}
+
+
+def _column_label(key: str) -> str:
+    """列的中文标签：指标口径优先，其次 column_meta，最后原样。"""
+    metric = meta_store.load_metrics_config().get(key)
+    if metric:
+        return str(metric.get("display_name", key))
+    label = meta_store.load_column_meta_config().get(key, {}).get("label")
+    return str(label or key)
+
+
+def _fmt_metric_value(key: str, value: Any) -> str | None:
+    """按列类型格式化指标值；无法解析时返回 None。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if key in {"ctr", "cvr", "cpl", "cpm", "roi"}:
+        return format_metric_value(key, number)
+    if key in {"cost", "revenue"}:
+        return _money(number)
+    if key == "leads":
+        return f"{number:.0f} 条"
+    if key in _RAW_COUNT_COLUMNS:
+        return f"{number / 10000:.1f} 万" if abs(number) >= 10000 else f"{number:.0f}"
+    return f"{number:g}"
+
+
+def _asked_metrics(question: str) -> list[str]:
+    """按问句中出现的指标词（具体词优先）给出指标列，供模板回答选列。"""
+    text = (question or "").lower()
+    metrics: list[str] = []
+    for word, metric in _RANKING_METRICS:
+        if word in text and metric not in metrics:
+            metrics.append(metric)
+    return metrics
+
+
+def _object_column(question: str, columns: list[str]) -> str:
+    """对象列：按问句维度优先；默认计划名优先于渠道，避免计划级答案报渠道名。"""
+    text = (question or "").lower()
+    preferred: list[str] = []
+    if any(word in text for word in ("创意", "素材", "视频")):
+        preferred.extend(("creative_title", "title"))
+    if "渠道" in text:
+        preferred.append("channel")
+    for key in (*preferred, "plan_name", "creative_title", "channel", "stat_date"):
+        if key in columns:
+            return key
+    return ""
+
+
+def _compare_detail(rows: list[dict], metric_keys: list[str], question: str) -> str:
+    """两对象对比问句补充差值；其余场景返回空。"""
+    if len(rows) != 2 or not metric_keys:
+        return ""
+    if not any(word in question for word in ("谁", "对比", "比较", "还是", "相差", "差多少")):
+        return ""
+    key = metric_keys[0]
+    try:
+        diff = abs(float(rows[0].get(key)) - float(rows[1].get(key)))
+    except (TypeError, ValueError):
+        return ""
+    formatted = _fmt_metric_value(key, diff)
+    return f"两者{_column_label(key)}相差 {formatted}" if formatted else ""
 
 
 def _money(value: Any) -> str:
@@ -1211,30 +1332,41 @@ def _money(value: Any) -> str:
     return f"{number:.0f} 元"
 
 
-def _metric_answer(rows: list[dict], columns: list[str], truncated: bool = False) -> str:
-    """按对象直接回答（最多 3 项），避免只给合计、答非所问。"""
-    object_key = next((key for key in _OBJECT_COLUMNS if key in columns), "")
+def _metric_answer(
+    rows: list[dict],
+    columns: list[str],
+    truncated: bool = False,
+    question: str = "",
+) -> str:
+    """按对象直接回答（最多 3 项）：优先展示问句提到的指标，避免答非所问。"""
+    columns = [_canonical_column(column) for column in columns]
+    object_key = _object_column(question, columns)
     if not rows or not object_key:
         return ""
 
+    metric_keys = [key for key in _asked_metrics(question) if key in columns]
+    for key in ("cost", "leads"):  # 基础上下文指标
+        if key in columns and key not in metric_keys:
+            metric_keys.append(key)
+    metric_keys = metric_keys[:3]
+
     parts: list[str] = []
     for row in rows[:3]:
-        label = _display_object(row.get(object_key))
         metrics: list[str] = []
-        if row.get("cost") is not None:
-            metrics.append(f"消耗 {_money(row['cost'])}")
-        if row.get("leads") is not None:
-            metrics.append(f"线索 {float(row['leads']):.0f} 条")
-        if row.get("cpl") is not None:
-            metrics.append(f"线索成本 {float(row['cpl']):.2f} 元")
+        for key in metric_keys:
+            formatted = _fmt_metric_value(key, row.get(key))
+            if formatted is not None:
+                metrics.append(f"{_column_label(key)} {formatted}")
         if metrics:
-            parts.append(f"{label}：{'、'.join(metrics)}")
+            parts.append(f"{_display_object(row.get(object_key))}：{'、'.join(metrics)}")
     if not parts:
         return ""
 
     suffix = f"；另有 {len(rows) - 3} 项" if len(rows) > 3 else ""
     scope = "所列" if truncated else "共"
-    return f"{scope} {len(rows)} 项，{'；'.join(parts)}{suffix}。"
+    detail = _compare_detail(rows, metric_keys, question)
+    tail = f" {detail}" if detail else ""
+    return f"{scope} {len(rows)} 项，{'；'.join(parts)}{suffix}。{tail}"
 
 
 def _time_note(state: AgentState) -> str:
@@ -1286,9 +1418,9 @@ def _fallback_report(state: AgentState) -> str:
             "- 检查计划状态是否为 running。"
         )
 
-    answer = _metric_answer(rows, columns, truncated) or _template_conclusion(
-        rows, anomalies, truncated
-    )
+    answer = _metric_answer(
+        rows, columns, truncated, _current_question(state)
+    ) or _template_conclusion(rows, anomalies, truncated)
     return _time_note(state) + _threshold_note(state) + _compose_report(
         answer,
         _suggestions(anomalies),
@@ -1316,6 +1448,7 @@ def gen_report_node(state: AgentState) -> dict:
                 json_mode=True,
                 temperature=0.2,
                 max_tokens=1200,
+                history=state.get("history"),
             )
             insight = extract_json_any(raw)
             answer = str(insight.get("answer") or insight.get("conclusion") or "").strip()
@@ -1339,7 +1472,7 @@ def gen_report_node(state: AgentState) -> dict:
                 }
             note = "LLM 返回字段不完整，模板降级"
         except Exception as exc:
-            note = f"LLM 日报生成失败，模板降级：{exc}"
+            note = f"LLM 日报生成失败，模板降级：{exc}{_llm_meta_note()}"
     elif _eval_fast():
         note = "评估快速模式：跳过 LLM 日报生成"
     else:

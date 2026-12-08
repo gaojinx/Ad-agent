@@ -1,15 +1,17 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
+// 首屏只加载智能问数，其余页面按需加载，避免把 ECharts / AG Grid 打进首包
 import ChatView from '@/views/ChatView.vue'
-import DashboardView from '@/views/DashboardView.vue'
-import DataSourceView from '@/views/DataSourceView.vue'
-import DataView from '@/views/DataView.vue'
-import EvalView from '@/views/EvalView.vue'
-import SettingsView from '@/views/SettingsView.vue'
-import SkillsView from '@/views/SkillsView.vue'
-import TasksView from '@/views/TasksView.vue'
-import TrashView from '@/views/TrashView.vue'
-import AppearanceView from '@/views/AppearanceView.vue'
+
+const DashboardView = () => import('@/views/DashboardView.vue')
+const EvalView = () => import('@/views/EvalView.vue')
+const TasksView = () => import('@/views/TasksView.vue')
+const SkillsView = () => import('@/views/SkillsView.vue')
+const TrashView = () => import('@/views/TrashView.vue')
+const SettingsView = () => import('@/views/SettingsView.vue')
+const DataSourceView = () => import('@/views/DataSourceView.vue')
+const AppearanceView = () => import('@/views/AppearanceView.vue')
+const DataView = () => import('@/views/DataView.vue')
 
 const router = createRouter({
   history: createWebHistory(),

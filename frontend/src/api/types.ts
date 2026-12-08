@@ -23,6 +23,22 @@ export interface Anomaly {
   ratio?: number
   unit?: string
   date?: string
+  /** consistency 表示口径不一致（计算值与公式不符），区别于阈值异常 */
+  kind?: string
+}
+
+/** 同一 SQL 回查上一个等长周期得到的环比变化，change 为 0.42 表示 +42% */
+export interface PeriodChange {
+  metric: string
+  metric_name?: string
+  metric_label?: string
+  object: string
+  current: number
+  previous: number
+  change: number
+  unit?: string
+  /** 对比的上一个周期，如 2026-11-24 ~ 2026-11-30 */
+  period?: string
 }
 
 export interface TraceTokens {
@@ -83,6 +99,8 @@ export interface ChatResponse {
   question: string
   intent: Intent
   intent_reason: string
+  /** 文件问答模式下后端回传的附件文件名列表 */
+  attachments?: string[]
   /** 命中的技能名，未命中为空字符串 */
   skill?: string
   sql: string
@@ -95,6 +113,12 @@ export interface ChatResponse {
   row_count: number
   truncated: boolean
   anomalies: Anomaly[]
+  period_changes?: PeriodChange[]
+  /** 时间表达是否被明确识别；false 表示按默认最近 7 天兜底 */
+  time_matched?: boolean
+  /** 实际解析出的统计区间（ISO 日期），空表示未进入取数链路 */
+  date_start?: string
+  date_end?: string
   report: string
   trace: TraceStep[]
   latency_ms: number
@@ -156,6 +180,9 @@ export interface SettingsResponse {
   llm_configured: boolean
   llm_models: ModelProfile[]
   llm_active_model: string
+  /** 视觉模型名（图片解析用），空表示未配置 */
+  vision_model: string
+  vision_configured: boolean
   sql_timeout_sec: number
   sql_max_rows: number
   mysql_host: string
@@ -181,6 +208,7 @@ export interface SettingsUpdate {
   llm_timeout_sec?: number
   llm_models?: ModelProfile[]
   llm_active_model?: string
+  vision_model?: string
   sql_timeout_sec?: number
   sql_max_rows?: number
   mysql_host?: string
@@ -229,6 +257,13 @@ export interface SettingsTestResult {
   latency_ms: number
   model: string
   error: string
+}
+
+/** /settings/test-db 的返回 */
+export interface DbTestResult {
+  ok: boolean
+  latency_ms: number
+  message: string
 }
 
 /* ---------- 数据看板 ---------- */
@@ -349,4 +384,32 @@ export interface EvalSummary {
   case_types: EvalCaseType[]
   latest_run: EvalLatestRun | null
   cases: EvalCaseRow[]
+}
+
+/* ---------- 会话上下文（服务端持久化） ---------- */
+
+export interface SessionSummary {
+  session_id: string
+  title: string
+  turn_count: number
+  updated_at: string
+}
+
+export interface SessionTurn {
+  seq: number
+  question: string
+  rewritten: string
+  answer: string
+  sql: string
+  intent: string
+  created_at: string
+}
+
+export interface SessionListResponse {
+  items: SessionSummary[]
+}
+
+export interface SessionTurnsResponse {
+  session_id: string
+  turns: SessionTurn[]
 }

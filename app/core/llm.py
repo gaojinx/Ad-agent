@@ -9,7 +9,7 @@ from functools import lru_cache
 from string import Template
 from typing import Any
 
-from app.config import get_settings
+from app.config import active_model_profile, get_settings
 
 
 @lru_cache
@@ -153,10 +153,30 @@ def _retry_after_seconds(exc: Exception, cap: float = 10.0) -> float | None:
         return None
 
 
+def _response_meta(response: Any) -> dict[str, Any]:
+    """提取与失败定位相关的响应元信息（是否截断、思考 token 占比）。"""
+    choices = getattr(response, "choices", None) or []
+    choice = choices[0] if choices else None
+    usage = getattr(response, "usage", None)
+    details = getattr(usage, "completion_tokens_details", None)
+    return {
+        "finish_reason": getattr(choice, "finish_reason", None),
+        "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+        "reasoning_tokens": int(getattr(details, "reasoning_tokens", 0) or 0),
+    }
+
+
+def _meta_note(meta: dict[str, Any]) -> str:
+    parts = [f"{key}={value}" for key, value in (meta or {}).items() if value not in (None, "")]
+    return f"（{', '.join(parts)}）" if parts else ""
+
+
 class LLMClient:
     def __init__(self) -> None:
         self._client: Any = None
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        # 最近一次响应的 finish_reason / token 构成，供失败时定位原因
+        self.last_meta: dict[str, Any] = {}
 
     @property
     def available(self) -> bool:
@@ -188,25 +208,41 @@ class LLMClient:
         json_mode: bool = False,
         temperature: float = 0.1,
         max_tokens: int | None = None,
+        history: list[dict[str, Any]] | None = None,
     ) -> str:
-        """调用模型，失败时最多重试 3 次（1s/2s/4s 指数退避）。"""
+        """调用模型，失败时最多重试 3 次（1s/2s/4s 指数退避）。
+
+        history 为可选的多轮消息（role 只认 user/assistant），插在 system 之后、
+        本轮 user 之前；不传时行为与单轮完全一致。
+        """
         settings = get_settings()
+        # 思考模型（如 LongCat）的 reasoning token 计入 max_tokens 且显著增加延迟，
+        # 可在模型档位配置 thinking: "disabled" 关闭；未配置时不传该参数，兼容其他网关
+        thinking = str(active_model_profile(settings).get("thinking") or "").strip().lower()
         last_error: Exception | None = None
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        for item in history or []:
+            role = str(item.get("role", ""))
+            content = str(item.get("content", "") or "").strip()
+            if role in {"user", "assistant"} and content:
+                messages.append({"role": role, "content": content[:2000]})
+        messages.append({"role": "user", "content": user})
         for attempt in range(3):
+            self.last_meta = {}
             try:
                 kwargs: dict[str, Any] = {
                     "model": settings.llm_model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
+                    "messages": messages,
                     "temperature": temperature,
                 }
+                if thinking in {"enabled", "disabled"}:
+                    kwargs["extra_body"] = {"thinking": {"type": thinking}}
                 if json_mode and attempt == 0:
                     # 部分 OpenAI 兼容网关不支持 response_format，首次失败后自动降级为纯文本 JSON
                     kwargs["response_format"] = {"type": "json_object"}
                 if max_tokens is not None:
-                    kwargs["max_tokens"] = max_tokens
+                    # 开思考时给 4 倍余量，避免 reasoning 占满 max_tokens 截断正文
+                    kwargs["max_tokens"] = max_tokens * 4 if thinking == "enabled" else max_tokens
                 response = self._get_client().chat.completions.create(**kwargs)
                 usage = getattr(response, "usage", None)
                 if usage is not None:
@@ -215,13 +251,14 @@ class LLMClient:
                         "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
                         "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
                     }
+                self.last_meta = _response_meta(response)
                 content = response.choices[0].message.content or ""
                 if not content.strip():
-                    finish_reason = getattr(response.choices[0], "finish_reason", None)
-                    if finish_reason == "length":
+                    meta_note = _meta_note(self.last_meta)
+                    if self.last_meta.get("finish_reason") == "length":
                         # 推理模型把 max_tokens 全用在 reasoning 上，正文为空
-                        raise ValueError("模型推理占满 max_tokens，正文为空")
-                    raise ValueError("模型返回空内容")
+                        raise ValueError(f"模型推理占满 max_tokens，正文为空{meta_note}")
+                    raise ValueError(f"模型返回空内容{meta_note}")
                 return content
             except Exception as exc:  # 网络、限流、鉴权等统一重试后降级
                 last_error = exc

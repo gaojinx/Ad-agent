@@ -1,6 +1,7 @@
 import pytest
 
 from app.config import get_settings
+from app.core import context as context_store
 from app.skills.registry import reload_skills
 
 
@@ -12,8 +13,19 @@ def isolate_log_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("SKILL_AUTOLEARN", "0")
     # 不加载运行期自动学习的技能，保证路由测试与真实技能库无关
     monkeypatch.setenv("SKILL_LOAD_AUTO", "0")
+
+    # 会话上下文：隔离内存并切断数据库访问（DAO 单测自行注入假引擎）
+    context_store.clear_memory()
+
+    def _no_db(*_args, **_kwargs):
+        raise RuntimeError("database disabled in tests")
+
+    monkeypatch.setattr(context_store, "_ro_engine", _no_db)
+    monkeypatch.setattr(context_store, "_rw_engine", _no_db)
+
     reload_skills()
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
     reload_skills()
+    context_store.clear_memory()

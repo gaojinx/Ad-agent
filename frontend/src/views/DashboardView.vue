@@ -69,6 +69,7 @@ const anomalies = computed<Anomaly[]>(() =>
     threshold: item.threshold,
     level: item.level,
     ratio: item.ratio ?? undefined,
+    unit: item.unit,
   })),
 )
 

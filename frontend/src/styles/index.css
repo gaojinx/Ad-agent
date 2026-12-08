@@ -2659,3 +2659,65 @@ body {
     flex: 1;
   }
 }
+
+/* ---------- 回答卡片：节点耗时 / 附件 / 截断 / 数值列 / 报告弹窗 ---------- */
+
+.pipeline-ms {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.file-note {
+  margin-bottom: 12px;
+}
+
+.file-note-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+}
+
+.file-chip {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.truncated-note {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--warning);
+  border-radius: 8px;
+  background: var(--warning-bg);
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.grid-box .num-cell {
+  text-align: right;
+}
+
+.grid-box .ag-header-cell.num-cell .ag-header-cell-label {
+  justify-content: flex-end;
+}
+
+.report-dialog-body {
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.sider-new-btn {
+  flex: none;
+  padding: 2px;
+  color: var(--muted);
+}
+
+.sider-new-btn:hover {
+  color: var(--brand);
+}

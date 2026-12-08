@@ -46,6 +46,15 @@ export function getApiToken(): string {
   }
 }
 
+export function setApiToken(token: string): void {
+  try {
+    if (token) window.localStorage.setItem(API_TOKEN_KEY, token)
+    else window.localStorage.removeItem(API_TOKEN_KEY)
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
 http.interceptors.request.use((config) => {
   const token = getSettingsToken()
   if (token) config.headers.set('X-Settings-Token', token)

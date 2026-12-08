@@ -1,7 +1,9 @@
 import { computed, ref, watch } from 'vue'
 
 import { defineStore } from 'pinia'
+import { ElMessageBox } from 'element-plus'
 
+import router from '@/router'
 import { getExamples, parseFile, postChatStream } from '@/api'
 import type {
   AttachmentMeta,
@@ -10,7 +12,9 @@ import type {
   ExampleItem,
   StreamNodeEvent,
 } from '@/api/types'
+import { ApiError, setApiToken } from '@/api/http'
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
+import { downloadText } from '@/utils/csv'
 
 export interface ChatMessage {
   id: string
@@ -24,6 +28,9 @@ export interface ChatMessage {
   ts?: number
   /** SSE 实时节点进度，仅 pending 期间存在，不落盘 */
   progress?: StreamNodeEvent[]
+  /** 本条回答的用户反馈，随会话持久化 */
+  feedback?: 'up' | 'down'
+  feedbackReason?: string
 }
 
 /** 一个对话会话：侧栏只展示一条入口，内部保存完整消息。 */
@@ -33,6 +40,8 @@ export interface Conversation {
   messages: ChatMessage[]
   createdAt: number
   updatedAt: number
+  /** 置顶：会话列表排序时排在最前 */
+  pinned?: boolean
 }
 
 /** 回收站中的对话：额外记录删除时间，用于计算保留期。 */
@@ -50,7 +59,7 @@ export interface QueuedItem {
 export interface NoticeItem {
   id: string
   ts: number
-  type: 'anomaly' | 'error'
+  type: 'anomaly' | 'error' | 'skill'
   title: string
   detail: string
   read: boolean
@@ -66,12 +75,34 @@ function newId(): string {
 const CONVERSATIONS_KEY = 'ad-agent:conversations'
 const TRASH_KEY = 'ad-agent:trash-conversations'
 const ACTIVE_CONVERSATION_KEY = 'ad-agent:active-conversation'
+const NOTICES_KEY = 'ad-agent:notices'
 // 旧版单会话存储：首次启动时迁移为一个对话，迁移后删除
 const LEGACY_HISTORY_KEY = 'ad-agent:chat-history'
 const LEGACY_SESSION_KEY = 'ad-agent:session-id'
 const MAX_CONVERSATIONS = 50
 const MAX_PERSISTED = 20
 const MAX_TRASH = 100
+
+/** 通知持久化：刷新后仍能看到最近的异常/失败/技能学习提醒 */
+function loadNotices(): NoticeItem[] {
+  try {
+    const raw = window.localStorage.getItem(NOTICES_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter(
+        (item): item is NoticeItem =>
+          !!item &&
+          typeof item === 'object' &&
+          typeof (item as NoticeItem).id === 'string' &&
+          typeof (item as NoticeItem).title === 'string',
+      )
+      .slice(0, 20)
+  } catch {
+    return []
+  }
+}
 /** 回收站保留天数：到期后自动清理 */
 export const TRASH_RETENTION_DAYS = 30
 const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
@@ -119,6 +150,7 @@ function normalizeConversation(input: unknown): Conversation | null {
     messages,
     createdAt,
     updatedAt: Number(item.updatedAt) || createdAt,
+    pinned: Boolean(item.pinned),
   }
 }
 
@@ -236,9 +268,11 @@ export const useChatStore = defineStore('chat', () => {
   const messages = computed<ChatMessage[]>(() => activeConversation.value?.messages ?? [])
   const sessionId = computed(() => activeConversation.value?.id ?? '')
   const activeConversationId = computed(() => activeConversation.value?.id ?? '')
-  /** 按最近更新时间倒序，供侧栏展示 */
+  /** 置顶优先，其余按最近更新时间倒序，供侧栏展示 */
   const sortedConversations = computed(() =>
-    [...conversations.value].sort((a, b) => b.updatedAt - a.updatedAt),
+    [...conversations.value].sort(
+      (a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false) || b.updatedAt - a.updatedAt,
+    ),
   )
 
   watch(
@@ -274,7 +308,7 @@ export const useChatStore = defineStore('chat', () => {
 
   const examples = ref<ExampleItem[]>(FALLBACK_EXAMPLES)
 
-  /** 开启新对话：保留旧对话，新建一条空白会话并切换过去。 */
+  /** 开启新对话：保留旧对话，新建一条空白会话并切换过去；排队中的问题不丢弃。 */
   function newConversation(): void {
     const current = activeConversation.value
     if (current && !current.messages.length) {
@@ -285,7 +319,6 @@ export const useChatStore = defineStore('chat', () => {
     const conv = createConversation()
     conversations.value = [conv, ...conversations.value].slice(0, MAX_CONVERSATIONS)
     activeId.value = conv.id
-    queue.value = []
     highlight.value = null
   }
 
@@ -321,7 +354,6 @@ export const useChatStore = defineStore('chat', () => {
     if (!conversations.value.length) conversations.value = [createConversation()]
     if (targetIds.has(activeId.value)) {
       activeId.value = [...conversations.value].sort((a, b) => b.updatedAt - a.updatedAt)[0].id
-      queue.value = []
       highlight.value = null
     }
     return targetIds.size
@@ -381,8 +413,20 @@ export const useChatStore = defineStore('chat', () => {
     highlight.value = { id, ts: Date.now() }
   }
 
-  const notices = ref<NoticeItem[]>([])
+  const notices = ref<NoticeItem[]>(loadNotices())
   const unreadNotices = computed(() => notices.value.filter((item) => !item.read).length)
+
+  watch(
+    notices,
+    (list) => {
+      try {
+        window.localStorage.setItem(NOTICES_KEY, JSON.stringify(list.slice(0, 20)))
+      } catch {
+        /* localStorage 不可用时忽略 */
+      }
+    },
+    { deep: true },
+  )
 
   function pushNotice(type: NoticeItem['type'], title: string, detail: string): void {
     notices.value = [{ id: newId(), ts: Date.now(), type, title, detail, read: false }, ...notices.value].slice(0, 20)
@@ -416,6 +460,31 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  /** 进行中请求的中断句柄：停止生成用 */
+  const controllers = new Map<string, AbortController>()
+
+  function stop(messageId: string): void {
+    controllers.get(messageId)?.abort()
+  }
+
+  function isAbortError(error: unknown): boolean {
+    return error instanceof DOMException && error.name === 'AbortError'
+  }
+
+  /** 后端开启 API_TOKEN 后 401：弹窗收集令牌，写入 localStorage 供后续请求自动携带 */
+  async function promptApiToken(): Promise<string | null> {
+    try {
+      const { value } = await ElMessageBox.prompt(
+        '后端已开启访问鉴权（API_TOKEN），请输入访问令牌后重试。令牌会保存在本机浏览器。',
+        '需要访问令牌',
+        { confirmButtonText: '确认', cancelButtonText: '取消', inputType: 'password' },
+      )
+      return value?.trim() || null
+    } catch {
+      return null
+    }
+  }
+
   async function run(
     id: string,
     payload: ChatRequest,
@@ -424,19 +493,29 @@ export const useChatStore = defineStore('chat', () => {
     const target = ownerOf(id)?.messages.find((message) => message.id === id)
     if (!target) return
     const conversation = ownerOf(id)
-    try {
-      const attachmentIds = await uploadAttachments(attachments)
+
+    const controller = new AbortController()
+    controllers.set(id, controller)
+    // 附件只上传一次；401 重试时复用 file_id
+    let attachmentIds: string[] | null = null
+
+    const send = async (): Promise<void> => {
+      if (attachmentIds === null) attachmentIds = await uploadAttachments(attachments)
       target.response = await postChatStream(
         { ...payload, attachment_ids: attachmentIds },
         {
           onNode: (event) => {
             target.progress = [...(target.progress ?? []), event]
           },
+          signal: controller.signal,
         },
       )
+    }
+
+    const finishSuccess = (): void => {
       target.progress = undefined
       target.status = 'success'
-      const anomalies = target.response.anomalies ?? []
+      const anomalies = target.response?.anomalies ?? []
       if (anomalies.length) {
         pushNotice(
           'anomaly',
@@ -447,11 +526,50 @@ export const useChatStore = defineStore('chat', () => {
             .slice(0, 80),
         )
       }
-    } catch (error) {
+    }
+
+    const fail = (message: string): void => {
       target.status = 'error'
-      target.error = error instanceof Error ? error.message : '请求失败，请稍后重试'
-      pushNotice('error', '请求执行失败', target.error.slice(0, 80))
+      target.error = message
+      pushNotice('error', '请求执行失败', message.slice(0, 80))
+    }
+
+    let authRetried = false
+    try {
+      try {
+        await send()
+        finishSuccess()
+      } catch (error) {
+        if (isAbortError(error)) {
+          target.status = 'error'
+          target.error = '已停止生成'
+        } else if (error instanceof ApiError && error.status === 401 && !authRetried) {
+          // 令牌缺失/失效：收集一次并重试
+          authRetried = true
+          const token = await promptApiToken()
+          if (!token) {
+            fail('需要 API 访问令牌：可在「设置 → 数据管理」填写后重试')
+          } else {
+            setApiToken(token)
+            try {
+              await send()
+              finishSuccess()
+            } catch (retryError) {
+              fail(
+                isAbortError(retryError)
+                  ? '已停止生成'
+                  : retryError instanceof Error
+                    ? retryError.message
+                    : '请求失败，请稍后重试',
+              )
+            }
+          }
+        } else {
+          fail(error instanceof Error ? error.message : '请求失败，请稍后重试')
+        }
+      }
     } finally {
+      controllers.delete(id)
       if (conversation) conversation.updatedAt = Date.now()
       processQueue()
     }
@@ -539,7 +657,8 @@ export const useChatStore = defineStore('chat', () => {
     const attachments = target.attachments
     conv.messages.splice(index, 1)
     const assistantId = newId()
-    conv.messages.push({
+    // 原位插入新的 pending 气泡：重试历史消息时回答不会跑到对话末尾
+    conv.messages.splice(index, 0, {
       id: assistantId,
       role: 'assistant',
       text: '',
@@ -556,6 +675,85 @@ export const useChatStore = defineStore('chat', () => {
       if (result.items.length) examples.value = result.items
     } catch {
       examples.value = FALLBACK_EXAMPLES
+    }
+  }
+
+  /** 从其他页面（看板/评估）发起提问：先切回问数页再发送 */
+  async function navigateAsk(question: string): Promise<void> {
+    const text = question.trim()
+    if (!text) return
+    if (router.currentRoute.value.path !== '/chat') await router.push('/chat')
+    await ask(text)
+  }
+
+  function renameConversation(id: string, title: string): boolean {
+    const conv = conversations.value.find((item) => item.id === id)
+    const clean = title.trim().replace(/\s+/g, ' ')
+    if (!conv || !clean) return false
+    conv.title = clean // 重命名不改 updatedAt，排序保持不变
+    return true
+  }
+
+  function togglePinned(id: string): void {
+    const conv = conversations.value.find((item) => item.id === id)
+    if (!conv) return
+    conv.pinned = !conv.pinned
+  }
+
+  /** 删除一组问答（用户消息 + 紧随的回答）；删除的是用户消息时连带回答。 */
+  function removePair(messageId: string): boolean {
+    for (const conv of conversations.value) {
+      const index = conv.messages.findIndex((message) => message.id === messageId)
+      if (index < 0) continue
+      const count =
+        conv.messages[index].role === 'user' && conv.messages[index + 1]?.role === 'assistant'
+          ? 2
+          : 1
+      conv.messages.splice(index, count)
+      conv.updatedAt = Date.now()
+      return true
+    }
+    return false
+  }
+
+  /** 把整个对话导出为 Markdown 文件 */
+  function exportConversation(id: string): boolean {
+    const conv = conversations.value.find((item) => item.id === id)
+    if (!conv) return false
+    const lines: string[] = [`# ${conv.title}`, '']
+    for (const message of conv.messages) {
+      if (message.role === 'user') {
+        lines.push('## 提问', '', message.text || '（仅附件）', '')
+        const names = (message.attachments ?? []).map((item) => item.name).filter(Boolean)
+        if (names.length) lines.push(`> 附件：${names.join('、')}`, '')
+      } else if (message.status === 'success') {
+        lines.push('### 回答', '', message.response?.report || '（无报告内容）', '')
+      } else if (message.status === 'error') {
+        lines.push('### 回答（失败）', '', message.error || '请求失败', '')
+      }
+    }
+    const safeName = conv.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || '对话'
+    downloadText(`ad-agent-${safeName}`, lines.join('\n'))
+    return true
+  }
+
+  /** 记录单条回答的反馈（点赞/点踩），随会话持久化 */
+  function setMessageFeedback(
+    messageId: string,
+    feedback: 'up' | 'down' | null,
+    reason?: string,
+  ): void {
+    for (const conv of conversations.value) {
+      const message = conv.messages.find((item) => item.id === messageId)
+      if (!message) continue
+      if (feedback === null) {
+        message.feedback = undefined
+        message.feedbackReason = undefined
+      } else {
+        message.feedback = feedback
+        message.feedbackReason = reason
+      }
+      return
     }
   }
 
@@ -578,6 +776,7 @@ export const useChatStore = defineStore('chat', () => {
     highlightMessage,
     notices,
     unreadNotices,
+    pushNotice,
     markNoticesRead,
     clearNotices,
     trash,
@@ -591,6 +790,13 @@ export const useChatStore = defineStore('chat', () => {
     emptyTrash,
     purgeExpiredTrash,
     conversationHasPending,
+    renameConversation,
+    togglePinned,
+    exportConversation,
+    removePair,
+    setMessageFeedback,
+    navigateAsk,
+    stop,
     ask,
     resend,
     sendQueuedNow,

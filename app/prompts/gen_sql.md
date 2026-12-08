@@ -28,12 +28,19 @@ $date_range
 8. 用户问“有没有异常 / 超标 / 偏高”时，必须返回对应指标列（cpl/ctr/cvr/roi/cpm）、对象列 plan_id、plan_name（或 channel），否则无法判断。
 9. 用户问“最高 / 最低 / 排名”时，必须使用 ORDER BY + LIMIT。
 10. 问题按渠道/计划/创意筛选时，结果中必须保留对应维度列（channel、plan_name、creative_title），不能只写在 WHERE 条件里。
+11. [用户问题] 可能是补全了上下文的改写句（已并入上一轮的时间/渠道），按改写句字面理解即可；[上下文提示] 是上一轮已知信息，仅当问题本身信息不足时参考，与问题冲突时以问题为准；[历史会话摘要] 只作背景，不要重复已给过的结论。
 
 [技能指引]
 $skill_guidance
 
 [上一轮错误，若有]
 $validate_msg
+
+[历史会话摘要]
+$context_summary
+
+[上下文提示]
+$context_hint
 
 [用户问题]
 $question

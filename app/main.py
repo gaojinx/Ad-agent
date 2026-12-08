@@ -19,6 +19,7 @@ from app.config import (
     model_profiles,
     update_runtime_settings,
 )
+from app.core import context as context_store
 from app.core import dashboard, db, eval_report, meta_store, scheduler
 from app.core.attachments import MAX_FILE_BYTES, AttachmentError, parse_upload
 from app.core.graph import public_response, run_agent, stream_agent
@@ -88,6 +89,7 @@ class SettingsUpdate(BaseModel):
     llm_timeout_sec: int | None = Field(default=None, ge=5, le=300)
     llm_models: list[ModelProfileUpdate] | None = Field(default=None, max_length=20)
     llm_active_model: str | None = Field(default=None, max_length=64)
+    vision_model: str | None = Field(default=None, max_length=128)
     sql_timeout_sec: int | None = Field(default=None, ge=1, le=120)
     sql_max_rows: int | None = Field(default=None, ge=1, le=5000)
     mysql_host: str | None = Field(default=None, max_length=255)
@@ -402,6 +404,18 @@ def test_settings() -> dict[str, Any]:
     }
 
 
+@app.post("/settings/test-db", dependencies=[Depends(require_settings_token)])
+def test_db_connection() -> dict[str, Any]:
+    """用当前数据源配置做一次数据库连通性检查。"""
+    started = time.perf_counter()
+    ok, message = db.ping()
+    return {
+        "ok": ok,
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+        "message": message,
+    }
+
+
 @app.post("/chat", dependencies=[Depends(require_api_token)])
 def chat(request: ChatRequest) -> dict[str, Any]:
     try:
@@ -474,6 +488,27 @@ def parse_file(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return record
+
+
+@app.get("/sessions", dependencies=[Depends(require_api_token)])
+def list_sessions(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+    """会话列表（chat_session 表，按最近活跃排序）。"""
+    try:
+        return {"items": context_store.list_sessions(limit)}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"会话列表读取失败：{exc}") from exc
+
+
+@app.get("/sessions/{session_id}/turns", dependencies=[Depends(require_api_token)])
+def session_turns(session_id: str, limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+    """单个会话的轮次记录（数据库为准，用于前端恢复历史）。"""
+    try:
+        turns = context_store.load_turns(session_id, limit)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"会话记录读取失败：{exc}") from exc
+    if turns is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"session_id": session_id, "turns": turns}
 
 
 def _task_payload(task: dict[str, Any]) -> dict[str, Any]:

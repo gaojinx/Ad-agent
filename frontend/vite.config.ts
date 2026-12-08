@@ -20,4 +20,28 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        // 按库拆分长缓存：业务代码更新时不必重新下载 Vue / Element Plus / AG Grid
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('ag-grid')) return 'vendor-ag-grid'
+          if (id.includes('echarts') || id.includes('zrender')) return 'vendor-echarts'
+          if (id.includes('element-plus') || id.includes('@element-plus')) return 'vendor-element'
+          if (id.includes('marked') || id.includes('dompurify')) return 'vendor-markdown'
+          if (
+            id.includes('@vue/') ||
+            id.includes('/vue/') ||
+            id.includes('vue-router') ||
+            id.includes('pinia')
+          ) {
+            return 'vendor-vue'
+          }
+          return 'vendor'
+        },
+      },
+    },
+  },
 })

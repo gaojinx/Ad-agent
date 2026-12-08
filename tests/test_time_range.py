@@ -100,6 +100,21 @@ def test_absolute_date_and_month():
     )
 
 
+def test_yesterday_and_today_combined():
+    # 以数据最新日作为“今天”，组合表达应返回两天而不是只取今天
+    assert resolve_date_range("昨天和今天的消耗对比", date(2026, 12, 9)) == (
+        date(2026, 12, 8),
+        date(2026, 12, 9),
+    )
+
+
+def test_day_before_yesterday():
+    assert resolve_date_range("前天消耗", date(2026, 12, 9)) == (
+        date(2026, 12, 7),
+        date(2026, 12, 7),
+    )
+
+
 def test_unmatched_expression_is_marked():
     start, end, matched = resolve_date_range_detail("双十一各计划消耗", date(2026, 12, 9))
     assert matched is False

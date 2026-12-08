@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 
-import { Delete, RefreshLeft, Remove } from '@element-plus/icons-vue'
+import { Delete, Download, RefreshLeft, Remove } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
+import { getSessionTurns, usingMock } from '@/api'
+import type { SessionTurn } from '@/api/types'
 import { useChatStore } from '@/stores/chat'
+import type { ChatMessage } from '@/stores/chat'
 
 const chatStore = useChatStore()
 
 const messageCount = computed(() => chatStore.messages.length)
 const noticeCount = computed(() => chatStore.notices.length)
+const restoring = ref(false)
 
 const localKeys = ['ad-agent:settings', 'ad-agent:settings-token']
 
@@ -23,6 +27,78 @@ async function confirmAction(message: string): Promise<boolean> {
     return true
   } catch {
     return false
+  }
+}
+
+function restoredId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+/** 服务端轮次 -> 本地消息对；assistant 侧拼最小可渲染的 response。 */
+function turnsToMessages(turns: SessionTurn[]): ChatMessage[] {
+  const messages: ChatMessage[] = []
+  for (const turn of turns) {
+    messages.push({
+      id: restoredId(),
+      role: 'user',
+      text: turn.question,
+      status: 'success',
+    })
+    messages.push({
+      id: restoredId(),
+      role: 'assistant',
+      text: '',
+      question: turn.question,
+      status: 'success',
+      response: {
+        request_id: '',
+        question: turn.question,
+        intent: turn.intent === 'unsafe' || turn.intent === 'out_of_scope' ? turn.intent : 'in_scope',
+        intent_reason: '',
+        sql: turn.sql,
+        sql_valid: Boolean(turn.sql),
+        validate_msg: '',
+        retry_count: 0,
+        columns: [],
+        column_meta: [],
+        rows: [],
+        row_count: 0,
+        truncated: false,
+        anomalies: [],
+        report: turn.answer,
+        trace: [],
+        latency_ms: 0,
+        model: '',
+        created_at: turn.created_at,
+      },
+    })
+  }
+  return messages
+}
+
+async function restoreFromServer(): Promise<void> {
+  if (!chatStore.sessionId) return
+  if (usingMock) {
+    ElMessage.info('模拟模式未连接后端，无法恢复服务端会话')
+    return
+  }
+  restoring.value = true
+  try {
+    const { turns } = await getSessionTurns(chatStore.sessionId, 50)
+    if (!turns.length) {
+      ElMessage.info('服务端暂无当前会话的轮次记录')
+      return
+    }
+    if (!(await confirmAction(`已从服务端取到 ${turns.length} 轮记录，将替换当前会话的本地消息展示。`))) {
+      return
+    }
+    chatStore.messages.splice(0, chatStore.messages.length, ...turnsToMessages(turns))
+    ElMessage.success(`已恢复 ${turns.length} 轮服务端记录`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '恢复失败，请稍后重试')
+  } finally {
+    restoring.value = false
   }
 }
 
@@ -64,6 +140,23 @@ async function clearLocalSettings(): Promise<void> {
             <span>项目</span>
             <span>说明</span>
             <span>操作</span>
+          </div>
+
+          <div class="list-row manage-row">
+            <div class="list-cell">
+              <div class="list-cell-strong">
+                <el-icon :size="14"><Download /></el-icon>
+                从服务器恢复本会话
+              </div>
+            </div>
+            <div class="list-cell list-cell-sub">
+              本地最多保留最近 20 条消息；服务端按会话完整存档，可拉取最近 50 轮补齐展示。
+            </div>
+            <div class="list-cell list-actions manage-action">
+              <el-button size="small" :loading="restoring" :disabled="!chatStore.sessionId" @click="restoreFromServer">
+                恢复
+              </el-button>
+            </div>
           </div>
 
           <div class="list-row manage-row">

@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "LongCat-2.5"
     llm_timeout_sec: int = 60
-    # 多模型配置：[{name, base_url, model, api_key, timeout_sec}]
+    # 多模型配置：[{name, base_url, model, api_key, timeout_sec, thinking}]；
+    # thinking 取 "enabled"/"disabled" 控制思考模型（如 LongCat），缺省不传该参数
     llm_models: list[dict[str, Any]] = []
     llm_active_model: str = ""
 
@@ -64,6 +65,13 @@ class Settings(BaseSettings):
     embedding_api_model: str = ""
     embedding_api_timeout_sec: int = 30
     meta_top_k: int = 6
+
+    # 上下文管理（结构化多轮 + 历史注入 + 摘要）
+    context_enabled: bool = True
+    context_history_turns: int = 3  # 注入 LLM 的最近轮数
+    context_history_chars: int = 4000  # 历史消息 + 摘要的字符预算
+    context_summary_turns: int = 12  # 超过该轮数开始摘要压缩
+    context_memory_turns: int = 12  # 内存保留的最近轮数
 
     # 可观测
     langfuse_enabled: bool = False

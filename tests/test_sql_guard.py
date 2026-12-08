@@ -113,6 +113,21 @@ def test_guard_bypasses_blocked(sql):
     assert not result.ok, f"应当拦截：{sql}"
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT @@version FROM ad_plan",
+        "SELECT @@hostname, @@datadir FROM ad_plan",
+        "SELECT CONNECTION_ID() FROM ad_plan",
+        "SELECT CURRENT_USER FROM ad_plan",
+    ],
+)
+def test_system_variables_blocked(sql):
+    """@@version 会被 sqlglot 解析成 SessionParameter，必须单独拦截。"""
+    result = validate_sql(sql, known_columns=KNOWN)
+    assert not result.ok, f"应当拦截：{sql}"
+
+
 def test_literal_dangerous_words_allowed():
     for sql in (
         "SELECT plan_name FROM ad_plan WHERE plan_name LIKE '%delete from%'",

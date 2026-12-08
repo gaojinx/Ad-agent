@@ -32,6 +32,8 @@ FORBIDDEN_FUNCTIONS = {
     "user",
     "database",
     "version",
+    "connection_id",
+    "last_insert_id",
     "current_user",
     "session_user",
     "system_user",
@@ -195,9 +197,11 @@ def validate_sql(
     for column in statement.find_all(exp.Column):
         if column.name.startswith("@@"):
             return _fail("不允许读取系统变量（@@）")
-    system_variable = getattr(exp, "SystemVariable", None)
-    if system_variable is not None and statement.find(system_variable):
-        return _fail("不允许读取系统变量（@@）")
+    # sqlglot 会把 @@version 解析为 SessionParameter，需要单独拦截
+    for node_name in ("SystemVariable", "SessionParameter"):
+        node_type = getattr(exp, node_name, None)
+        if node_type is not None and statement.find(node_type):
+            return _fail("不允许读取系统变量（@@）")
 
     # 5. 自动 LIMIT + OFFSET 收紧
     warnings: list[str] = []

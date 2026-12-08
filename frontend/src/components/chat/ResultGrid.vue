@@ -49,6 +49,7 @@ function formatCell(value: unknown, meta?: ColumnMeta): string {
 const columnDefs = computed<ColDef[]>(() =>
   props.columns.map((key) => {
     const meta = metaMap.value.get(key)
+    const numeric = meta?.type === 'currency' || meta?.type === 'percent' || meta?.type === 'number'
     return {
       field: key,
       headerName: meta?.label ?? fieldLabel(key),
@@ -57,6 +58,8 @@ const columnDefs = computed<ColDef[]>(() =>
       resizable: true,
       sortable: true,
       filter: true,
+      cellClass: numeric ? 'num-cell' : undefined,
+      headerClass: numeric ? 'num-cell' : undefined,
       valueFormatter: (params: ValueFormatterParams) => formatCell(params.value, meta),
     }
   }),

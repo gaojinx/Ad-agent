@@ -17,6 +17,8 @@ import type {
   PlanStat,
   ScheduledTask,
   ScheduledTaskPayload,
+  SessionListResponse,
+  SessionTurnsResponse,
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
@@ -133,6 +135,8 @@ function mockSettingsPayload(): SettingsResponse {
     llm_configured: Boolean(settings.llm_api_key),
     llm_models: mockProfiles(settings),
     llm_active_model: settings.llm_active_model || settings.llm_model,
+    vision_model: '',
+    vision_configured: false,
     sql_timeout_sec: settings.sql_timeout_sec,
     sql_max_rows: settings.sql_max_rows,
     mysql_host: settings.mysql_host,
@@ -191,6 +195,8 @@ function baseResponse(question: string): ChatResponse {
     question,
     intent: 'in_scope',
     intent_reason: '属于短视频投放数据查询',
+    attachments: [],
+    skill: '',
     sql: '',
     sql_valid: false,
     validate_msg: '',
@@ -201,6 +207,7 @@ function baseResponse(question: string): ChatResponse {
     row_count: 0,
     truncated: false,
     anomalies: [],
+    period_changes: [],
     report: '',
     trace: [],
     latency_ms: 0,
@@ -209,12 +216,7 @@ function baseResponse(question: string): ChatResponse {
   }
 }
 
-function attachmentNote(count: number): string {
-  if (!count) return ''
-  return `> 已收到 ${count} 个附件（当前为演示模式，不会解析附件内容；接入后端后可提取文档数据或识别图片）\n\n`
-}
-
-function mockInScope(question: string, attachmentCount = 0): ChatResponse {
+function mockInScope(question: string): ChatResponse {
   const response = baseResponse(question)
   return {
     ...response,
@@ -233,6 +235,7 @@ ORDER BY cost DESC
 LIMIT 500`,
     sql_valid: true,
     validate_msg: 'ok',
+    skill: 'anomaly_diagnosis',
     columns: PLAN_COLUMNS,
     column_meta: PLAN_COLUMN_META,
     rows: PLAN_ROWS,
@@ -249,7 +252,33 @@ LIMIT 500`,
         date: '2026-12-03',
       },
     ],
-    report: attachmentNote(attachmentCount) + REPORT_MARKDOWN,
+    period_changes: [
+      {
+        metric: 'cost',
+        metric_name: '消耗',
+        object: '抖音-线索-03',
+        current: 1816651.03,
+        previous: 1500702.4,
+        change: 0.2105,
+      },
+      {
+        metric: 'cpl',
+        metric_name: '线索成本',
+        object: '抖音-线索-03',
+        current: 386.6,
+        previous: 298.2,
+        change: 0.2964,
+      },
+      {
+        metric: 'cost',
+        metric_name: '消耗',
+        object: '抖音-线索-01',
+        current: 465788.67,
+        previous: 512330.15,
+        change: -0.0909,
+      },
+    ],
+    report: REPORT_MARKDOWN,
     trace: [
       { node: 'intent', status: 'success', duration_ms: 320, summary: '判定为投放数据查询' },
       { node: 'retrieve_meta', status: 'success', duration_ms: 180, summary: '命中 ad_stat / ad_plan / cpl 口径' },
@@ -326,6 +355,32 @@ function mockEmpty(question: string): ChatResponse {
   }
 }
 
+function mockAttachmentAnswer(question: string, attachmentIds: string[]): ChatResponse {
+  const names = attachmentIds.map((id) =>
+    id.replace(/^mock_/, '').replace(/_\d+$/, ''),
+  )
+  return {
+    ...baseResponse(question),
+    intent: 'in_scope',
+    intent_reason: '问题针对已上传附件内容',
+    attachments: names,
+    report: `## 结论
+已读取 ${names.length} 个附件（**演示模式**，接入后端后会解析文档或识别图片内容）。
+
+- 附件：${names.join('、')}
+- 当前为本地模拟数据，回答不代表附件真实内容。
+
+## 建议
+1. 将 \`VITE_USE_MOCK\` 设为 \`false\` 并启动后端，即可基于附件内容回答。
+2. 表格类附件可直接追问「消耗最高的计划是哪个」这类问题。`,
+    trace: [
+      { node: 'intent', status: 'success', duration_ms: 240, summary: '判定为附件问答' },
+      { node: 'answer_attachment', status: 'success', duration_ms: 900, summary: `解析 ${names.length} 个附件并生成回答` },
+    ],
+    latency_ms: 1140,
+  }
+}
+
 async function mockPostChat(payload: ChatRequest): Promise<ChatResponse> {
   // 模拟真实 Agent 的多步执行耗时，也让"消息列队"可被真实触发
   await delay(2600)
@@ -340,10 +395,13 @@ async function mockPostChat(payload: ChatRequest): Promise<ChatResponse> {
   if (/天气|股票|写诗|翻译|新闻/i.test(question)) {
     return mockOutOfScope(question)
   }
-  if (/没有数据|空结果|不存在/.test(question) && !attachmentIds.length) {
+  if (attachmentIds.length) {
+    return mockAttachmentAnswer(question, attachmentIds)
+  }
+  if (/没有数据|空结果|不存在/.test(question)) {
     return mockEmpty(question)
   }
-  return mockInScope(question, attachmentIds.length)
+  return mockInScope(question)
 }
 
 const MOCK_NODES = [
@@ -979,4 +1037,19 @@ export const trashSkill = useMock ? mockTrashSkill : realApi.trashSkill
 export const restoreSkill = useMock ? mockRestoreSkill : realApi.restoreSkill
 export const purgeSkill = useMock ? mockPurgeSkill : realApi.purgeSkill
 export const emptySkillTrash = useMock ? mockEmptySkillTrash : realApi.emptySkillTrash
+
+/* ---------- 会话上下文（mock 模式无后端存档） ---------- */
+
+async function mockGetSessions(): Promise<SessionListResponse> {
+  await delay(120)
+  return { items: [] }
+}
+
+async function mockGetSessionTurns(sessionId: string): Promise<SessionTurnsResponse> {
+  await delay(120)
+  return { session_id: sessionId, turns: [] }
+}
+
+export const getSessions = useMock ? mockGetSessions : realApi.getSessions
+export const getSessionTurns = useMock ? mockGetSessionTurns : realApi.getSessionTurns
 export { useMock as usingMock }

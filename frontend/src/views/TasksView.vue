@@ -4,6 +4,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import {
   Delete,
   EditPen,
+  Loading,
   Plus,
   Refresh,
   Search,
@@ -14,9 +15,22 @@ import {
 import { ElMessage } from 'element-plus'
 
 import type { ScheduledTask, ScheduledTaskPayload } from '@/api/types'
+import ReportMarkdown from '@/components/chat/ReportMarkdown.vue'
+import { useChatStore } from '@/stores/chat'
 import { useTasksStore } from '@/stores/tasks'
 
 const store = useTasksStore()
+const chatStore = useChatStore()
+
+/** 常用执行问题预设，点击填入输入框 */
+const QUESTION_PRESETS = [
+  { label: '昨日投放日报', question: '生成昨日投放日报' },
+  { label: '异常巡检', question: '最近 7 天有没有线索成本异常的计划' },
+  { label: '渠道对比', question: '最近 7 天各渠道的消耗和线索成本对比' },
+]
+
+const TASK_DRAFT_KEY = 'ad-agent:task-draft'
+const FAILED_NOTICE_KEY = 'ad-agent:notified-task-failures'
 
 const keyword = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
@@ -39,6 +53,8 @@ const filteredTasks = computed(() => {
 const reportVisible = ref(false)
 const reportTitle = ref('')
 const reportText = ref('')
+/** 任务运行失败时的错误信息，随报告弹窗展示 */
+const reportError = ref('')
 
 const editorVisible = ref(false)
 const editingId = ref('')
@@ -128,17 +144,19 @@ async function saveTask(): Promise<void> {
 }
 
 function viewReport(task: ScheduledTask): void {
-  if (!task.last_report) {
+  if (!task.last_report && task.last_status !== 'failed') {
     ElMessage.info('该任务还没有运行报告，可点击「运行」立即执行')
     return
   }
   reportTitle.value = task.name
   reportText.value = task.last_report
+  reportError.value = task.last_status === 'failed' ? task.last_error : ''
   reportVisible.value = true
 }
 
 async function runTaskNow(task: ScheduledTask): Promise<void> {
   const result = await store.run(task)
+  reportError.value = result.ok ? '' : result.error
   if (result.ok) {
     reportTitle.value = result.name
     reportText.value = result.report
@@ -146,8 +164,60 @@ async function runTaskNow(task: ScheduledTask): Promise<void> {
   }
 }
 
+/** 读取问数页「设为定时任务」带入的草稿，打开即预填 */
+function consumeTaskDraft(): boolean {
+  try {
+    const raw = window.localStorage.getItem(TASK_DRAFT_KEY)
+    if (!raw) return false
+    window.localStorage.removeItem(TASK_DRAFT_KEY)
+    const draftData = JSON.parse(raw) as { name?: string; question?: string }
+    if (draftData.question?.trim()) {
+      resetDraft()
+      draft.name = (draftData.name ?? '').slice(0, 64) || '定时分析任务'
+      draft.question = draftData.question.trim().slice(0, 500)
+      return true
+    }
+  } catch {
+    /* 草稿解析失败按普通新建处理 */
+  }
+  return false
+}
+
+/** 调度产生的失败任务推入通知中心；同一任务只提醒一次，直到它再次成功 */
+function notifyFailedTasks(): void {
+  const failed = store.tasks.filter((task) => task.last_status === 'failed')
+  if (!failed.length) return
+  let seen: string[] = []
+  try {
+    seen = JSON.parse(window.localStorage.getItem(FAILED_NOTICE_KEY) ?? '[]') as string[]
+  } catch {
+    seen = []
+  }
+  const fresh = failed.filter((task) => !seen.includes(task.id))
+  for (const task of fresh) {
+    chatStore.pushNotice(
+      'error',
+      `定时任务「${task.name}」运行失败`,
+      task.last_error || '执行失败，请查看任务详情',
+    )
+  }
+  // 仍失败的保留已提醒标记，已恢复成功的不保留（下次再失败会重新提醒）
+  const stillFailed = failed.map((task) => task.id)
+  const next = [...new Set([...seen.filter((id) => stillFailed.includes(id)), ...stillFailed])]
+  try {
+    window.localStorage.setItem(FAILED_NOTICE_KEY, JSON.stringify(next))
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
 onMounted(() => {
-  void store.load()
+  const hasDraft = consumeTaskDraft()
+  void store.load().then(notifyFailedTasks)
+  if (hasDraft) {
+    editingId.value = ''
+    editorVisible.value = true
+  }
 })
 </script>
 
@@ -220,8 +290,18 @@ onMounted(() => {
             <div class="list-cell">
               <div class="list-cell-strong">{{ splitTime(task.last_run_at).date }}</div>
               <div class="list-cell-sub">{{ splitTime(task.last_run_at).clock }}</div>
+              <el-tooltip
+                v-if="task.last_status === 'failed' && task.last_error"
+                :content="task.last_error"
+                placement="top"
+                :show-after="150"
+              >
+                <el-tag size="small" effect="light" type="danger" class="task-status-tag">
+                  失败
+                </el-tag>
+              </el-tooltip>
               <el-tag
-                v-if="task.last_status"
+                v-else-if="task.last_status"
                 size="small"
                 effect="light"
                 :type="task.last_status === 'failed' ? 'danger' : 'success'"
@@ -247,8 +327,17 @@ onMounted(() => {
                 </el-icon>
                 {{ task.enabled ? '停用' : '启用' }}
               </button>
-              <button class="row-action pill" type="button" @click="runTaskNow(task)">
-                <el-icon :size="14"><VideoPlay /></el-icon>运行
+              <button
+                class="row-action pill"
+                type="button"
+                :disabled="!!store.runningId"
+                @click="runTaskNow(task)"
+              >
+                <el-icon :size="14" :class="{ 'is-loading': store.runningId === task.id }">
+                  <Loading v-if="store.runningId === task.id" />
+                  <VideoPlay v-else />
+                </el-icon>
+                {{ store.runningId === task.id ? '运行中' : '运行' }}
               </button>
               <button class="row-action" type="button" @click="openEdit(task)">
                 <el-icon :size="14"><EditPen /></el-icon>编辑
@@ -281,6 +370,18 @@ onMounted(() => {
           <el-input v-model="draft.name" maxlength="64" placeholder="例如：每日投放日报" />
         </el-form-item>
         <el-form-item label="执行问题">
+          <div class="preset-row">
+            <el-tag
+              v-for="preset in QUESTION_PRESETS"
+              :key="preset.question"
+              size="small"
+              effect="plain"
+              class="preset-tag"
+              @click="draft.question = preset.question"
+            >
+              {{ preset.label }}
+            </el-tag>
+          </div>
           <el-input
             v-model="draft.question"
             type="textarea"
@@ -297,7 +398,14 @@ onMounted(() => {
             </el-select>
           </el-form-item>
           <el-form-item label="执行时间">
-            <el-input v-model="draft.time" placeholder="09:00" />
+            <el-time-select
+              v-model="draft.time"
+              start="00:00"
+              end="23:45"
+              step="00:15"
+              placeholder="选择时间"
+              class="full-width"
+            />
           </el-form-item>
         </div>
         <el-form-item>
@@ -312,8 +420,19 @@ onMounted(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="reportVisible" :title="reportTitle" width="680px">
-      <pre class="report-pre">{{ reportText }}</pre>
+    <el-dialog v-model="reportVisible" :title="reportTitle" width="720px">
+      <div class="report-dialog-body">
+        <el-alert
+          v-if="reportError"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`任务运行失败：${reportError}`"
+          class="report-error"
+        />
+        <ReportMarkdown v-if="reportText" :markdown="reportText" />
+        <el-empty v-else-if="!reportError" description="该任务暂无可用报告" />
+      </div>
     </el-dialog>
   </div>
 </template>

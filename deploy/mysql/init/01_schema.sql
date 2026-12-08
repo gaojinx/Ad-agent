@@ -77,6 +77,33 @@ CREATE TABLE IF NOT EXISTS eval_run (
   PRIMARY KEY (run_id, case_id)
 ) COMMENT='评估运行记录';
 
+-- 会话上下文（app/core/context.py：内存 L1 + 本表 L2 读穿透）
+-- 写路径是应用自身的参数化 INSERT（RW 账号）；LLM 生成的 SQL 仍只走只读账号
+CREATE TABLE IF NOT EXISTS chat_session (
+  session_id     VARCHAR(64) PRIMARY KEY,
+  title          VARCHAR(128) NOT NULL DEFAULT '',
+  slots          JSON COMMENT '当前生效槽位（渠道/时间/指标等继承链）',
+  summary        TEXT COMMENT '旧轮次 LLM 摘要（≤600 字符）',
+  summarized_seq INT NOT NULL DEFAULT 0 COMMENT '已摘要到的轮次',
+  turn_count     INT NOT NULL DEFAULT 0 COMMENT '累计轮数',
+  created_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at     DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) COMMENT='多轮会话上下文';
+
+CREATE TABLE IF NOT EXISTS chat_turn (
+  turn_id    BIGINT AUTO_INCREMENT PRIMARY KEY,
+  session_id VARCHAR(64) NOT NULL,
+  seq        INT NOT NULL COMMENT '会话内轮次序号',
+  question   TEXT NOT NULL COMMENT '用户原句',
+  rewritten  TEXT COMMENT '改写后的独立问题（追问槽位替换）',
+  answer     TEXT COMMENT '报告文本（截断存储）',
+  sql_text   TEXT,
+  intent     VARCHAR(16) DEFAULT '',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_session_seq (session_id, seq),
+  KEY idx_session_time (session_id, created_at)
+) COMMENT='多轮会话轮次';
+
 -- 只读账号：Agent 运行时只使用该账号
 CREATE USER IF NOT EXISTS 'ad_ro'@'%' IDENTIFIED BY 'ro_pass_123';
 GRANT SELECT ON ad_agent.* TO 'ad_ro'@'%';

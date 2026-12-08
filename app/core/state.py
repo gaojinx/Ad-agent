@@ -33,7 +33,15 @@ class AgentState(TypedDict, total=False):
     user_thresholds: dict[str, dict[str, Any]]
     period_changes: list[dict[str, Any]]
     time_matched: bool  # 时间表达是否被明确识别
+    date_start: str  # 实际解析出的统计区间（ISO 日期），供前端展示
+    date_end: str
+    # 追问可继承的上一轮时间范围 ["YYYY-MM-DD", "YYYY-MM-DD"]，本轮带时间时不生效
+    inherited_date_range: list[str]
     truncated: bool  # 结果是否因 LIMIT/fetchmany 截断
     boundary_message: str  # 模板能力边界文案（对比类问题）
+    # 多轮上下文：最近几轮 user/assistant 消息与旧轮次摘要，由 app/core/context.py 注入
+    history: list[dict[str, Any]]
+    context_summary: str  # 长会话旧轮次的 LLM 摘要（≤600 字符，空表示无）
+    context_hint: str  # 追问改写兜底模式的结构化上下文提示（空表示无需提示）
     report: str
     trace: list[dict[str, Any]]

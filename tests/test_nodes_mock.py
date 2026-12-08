@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from datetime import date, timedelta
 from types import SimpleNamespace
@@ -308,9 +309,9 @@ def test_fallback_report_without_leads_column():
 
 
 def test_multiturn_followup(monkeypatch):
-    from app.core import session
+    from app.core import context as context_store
 
-    session.clear()
+    context_store.clear_memory()
     monkeypatch.setattr(
         nodes.db,
         "execute_select",
@@ -329,9 +330,9 @@ def test_multiturn_followup(monkeypatch):
 
 
 def test_followup_uses_current_turn_time(monkeypatch):
-    from app.core import session
+    from app.core import context as context_store
 
-    session.clear()
+    context_store.clear_memory()
     monkeypatch.setattr(
         nodes.db, "execute_select", lambda sql, max_rows=None: ([], [])
     )
@@ -547,3 +548,107 @@ def test_merged_intent_in_scope_uses_generated_sql(monkeypatch):
     assert result["intent"] == "in_scope"
     assert result["sql"] == expected
     assert result["trace"][-1]["status"] == "success"
+
+
+def test_fallback_report_answers_asked_metric():
+    rows = [
+        {"plan_id": 1003, "plan_name": "抖音-线索-03", "cost": 1335313.95, "roi": 0.54},
+        {"plan_id": 1009, "plan_name": "小红书-线索-09", "cost": 404660.05, "roi": 0.56},
+        {"plan_id": 1011, "plan_name": "小红书-线索-11", "cost": 494723.47, "roi": 0.75},
+    ]
+    report = nodes._fallback_report(
+        {
+            "question": "上周投产比最差的三个计划是哪些",
+            "rows": rows,
+            "columns": ["plan_id", "plan_name", "cost", "roi"],
+            "anomalies": [],
+        }
+    )
+    # 必须回答问到的指标（投产比），而不是只报消耗
+    assert "投产比 0.54" in report
+    # 对象列优先计划名，而不是渠道
+    assert "抖音-线索-03" in report
+    assert "小红书-线索-11" in report
+
+
+def test_metric_answer_prefers_plan_name_over_channel():
+    rows = [{"plan_id": 1003, "plan_name": "抖音-线索-03", "channel": "douyin", "cost": 100.0}]
+    answer = nodes._metric_answer(
+        rows, ["plan_id", "plan_name", "channel", "cost"], question="各计划消耗"
+    )
+    assert "抖音-线索-03" in answer
+    assert "抖音：" not in answer
+
+
+def test_metric_answer_formats_ctr_ranking():
+    rows = [
+        {"plan_id": 1002, "plan_name": "抖音-线索-02", "ctr": 0.0251},
+        {"plan_id": 1005, "plan_name": "快手-线索-05", "ctr": 0.008},
+    ]
+    answer = nodes._metric_answer(
+        rows, ["plan_id", "plan_name", "ctr"], question="各计划的点击率排名"
+    )
+    assert "点击率 2.51%" in answer
+    assert "抖音-线索-02" in answer
+
+
+def test_metric_answer_compare_two_objects_gives_diff():
+    rows = [
+        {"channel": "kuaishou", "cpl": 70.55},
+        {"channel": "douyin", "cpl": 125.05},
+    ]
+    answer = nodes._metric_answer(
+        rows, ["channel", "cpl"], question="抖音和快手上周线索成本谁更低，差多少"
+    )
+    assert "快手" in answer and "抖音" in answer
+    assert "相差 54.50元" in answer
+
+
+def test_gen_sql_inherits_previous_range_for_followup():
+    state = {
+        "question": "抖音里面呢",
+        "original_question": "抖音里面呢",
+        "inherited_date_range": ["2026-11-30", "2026-12-06"],
+        "trace": [],
+        "retry_count": 0,
+    }
+    result = nodes.gen_sql_node(state)
+    assert "2026-11-30" in result["sql"]
+    assert "2026-12-06" in result["sql"]
+    assert "douyin" in result["sql"]
+    assert result["time_matched"] is True
+    assert result["date_start"] == "2026-11-30"
+    assert result["date_end"] == "2026-12-06"
+
+
+def test_gen_sql_own_time_wins_over_inherited():
+    state = {
+        "question": "那最近30天呢",
+        "original_question": "那最近30天呢",
+        "inherited_date_range": ["2026-11-30", "2026-12-06"],
+        "trace": [],
+        "retry_count": 0,
+    }
+    result = nodes.gen_sql_node(state)
+    assert "2026-11-30" not in result["sql"]
+    expected_start = (date.today() - timedelta(days=29)).isoformat()
+    assert expected_start in result["sql"]
+
+
+def test_followup_inherits_previous_time_range(monkeypatch):
+    from app.core import context as context_store
+
+    context_store.clear_memory()
+    monkeypatch.setattr(
+        nodes.db, "execute_select", lambda sql, max_rows=None: ([], [])
+    )
+
+    first = run_agent("上周投产比最差的三个计划是哪些", session_id="mt-inherit")
+    dates = re.findall(r"\d{4}-\d{2}-\d{2}", first["sql"])
+    assert len(dates) == 2
+    second = run_agent("抖音里面呢", session_id="mt-inherit")
+    # 追问未带时间：继承上一轮的上周区间，而不是退回最近 7 天
+    assert dates[0] in second["sql"]
+    assert dates[1] in second["sql"]
+    assert second["date_start"] == dates[0]
+    assert "douyin" in second["sql"]

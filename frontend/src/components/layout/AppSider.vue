@@ -10,6 +10,7 @@ import {
   Expand,
   Fold,
   MagicStick,
+  Plus,
   Search,
   Setting,
 } from '@element-plus/icons-vue'
@@ -95,6 +96,11 @@ function toggleAll(): void {
 
 function openConversation(id: string): void {
   chatStore.openConversation(id)
+  if (route.path !== '/chat') void router.push('/chat')
+}
+
+function newConversation(): void {
+  chatStore.newConversation()
   if (route.path !== '/chat') void router.push('/chat')
 }
 
@@ -202,6 +208,15 @@ async function deleteSelected(): Promise<void> {
     <div v-if="!collapsed" class="sider-history">
       <div class="sider-history-head">
         <p class="sider-history-title">对话</p>
+        <el-button
+          text
+          size="small"
+          class="sider-new-btn"
+          :icon="Plus"
+          title="新对话"
+          aria-label="新对话"
+          @click="newConversation"
+        />
         <el-input
           v-model="keyword"
           size="small"

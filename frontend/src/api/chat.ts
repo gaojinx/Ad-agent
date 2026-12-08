@@ -2,13 +2,17 @@ import type {
   ChatRequest,
   ChatResponse,
   DashboardSummary,
+  DbTestResult,
   EvalSummary,
   ExampleResponse,
   HealthResponse,
   ModelProfile,
   ParsedAttachment,
+  PeriodChange,
   ScheduledTask,
   ScheduledTaskPayload,
+  SessionListResponse,
+  SessionTurnsResponse,
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
@@ -33,6 +37,8 @@ function normalizeChat(raw: RawObject): ChatResponse {
     question: String(raw.question ?? ''),
     intent: raw.intent === 'unsafe' || raw.intent === 'out_of_scope' ? raw.intent : 'in_scope',
     intent_reason: String(raw.intent_reason ?? ''),
+    attachments: Array.isArray(raw.attachments) ? (raw.attachments as unknown[]).map(String) : [],
+    skill: String(raw.skill ?? ''),
     sql: String(raw.sql ?? ''),
     sql_valid: Boolean(raw.sql_valid),
     validate_msg: String(raw.validate_msg ?? ''),
@@ -43,6 +49,14 @@ function normalizeChat(raw: RawObject): ChatResponse {
     row_count: Number(raw.row_count ?? rows.length),
     truncated: Boolean(raw.truncated),
     anomalies: Array.isArray(raw.anomalies) ? (raw.anomalies as ChatResponse['anomalies']) : [],
+    period_changes: Array.isArray(raw.period_changes)
+      ? (raw.period_changes as PeriodChange[]).filter(
+          (item) => item && typeof item === 'object' && typeof item.change === 'number',
+        )
+      : [],
+    time_matched: raw.time_matched !== false,
+    date_start: String(raw.date_start ?? ''),
+    date_end: String(raw.date_end ?? ''),
     report: String(raw.report ?? ''),
     trace: Array.isArray(raw.trace) ? (raw.trace as ChatResponse['trace']) : [],
     latency_ms: Number(raw.latency_ms ?? 0),
@@ -72,6 +86,8 @@ export async function postChat(payload: ChatRequest): Promise<ChatResponse> {
 
 export interface ChatStreamHandlers {
   onNode?: (event: StreamNodeEvent) => void
+  /** 传入 AbortController.signal 可中断流式请求（停止生成） */
+  signal?: AbortSignal
 }
 
 /** 消费 /chat/stream 的 SSE：逐节点回调进度，最终返回与 /chat 一致的响应。 */
@@ -93,6 +109,7 @@ export async function postChatStream(
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
+    signal: handlers.signal,
   })
   if (!response.ok || !response.body) {
     let detail = `请求失败（HTTP ${response.status}）`
@@ -187,6 +204,8 @@ function normalizeSettings(raw: RawObject): SettingsResponse {
     llm_configured: Boolean(raw.llm_configured),
     llm_models: normalizeProfiles(raw.llm_models),
     llm_active_model: String(raw.llm_active_model ?? ''),
+    vision_model: String(raw.vision_model ?? ''),
+    vision_configured: Boolean(raw.vision_configured),
     sql_timeout_sec: Number(raw.sql_timeout_sec ?? 10),
     sql_max_rows: Number(raw.sql_max_rows ?? 500),
     mysql_host: String(raw.mysql_host ?? ''),
@@ -213,6 +232,15 @@ export async function testSettings(): Promise<SettingsTestResult> {
     latency_ms: Number(data.latency_ms ?? 0),
     model: String(data.model ?? ''),
     error: String(data.error ?? ''),
+  }
+}
+
+export async function testDbConnection(): Promise<DbTestResult> {
+  const { data } = await http.post<RawObject>('/settings/test-db')
+  return {
+    ok: Boolean(data.ok),
+    latency_ms: Number(data.latency_ms ?? 0),
+    message: String(data.message ?? ''),
   }
 }
 
@@ -260,6 +288,7 @@ function normalizeSkill(raw: RawObject): SkillItem {
     enabled: raw.enabled !== false,
     guidance: String(raw.guidance ?? ''),
     source: String(raw.source ?? ''),
+    auto: Boolean(raw.auto),
   }
 }
 
@@ -350,7 +379,8 @@ export async function deleteTask(id: string): Promise<void> {
 }
 
 export async function runTask(id: string): Promise<ScheduledTask> {
-  const { data } = await http.post<RawObject>(`/tasks/${id}/run`)
+  // 任务执行走完整 Agent 链路（P95 可达 50s+），与 /chat 一样放宽超时
+  const { data } = await http.post<RawObject>(`/tasks/${id}/run`, undefined, { timeout: 180_000 })
   return normalizeTask(data)
 }
 
@@ -376,4 +406,38 @@ export async function purgeTask(id: string): Promise<void> {
 export async function emptyTaskTrash(): Promise<number> {
   const { data } = await http.delete<RawObject>('/tasks/trash')
   return Number(data.removed ?? 0)
+}
+
+/* ---------- 会话上下文（服务端持久化记录） ---------- */
+
+export async function getSessions(limit = 50): Promise<SessionListResponse> {
+  const { data } = await http.get<RawObject>('/sessions', { params: { limit } })
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return {
+    items: items.map((item) => ({
+      session_id: String(item.session_id ?? ''),
+      title: String(item.title ?? ''),
+      turn_count: Number(item.turn_count ?? 0),
+      updated_at: String(item.updated_at ?? ''),
+    })),
+  }
+}
+
+export async function getSessionTurns(sessionId: string, limit = 50): Promise<SessionTurnsResponse> {
+  const { data } = await http.get<RawObject>(`/sessions/${encodeURIComponent(sessionId)}/turns`, {
+    params: { limit },
+  })
+  const turns = Array.isArray(data.turns) ? (data.turns as RawObject[]) : []
+  return {
+    session_id: String(data.session_id ?? sessionId),
+    turns: turns.map((turn) => ({
+      seq: Number(turn.seq ?? 0),
+      question: String(turn.question ?? ''),
+      rewritten: String(turn.rewritten ?? ''),
+      answer: String(turn.answer ?? ''),
+      sql: String(turn.sql ?? ''),
+      intent: String(turn.intent ?? ''),
+      created_at: String(turn.created_at ?? ''),
+    })),
+  }
 }

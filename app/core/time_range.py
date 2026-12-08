@@ -67,6 +67,14 @@ def resolve_date_range_detail(
         except ValueError:
             pass
 
+    # 多日组合：以数据最新日作为“今天”，避免只取到今天
+    if ("今天" in text) and ("昨天" in text or "昨日" in text):
+        return base - timedelta(days=1), base, True
+
+    if "前天" in text:
+        target = base - timedelta(days=2)
+        return target, target, True
+
     if "今天" in text:
         return base, base, True
 
@@ -125,6 +133,42 @@ def resolve_date_range_detail(
             return start, end, True
 
     return base - timedelta(days=DEFAULT_DAYS - 1), base, False
+
+
+def find_time_expression(text: str) -> str | None:
+    """返回问句中命中的时间表达原文（与 resolve_date_range_detail 同一判定顺序）。
+
+    供上下文槽位使用：继承/替换时保留自然语言表达而不是日期。
+    """
+    t = text or ""
+    if not t:
+        return None
+    match = re.search(r"\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}", t)
+    if match:
+        return match.group(0)
+    match = re.search(r"\d{4}\s*[-/年]\s*\d{1,2}\s*月?", t)
+    if match:
+        return match.group(0)
+    if ("今天" in t) and ("昨天" in t or "昨日" in t):
+        return "昨天和今天"
+    for word in (
+        "今天", "前天", "昨天", "昨日", "上上周", "上周", "本周", "上月", "上个月",
+        "本月", "这个月", "近两周", "最近两周", "过去两周", "最近一个月", "近一个月",
+    ):
+        if word in t:
+            return word
+    match = re.search(rf"(?:最近|近|过去)\s*{_NUM_PATTERN}\s*个?月", t)
+    if match:
+        return match.group(0)
+    match = re.search(rf"(?:最近|近|过去)\s*{_NUM_PATTERN}\s*天", t)
+    if match:
+        return match.group(0)
+    match = re.search(
+        rf"(?<![0-9一二三四五六七八九十]){_MONTH_NUM}\s*月(?!\s*[-/]?\s*\d)", t
+    )
+    if match:
+        return match.group(0)
+    return None
 
 
 def resolve_date_range(question: str, base_date: date | None = None) -> tuple[date, date]:
