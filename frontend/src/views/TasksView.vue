@@ -1,35 +1,140 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
-import { Clock, Refresh } from '@element-plus/icons-vue'
+import {
+  Delete,
+  EditPen,
+  Plus,
+  Refresh,
+  Search,
+  VideoPause,
+  VideoPlay,
+  View,
+} from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 
 import type { ScheduledTask, ScheduledTaskPayload } from '@/api/types'
 import { useTasksStore } from '@/stores/tasks'
 
 const store = useTasksStore()
 
+const keyword = ref('')
+const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
+const frequencyFilter = ref<'all' | 'daily' | 'weekdays'>('all')
+
+const filteredTasks = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  return store.tasks.filter((task) => {
+    const matchKeyword =
+      !kw || task.name.toLowerCase().includes(kw) || task.question.toLowerCase().includes(kw)
+    const matchStatus =
+      statusFilter.value === 'all' ||
+      (statusFilter.value === 'enabled' ? task.enabled : !task.enabled)
+    const matchFrequency =
+      frequencyFilter.value === 'all' || task.frequency === frequencyFilter.value
+    return matchKeyword && matchStatus && matchFrequency
+  })
+})
+
 const reportVisible = ref(false)
 const reportTitle = ref('')
 const reportText = ref('')
 
+const editorVisible = ref(false)
+const editingId = ref('')
+const saving = ref(false)
+
 const draft = reactive<ScheduledTaskPayload>({
-  name: '每日投放日报',
-  question: '生成昨日投放日报',
+  name: '',
+  question: '',
   frequency: 'daily',
   time: '09:00',
   enabled: true,
 })
 
+function frequencyLabel(frequency: ScheduledTask['frequency']): string {
+  return frequency === 'weekdays' ? '工作日' : '每天'
+}
+
+function splitTime(value: string): { date: string; clock: string } {
+  if (!value) return { date: '-', clock: '' }
+  const [date, clock] = value.replace('T', ' ').split(' ')
+  return { date: date || '-', clock: (clock ?? '').slice(0, 5) }
+}
+
+function lastStatusLabel(status: string): string {
+  if (status === 'success') return '成功'
+  if (status === 'failed') return '失败'
+  return status
+}
+
 function resetDraft(): void {
-  draft.name = '每日投放日报'
-  draft.question = '生成昨日投放日报'
+  draft.name = ''
+  draft.question = ''
   draft.frequency = 'daily'
   draft.time = '09:00'
   draft.enabled = true
 }
 
-async function addTask(): Promise<void> {
-  if (await store.create({ ...draft })) resetDraft()
+function openCreate(): void {
+  editingId.value = ''
+  resetDraft()
+  editorVisible.value = true
+}
+
+function openEdit(task: ScheduledTask): void {
+  editingId.value = task.id
+  draft.name = task.name
+  draft.question = task.question
+  draft.frequency = task.frequency
+  draft.time = task.time
+  draft.enabled = task.enabled
+  editorVisible.value = true
+}
+
+function validateDraft(): string | null {
+  if (!draft.name.trim()) return '任务名称不能为空'
+  if (!draft.question.trim()) return '执行问题不能为空'
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)) return '执行时间格式应为 HH:MM'
+  return null
+}
+
+async function saveTask(): Promise<void> {
+  const message = validateDraft()
+  if (message) {
+    ElMessage.warning(message)
+    return
+  }
+  saving.value = true
+  try {
+    const payload: ScheduledTaskPayload = {
+      name: draft.name.trim(),
+      question: draft.question.trim(),
+      frequency: draft.frequency,
+      time: draft.time,
+      enabled: draft.enabled,
+    }
+    if (editingId.value) {
+      const task = store.tasks.find((item) => item.id === editingId.value)
+      if (!task) return
+      Object.assign(task, payload)
+      if (await store.update(task)) editorVisible.value = false
+    } else if (await store.create(payload)) {
+      editorVisible.value = false
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+function viewReport(task: ScheduledTask): void {
+  if (!task.last_report) {
+    ElMessage.info('该任务还没有运行报告，可点击「运行」立即执行')
+    return
+  }
+  reportTitle.value = task.name
+  reportText.value = task.last_report
+  reportVisible.value = true
 }
 
 async function runTaskNow(task: ScheduledTask): Promise<void> {
@@ -39,11 +144,6 @@ async function runTaskNow(task: ScheduledTask): Promise<void> {
     reportText.value = result.report
     reportVisible.value = true
   }
-}
-
-function formatTime(value: string): string {
-  if (!value) return '-'
-  return value.replace('T', ' ').slice(0, 16)
 }
 
 onMounted(() => {
@@ -59,85 +159,158 @@ onMounted(() => {
           <h1>定时任务</h1>
           <p>按天或工作日自动执行投放问题并生成日报，共 {{ store.activeCount }} 个启用中。</p>
         </div>
-        <el-button :icon="Refresh" :loading="store.loading" @click="store.load()">刷新</el-button>
+        <el-button type="primary" :icon="Plus" @click="openCreate">新建任务</el-button>
       </header>
 
-      <section class="settings-card task-create-card page">
-        <div class="settings-card-head">
-          <h2>新增任务</h2>
-          <span class="muted">保存后按计划自动执行</span>
-        </div>
-        <el-input v-model="draft.name" placeholder="任务名称" class="task-name" />
-        <el-input v-model="draft.question" placeholder="执行的问题，如：生成昨日投放日报" />
-        <div class="task-create-row">
-          <el-select v-model="draft.frequency" class="task-frequency">
-            <el-option label="每天" value="daily" />
-            <el-option label="工作日" value="weekdays" />
-          </el-select>
-          <el-input v-model="draft.time" class="task-time" placeholder="09:00">
-            <template #prefix><el-icon :size="13"><Clock /></el-icon></template>
-          </el-input>
-          <el-switch v-model="draft.enabled" active-text="启用" />
-          <el-button type="primary" :loading="store.saving" @click="addTask">新增任务</el-button>
-        </div>
-      </section>
+      <div class="list-toolbar">
+        <el-input
+          v-model="keyword"
+          clearable
+          placeholder="搜索任务名称或执行问题"
+          class="list-search"
+        >
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-select v-model="statusFilter" class="list-filter">
+          <el-option label="全部状态" value="all" />
+          <el-option label="启用中" value="enabled" />
+          <el-option label="已停用" value="disabled" />
+        </el-select>
+        <el-select v-model="frequencyFilter" class="list-filter">
+          <el-option label="全部频率" value="all" />
+          <el-option label="每天" value="daily" />
+          <el-option label="工作日" value="weekdays" />
+        </el-select>
+        <el-button class="toolbar-end" :icon="Refresh" :loading="store.loading" @click="store.load()">
+          刷新
+        </el-button>
+      </div>
 
-      <section class="settings-card">
-        <div class="settings-card-head">
-          <h2>任务列表</h2>
-          <span class="muted">{{ store.tasks.length ? `${store.tasks.length} 个任务` : '暂无任务' }}</span>
-        </div>
+      <div class="list-panel">
+        <div class="list-panel-scroll">
+          <div class="list-head task-head">
+            <span>任务</span>
+            <span>频率</span>
+            <span>状态</span>
+            <span>上次运行</span>
+            <span>下次运行</span>
+            <span>操作</span>
+          </div>
 
-        <ul v-if="store.tasks.length" class="task-list">
-          <li v-for="task in store.tasks" :key="task.id" class="task-item">
-            <div class="task-item-head">
-              <el-input v-model="task.name" class="task-name" />
-              <el-switch
-                :model-value="task.enabled"
-                inline-prompt
-                active-text="启"
-                inactive-text="停"
-                @change="store.toggle(task)"
-              />
-              <el-button text type="primary" :loading="store.runningId === task.id" @click="runTaskNow(task)">
-                立即执行
-              </el-button>
-              <el-button text @click="store.update(task)">保存</el-button>
-              <el-button text type="danger" @click="store.remove(task)">删除</el-button>
-            </div>
-            <div class="task-item-body">
-              <el-input v-model="task.question" placeholder="执行的问题" />
-              <div class="task-item-body-row">
-                <el-select v-model="task.frequency" class="task-frequency">
-                  <el-option label="每天" value="daily" />
-                  <el-option label="工作日" value="weekdays" />
-                </el-select>
-                <el-input v-model="task.time" class="task-time">
-                  <template #prefix><el-icon :size="13"><Clock /></el-icon></template>
-                </el-input>
+          <div v-for="task in filteredTasks" :key="task.id" class="list-row task-row">
+            <div class="list-cell task-main">
+              <div class="task-name-line">
+                <span class="task-name" :title="task.name">{{ task.name }}</span>
               </div>
+              <p class="task-question" :title="task.question">{{ task.question }}</p>
             </div>
-            <div class="task-item-meta">
-              <span>下次：{{ formatTime(task.next_run_at) }}</span>
-              <span>上次：{{ formatTime(task.last_run_at) }}</span>
-              <span v-if="task.last_status" :class="['task-status', task.last_status]">
-                {{ task.last_status === 'success' ? '成功' : task.last_status === 'failed' ? '失败' : task.last_status }}
+
+            <div class="list-cell">
+              <div class="list-cell-strong">{{ frequencyLabel(task.frequency) }}</div>
+              <div class="list-cell-sub">{{ task.time }}</div>
+            </div>
+
+            <div class="list-cell">
+              <span class="state-badge" :class="{ off: !task.enabled }">
+                <span>{{ task.enabled ? '启' : '停' }}</span>
+                <span>用</span>
               </span>
-              <el-link
-                v-if="task.last_report"
-                type="primary"
-                :underline="false"
-                @click="reportTitle = task.name; reportText = task.last_report; reportVisible = true"
-              >
-                查看报告
-              </el-link>
             </div>
-            <p v-if="task.last_error" class="task-error">{{ task.last_error }}</p>
-          </li>
-        </ul>
-        <p v-else class="task-empty">暂无定时任务，可在上方创建。</p>
-      </section>
+
+            <div class="list-cell">
+              <div class="list-cell-strong">{{ splitTime(task.last_run_at).date }}</div>
+              <div class="list-cell-sub">{{ splitTime(task.last_run_at).clock }}</div>
+              <el-tag
+                v-if="task.last_status"
+                size="small"
+                effect="light"
+                :type="task.last_status === 'failed' ? 'danger' : 'success'"
+                class="task-status-tag"
+              >
+                {{ lastStatusLabel(task.last_status) }}
+              </el-tag>
+            </div>
+
+            <div class="list-cell">
+              <div class="list-cell-strong">{{ splitTime(task.next_run_at).date }}</div>
+              <div class="list-cell-sub">{{ splitTime(task.next_run_at).clock }}</div>
+            </div>
+
+            <div class="list-cell list-actions">
+              <button class="row-action" type="button" @click="viewReport(task)">
+                <el-icon :size="14"><View /></el-icon>查看
+              </button>
+              <button class="row-action pill" type="button" @click="store.toggle(task)">
+                <el-icon :size="14">
+                  <VideoPause v-if="task.enabled" />
+                  <VideoPlay v-else />
+                </el-icon>
+                {{ task.enabled ? '停用' : '启用' }}
+              </button>
+              <button class="row-action pill" type="button" @click="runTaskNow(task)">
+                <el-icon :size="14"><VideoPlay /></el-icon>运行
+              </button>
+              <button class="row-action" type="button" @click="openEdit(task)">
+                <el-icon :size="14"><EditPen /></el-icon>编辑
+              </button>
+              <button
+                class="row-action danger"
+                type="button"
+                title="删除任务"
+                @click="store.remove(task)"
+              >
+                <el-icon :size="14"><Delete /></el-icon>
+              </button>
+            </div>
+          </div>
+
+          <p v-if="!filteredTasks.length" class="list-empty">
+            {{ store.tasks.length ? '没有匹配的任务，试试调整筛选条件' : '暂无定时任务，点击右上角「新建任务」创建。' }}
+          </p>
+        </div>
+      </div>
     </div>
+
+    <el-dialog
+      v-model="editorVisible"
+      :title="editingId ? '编辑任务' : '新建任务'"
+      width="560px"
+    >
+      <el-form label-position="top" class="task-editor">
+        <el-form-item label="任务名称">
+          <el-input v-model="draft.name" maxlength="64" placeholder="例如：每日投放日报" />
+        </el-form-item>
+        <el-form-item label="执行问题">
+          <el-input
+            v-model="draft.question"
+            type="textarea"
+            :rows="3"
+            maxlength="500"
+            placeholder="例如：生成昨日投放日报"
+          />
+        </el-form-item>
+        <div class="form-grid">
+          <el-form-item label="频率">
+            <el-select v-model="draft.frequency" class="full-width">
+              <el-option label="每天" value="daily" />
+              <el-option label="工作日" value="weekdays" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="执行时间">
+            <el-input v-model="draft.time" placeholder="09:00" />
+          </el-form-item>
+        </div>
+        <el-form-item>
+          <el-switch v-model="draft.enabled" active-text="启用任务" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editorVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="saveTask">
+          {{ editingId ? '保存' : '创建' }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="reportVisible" :title="reportTitle" width="680px">
       <pre class="report-pre">{{ reportText }}</pre>

@@ -19,6 +19,7 @@ export const http = axios.create({
 })
 
 const SETTINGS_TOKEN_KEY = 'ad-agent:settings-token'
+const API_TOKEN_KEY = 'ad-agent:api-token'
 
 export function getSettingsToken(): string {
   try {
@@ -37,9 +38,19 @@ export function setSettingsToken(token: string): void {
   }
 }
 
+export function getApiToken(): string {
+  try {
+    return window.localStorage.getItem(API_TOKEN_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
 http.interceptors.request.use((config) => {
   const token = getSettingsToken()
   if (token) config.headers.set('X-Settings-Token', token)
+  const apiToken = getApiToken()
+  if (apiToken) config.headers.set('Authorization', `Bearer ${apiToken}`)
   return config
 })
 

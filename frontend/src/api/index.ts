@@ -20,8 +20,14 @@ import type {
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
+  SkillItem,
+  SkillListResponse,
+  SkillTrashResponse,
   StreamNodeEvent,
   TaskListResponse,
+  TaskTrashResponse,
+  TrashedSkill,
+  TrashedTask,
   TrendPoint,
 } from './types'
 
@@ -700,9 +706,114 @@ async function mockGetEvalSummary(): Promise<EvalSummary> {
   }
 }
 
+/* ---------- 技能 mock ---------- */
+
+const MOCK_SKILLS: SkillItem[] = [
+  {
+    name: 'anomaly_diagnosis',
+    title: '异常诊断',
+    description: '识别投放指标异常（超标、偏低、波动），定位异常对象并量化偏离程度',
+    keywords: ['异常', '超标', '偏高', '过低', '偏低', '告警', '波动', '有没有问题'],
+    priority: 10,
+    enabled: true,
+    guidance:
+      '- 结果必须包含异常指标列（cpl、ctr、cvr、cpm、roi）和对象列，否则无法定位异常对象。\n- 用户给出明确阈值时，聚合指标用 HAVING 落实，原始列用 WHERE。\n- 报告逐个列出对象、当前值、阈值、偏离倍数，并给出处理建议。',
+    source: 'app/skills/library/anomaly_diagnosis/SKILL.md',
+  },
+  {
+    name: 'channel_compare',
+    title: '渠道对比',
+    description: '多渠道或多计划横向对比，输出同口径指标并指出差异',
+    keywords: ['对比', '比较', '哪个渠道', '哪个计划', '差异', '相比', 'vs'],
+    priority: 5,
+    enabled: true,
+    guidance:
+      '- 按对比维度（channel、plan_name 或 creative_title）分组聚合，输出 cost、leads、cpl、ctr、cvr 等同口径指标列。\n- 使用 ORDER BY 明确排序（默认消耗降序），排名类问题用 LIMIT。\n- 问句同时出现两个及以上具体对象时，结果必须逐对象返回。\n- 报告需指出最高/最低对象、差距幅度和可能原因。',
+    source: 'app/skills/library/channel_compare/SKILL.md',
+  },
+  {
+    name: 'daily_report',
+    title: '日报/周期汇报',
+    description: '生成日报、周报、月报或复盘结论，包含趋势与异常提示',
+    keywords: ['日报', '周报', '月报', '总结', '汇报', '复盘'],
+    priority: 5,
+    enabled: true,
+    guidance:
+      '- 按 stat_date 聚合每日消耗、线索、CPL 等核心指标，日期升序排列。\n- 报告结构：整体结论 → 趋势变化 → 异常日/异常对象 → 建议。\n- 涉及“昨天/今日”等相对时间时，严格使用已解析时间范围。\n- 有环比数据时，优先说明变化幅度而不是重复绝对值。',
+    source: 'app/skills/library/daily_report/SKILL.md',
+  },
+]
+
+const mockDisabledSkills = new Set<string>()
+const mockSkillTrash: TrashedSkill[] = []
+
+function mockSkillList(): SkillListResponse {
+  return {
+    items: MOCK_SKILLS.map((item) => ({ ...item, enabled: !mockDisabledSkills.has(item.name) })),
+  }
+}
+
+async function mockGetSkills(): Promise<SkillListResponse> {
+  await delay(120)
+  return mockSkillList()
+}
+
+async function mockUpdateSkill(name: string, enabled: boolean): Promise<SkillListResponse> {
+  await delay(160)
+  if (enabled) mockDisabledSkills.delete(name)
+  else mockDisabledSkills.add(name)
+  return mockSkillList()
+}
+
+async function mockReloadSkills(): Promise<SkillListResponse> {
+  await delay(220)
+  return mockSkillList()
+}
+
+async function mockGetSkillTrash(): Promise<SkillTrashResponse> {
+  await delay(120)
+  return { items: [...mockSkillTrash] }
+}
+
+async function mockTrashSkill(name: string): Promise<SkillListResponse> {
+  await delay(180)
+  const index = MOCK_SKILLS.findIndex((item) => item.name === name)
+  if (index < 0) throw new ApiError('技能不存在', 'NOT_FOUND', 404)
+  const [item] = MOCK_SKILLS.splice(index, 1)
+  mockDisabledSkills.delete(name)
+  mockSkillTrash.unshift({ ...item, deleted_at: new Date().toISOString().slice(0, 19) })
+  return mockSkillList()
+}
+
+async function mockRestoreSkill(name: string): Promise<SkillItem> {
+  await delay(180)
+  const index = mockSkillTrash.findIndex((item) => item.name === name)
+  if (index < 0) throw new ApiError('回收站中没有该技能', 'NOT_FOUND', 404)
+  const item: SkillItem = { ...mockSkillTrash[index] }
+  delete (item as Partial<TrashedSkill>).deleted_at
+  mockSkillTrash.splice(index, 1)
+  MOCK_SKILLS.push(item)
+  return item
+}
+
+async function mockPurgeSkill(name: string): Promise<void> {
+  await delay(150)
+  const index = mockSkillTrash.findIndex((item) => item.name === name)
+  if (index >= 0) mockSkillTrash.splice(index, 1)
+}
+
+async function mockEmptySkillTrash(): Promise<number> {
+  await delay(180)
+  const count = mockSkillTrash.length
+  mockSkillTrash.splice(0, mockSkillTrash.length)
+  return count
+}
+
 /* ---------- 定时任务 mock ---------- */
 
 const TASKS_STORAGE_KEY = 'ad-agent:scheduled-tasks'
+const TASK_TRASH_STORAGE_KEY = 'ad-agent:scheduled-tasks-trash'
+const TASK_TRASH_RETENTION_DAYS = 30
 
 function computeMockNextRun(task: ScheduledTask): string {
   if (!task.enabled) return ''
@@ -764,9 +875,63 @@ async function mockUpdateTask(id: string, payload: ScheduledTaskPayload): Promis
   return task
 }
 
+function readMockTaskTrash(): TrashedTask[] {
+  try {
+    const raw = window.localStorage.getItem(TASK_TRASH_STORAGE_KEY)
+    const items = raw ? (JSON.parse(raw) as TrashedTask[]) : []
+    const deadline = Date.now() - TASK_TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    const kept = items.filter((item) => new Date(item.deleted_at).getTime() >= deadline)
+    if (kept.length !== items.length) writeMockTaskTrash(kept)
+    return kept
+  } catch {
+    return []
+  }
+}
+
+function writeMockTaskTrash(items: TrashedTask[]): void {
+  window.localStorage.setItem(TASK_TRASH_STORAGE_KEY, JSON.stringify(items))
+}
+
+async function mockGetTaskTrash(): Promise<TaskTrashResponse> {
+  await delay(120)
+  return { items: readMockTaskTrash() }
+}
+
 async function mockDeleteTask(id: string): Promise<void> {
   await delay(150)
-  writeMockTasks(readMockTasks().filter((item) => item.id !== id))
+  const tasks = readMockTasks()
+  const target = tasks.find((item) => item.id === id)
+  if (!target) return
+  writeMockTasks(tasks.filter((item) => item.id !== id))
+  writeMockTaskTrash([
+    { ...target, deleted_at: new Date().toISOString().slice(0, 19) },
+    ...readMockTaskTrash().filter((item) => item.id !== id),
+  ])
+}
+
+async function mockRestoreTask(id: string): Promise<ScheduledTask> {
+  await delay(180)
+  const trash = readMockTaskTrash()
+  const target = trash.find((item) => item.id === id)
+  if (!target) throw new ApiError('回收站中没有该任务', 'NOT_FOUND', 404)
+  writeMockTaskTrash(trash.filter((item) => item.id !== id))
+  const task: ScheduledTask = { ...target }
+  delete (task as Partial<TrashedTask>).deleted_at
+  task.next_run_at = computeMockNextRun(task)
+  writeMockTasks([...readMockTasks(), task])
+  return task
+}
+
+async function mockPurgeTask(id: string): Promise<void> {
+  await delay(150)
+  writeMockTaskTrash(readMockTaskTrash().filter((item) => item.id !== id))
+}
+
+async function mockEmptyTaskTrash(): Promise<number> {
+  await delay(180)
+  const count = readMockTaskTrash().length
+  writeMockTaskTrash([])
+  return count
 }
 
 async function mockRunTask(id: string): Promise<ScheduledTask> {
@@ -797,9 +962,21 @@ export const updateSettings = useMock ? mockUpdateSettings : realApi.updateSetti
 export const testSettings = useMock ? mockTestSettings : realApi.testSettings
 export const getDashboardSummary = useMock ? mockGetDashboardSummary : realApi.getDashboardSummary
 export const getEvalSummary = useMock ? mockGetEvalSummary : realApi.getEvalSummary
+export const getSkills = useMock ? mockGetSkills : realApi.getSkills
+export const updateSkill = useMock ? mockUpdateSkill : realApi.updateSkill
+export const reloadSkills = useMock ? mockReloadSkills : realApi.reloadSkills
 export const getTasks = useMock ? mockGetTasks : realApi.getTasks
 export const createTask = useMock ? mockCreateTask : realApi.createTask
 export const updateTask = useMock ? mockUpdateTask : realApi.updateTask
 export const deleteTask = useMock ? mockDeleteTask : realApi.deleteTask
 export const runTask = useMock ? mockRunTask : realApi.runTask
+export const getTaskTrash = useMock ? mockGetTaskTrash : realApi.getTaskTrash
+export const restoreTask = useMock ? mockRestoreTask : realApi.restoreTask
+export const purgeTask = useMock ? mockPurgeTask : realApi.purgeTask
+export const emptyTaskTrash = useMock ? mockEmptyTaskTrash : realApi.emptyTaskTrash
+export const getSkillTrash = useMock ? mockGetSkillTrash : realApi.getSkillTrash
+export const trashSkill = useMock ? mockTrashSkill : realApi.trashSkill
+export const restoreSkill = useMock ? mockRestoreSkill : realApi.restoreSkill
+export const purgeSkill = useMock ? mockPurgeSkill : realApi.purgeSkill
+export const emptySkillTrash = useMock ? mockEmptySkillTrash : realApi.emptySkillTrash
 export { useMock as usingMock }

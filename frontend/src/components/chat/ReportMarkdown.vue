@@ -4,11 +4,16 @@ import { computed } from 'vue'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 
+import { translateMarkdownTables } from '@/constants/fieldLabels'
+
 const props = defineProps<{ markdown: string }>()
 
 marked.setOptions({ gfm: true, breaks: true })
 
-const html = computed(() => DOMPurify.sanitize(marked.parse(props.markdown, { async: false }) as string))
+const html = computed(() => {
+  const markdown = translateMarkdownTables(props.markdown)
+  return DOMPurify.sanitize(marked.parse(markdown, { async: false }) as string)
+})
 </script>
 
 <template>

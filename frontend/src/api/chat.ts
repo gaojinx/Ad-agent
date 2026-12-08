@@ -12,10 +12,16 @@ import type {
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
+  SkillItem,
+  SkillListResponse,
+  SkillTrashResponse,
   StreamNodeEvent,
   TaskListResponse,
+  TaskTrashResponse,
+  TrashedSkill,
+  TrashedTask,
 } from './types'
-import { ApiError, getSettingsToken, http } from './http'
+import { ApiError, getApiToken, getSettingsToken, http } from './http'
 
 type RawObject = Record<string, unknown>
 
@@ -80,6 +86,8 @@ export async function postChatStream(
   }
   const token = getSettingsToken()
   if (token) headers['X-Settings-Token'] = token
+  const apiToken = getApiToken()
+  if (apiToken) headers.Authorization = `Bearer ${apiToken}`
 
   const response = await fetch(`${base}/chat/stream`, {
     method: 'POST',
@@ -242,6 +250,68 @@ export async function getEvalSummary(): Promise<EvalSummary> {
   }
 }
 
+function normalizeSkill(raw: RawObject): SkillItem {
+  return {
+    name: String(raw.name ?? ''),
+    title: String(raw.title ?? ''),
+    description: String(raw.description ?? ''),
+    keywords: Array.isArray(raw.keywords) ? (raw.keywords as string[]) : [],
+    priority: Number(raw.priority ?? 0),
+    enabled: raw.enabled !== false,
+    guidance: String(raw.guidance ?? ''),
+    source: String(raw.source ?? ''),
+  }
+}
+
+function skillList(raw: RawObject): SkillListResponse {
+  const items = Array.isArray(raw.items) ? (raw.items as RawObject[]) : []
+  return { items: items.map(normalizeSkill) }
+}
+
+export async function getSkills(): Promise<SkillListResponse> {
+  const { data } = await http.get<RawObject>('/skills')
+  return skillList(data)
+}
+
+export async function updateSkill(name: string, enabled: boolean): Promise<SkillListResponse> {
+  const { data } = await http.put<RawObject>(`/skills/${encodeURIComponent(name)}`, { enabled })
+  return skillList(data)
+}
+
+export async function reloadSkills(): Promise<SkillListResponse> {
+  const { data } = await http.post<RawObject>('/skills/reload')
+  return skillList(data)
+}
+
+function normalizeTrashedSkill(raw: RawObject): TrashedSkill {
+  return { ...normalizeSkill(raw), deleted_at: String(raw.deleted_at ?? '') }
+}
+
+export async function getSkillTrash(): Promise<SkillTrashResponse> {
+  const { data } = await http.get<RawObject>('/skills/trash')
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return { items: items.map(normalizeTrashedSkill) }
+}
+
+export async function trashSkill(name: string): Promise<SkillListResponse> {
+  const { data } = await http.delete<RawObject>(`/skills/${encodeURIComponent(name)}`)
+  return skillList(data)
+}
+
+export async function restoreSkill(name: string): Promise<SkillItem> {
+  const { data } = await http.post<RawObject>(`/skills/trash/${encodeURIComponent(name)}/restore`)
+  return normalizeSkill(data)
+}
+
+export async function purgeSkill(name: string): Promise<void> {
+  await http.delete(`/skills/trash/${encodeURIComponent(name)}`)
+}
+
+export async function emptySkillTrash(): Promise<number> {
+  const { data } = await http.delete<RawObject>('/skills/trash')
+  return Number(data.removed ?? 0)
+}
+
 function normalizeTask(raw: RawObject): ScheduledTask {
   return {
     id: String(raw.id ?? ''),
@@ -282,4 +352,28 @@ export async function deleteTask(id: string): Promise<void> {
 export async function runTask(id: string): Promise<ScheduledTask> {
   const { data } = await http.post<RawObject>(`/tasks/${id}/run`)
   return normalizeTask(data)
+}
+
+function normalizeTrashedTask(raw: RawObject): TrashedTask {
+  return { ...normalizeTask(raw), deleted_at: String(raw.deleted_at ?? '') }
+}
+
+export async function getTaskTrash(): Promise<TaskTrashResponse> {
+  const { data } = await http.get<RawObject>('/tasks/trash')
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return { items: items.map(normalizeTrashedTask) }
+}
+
+export async function restoreTask(id: string): Promise<ScheduledTask> {
+  const { data } = await http.post<RawObject>(`/tasks/trash/${id}/restore`)
+  return normalizeTask(data)
+}
+
+export async function purgeTask(id: string): Promise<void> {
+  await http.delete(`/tasks/trash/${id}`)
+}
+
+export async function emptyTaskTrash(): Promise<number> {
+  const { data } = await http.delete<RawObject>('/tasks/trash')
+  return Number(data.removed ?? 0)
 }

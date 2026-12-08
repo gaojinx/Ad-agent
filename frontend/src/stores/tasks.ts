@@ -3,8 +3,18 @@ import { computed, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { defineStore } from 'pinia'
 
-import { createTask, deleteTask, getTasks, runTask, updateTask } from '@/api'
-import type { ScheduledTask, ScheduledTaskPayload } from '@/api/types'
+import {
+  createTask,
+  deleteTask,
+  emptyTaskTrash,
+  getTaskTrash,
+  getTasks,
+  purgeTask,
+  restoreTask,
+  runTask,
+  updateTask,
+} from '@/api'
+import type { ScheduledTask, ScheduledTaskPayload, TrashedTask } from '@/api/types'
 
 /** 定时任务：侧栏与抽屉共用 */
 export const useTasksStore = defineStore('tasks', () => {
@@ -13,8 +23,11 @@ export const useTasksStore = defineStore('tasks', () => {
   const saving = ref(false)
   const runningId = ref('')
   const loaded = ref(false)
+  const trash = ref<TrashedTask[]>([])
+  const trashLoading = ref(false)
 
   const activeCount = computed(() => tasks.value.filter((item) => item.enabled).length)
+  const trashCount = computed(() => trash.value.length)
 
   function validate(payload: ScheduledTaskPayload): string | null {
     if (!payload.name.trim()) return '任务名称不能为空'
@@ -69,17 +82,19 @@ export const useTasksStore = defineStore('tasks', () => {
     }
   }
 
-  async function update(task: ScheduledTask): Promise<void> {
+  async function update(task: ScheduledTask): Promise<boolean> {
     const message = validate(payloadOf(task))
     if (message) {
       ElMessage.warning(message)
-      return
+      return false
     }
     try {
       replace(await updateTask(task.id, payloadOf(task)))
       ElMessage.success('任务已保存')
+      return true
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '保存任务失败')
+      return false
     }
   }
 
@@ -93,20 +108,86 @@ export const useTasksStore = defineStore('tasks', () => {
 
   async function remove(task: ScheduledTask): Promise<void> {
     try {
-      await ElMessageBox.confirm(`确定删除定时任务「${task.name}」吗？`, '删除任务', {
-        confirmButtonText: '删除',
-        cancelButtonText: '取消',
-        type: 'warning',
-      })
+      await ElMessageBox.confirm(
+        `删除任务「${task.name}」？将移入回收站保留 30 天，期间可恢复。`,
+        '删除任务',
+        {
+          confirmButtonText: '移入回收站',
+          cancelButtonText: '取消',
+          type: 'warning',
+        },
+      )
     } catch {
       return
     }
     try {
       await deleteTask(task.id)
       tasks.value = tasks.value.filter((item) => item.id !== task.id)
-      ElMessage.success('任务已删除')
+      await loadTrash()
+      ElMessage.success('任务已移入回收站')
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '删除任务失败')
+    }
+  }
+
+  async function loadTrash(): Promise<void> {
+    trashLoading.value = true
+    try {
+      trash.value = (await getTaskTrash()).items
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '任务回收站加载失败')
+    } finally {
+      trashLoading.value = false
+    }
+  }
+
+  async function restoreFromTrash(task: TrashedTask): Promise<void> {
+    try {
+      const restored = await restoreTask(task.id)
+      trash.value = trash.value.filter((item) => item.id !== task.id)
+      tasks.value = [restored, ...tasks.value]
+      ElMessage.success(`已恢复任务「${task.name}」`)
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '恢复任务失败')
+    }
+  }
+
+  async function purgeFromTrash(task: TrashedTask): Promise<void> {
+    try {
+      await ElMessageBox.confirm(
+        `彻底删除任务「${task.name}」？删除后不可恢复。`,
+        '彻底删除',
+        { confirmButtonText: '彻底删除', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+    try {
+      await purgeTask(task.id)
+      trash.value = trash.value.filter((item) => item.id !== task.id)
+      ElMessage.success('已彻底删除')
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '彻底删除失败')
+    }
+  }
+
+  async function emptyTrash(): Promise<void> {
+    if (!trash.value.length) return
+    try {
+      await ElMessageBox.confirm(
+        `清空回收站中的 ${trash.value.length} 个任务？清空后不可恢复。`,
+        '清空任务回收站',
+        { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+    try {
+      const count = await emptyTaskTrash()
+      trash.value = []
+      ElMessage.success(`已清空 ${count} 个任务`)
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '清空回收站失败')
     }
   }
 
@@ -137,11 +218,18 @@ export const useTasksStore = defineStore('tasks', () => {
     runningId,
     loaded,
     activeCount,
+    trash,
+    trashLoading,
+    trashCount,
     load,
     create,
     update,
     toggle,
     remove,
     run,
+    loadTrash,
+    restoreFromTrash,
+    purgeFromTrash,
+    emptyTrash,
   }
 })

@@ -21,6 +21,7 @@ export interface Anomaly {
   threshold: number
   level: AnomalyLevel
   ratio?: number
+  unit?: string
   date?: string
 }
 
@@ -82,6 +83,8 @@ export interface ChatResponse {
   question: string
   intent: Intent
   intent_reason: string
+  /** 命中的技能名，未命中为空字符串 */
+  skill?: string
   sql: string
   sql_valid: boolean
   validate_msg: string
@@ -97,6 +100,34 @@ export interface ChatResponse {
   latency_ms: number
   model: string
   created_at: string
+}
+
+/* ---------- 技能 ---------- */
+
+export interface SkillItem {
+  name: string
+  title: string
+  description: string
+  keywords: string[]
+  priority: number
+  enabled: boolean
+  guidance: string
+  source: string
+  /** 是否由对话自动学习生成 */
+  auto?: boolean
+}
+
+export interface SkillListResponse {
+  items: SkillItem[]
+}
+
+/** 回收站中的技能 */
+export interface TrashedSkill extends SkillItem {
+  deleted_at: string
+}
+
+export interface SkillTrashResponse {
+  items: TrashedSkill[]
 }
 
 export interface HealthResponse {
@@ -182,6 +213,15 @@ export interface ScheduledTaskPayload {
 
 export interface TaskListResponse {
   items: ScheduledTask[]
+}
+
+/** 回收站中的定时任务 */
+export interface TrashedTask extends ScheduledTask {
+  deleted_at: string
+}
+
+export interface TaskTrashResponse {
+  items: TrashedTask[]
 }
 
 export interface SettingsTestResult {

@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-import { Refresh } from '@element-plus/icons-vue'
+import { Download, Refresh } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import type { EChartsCoreOption } from 'echarts/core'
 
 import { getDashboardSummary, usingMock } from '@/api'
 import type { Anomaly, DashboardSummary, KpiItem } from '@/api/types'
 import AnomalyList from '@/components/chat/AnomalyList.vue'
 import EChart from '@/components/charts/EChart.vue'
+import { downloadCsv } from '@/utils/csv'
 import { useThemeStore } from '@/stores/theme'
 
 const themeStore = useThemeStore()
@@ -76,6 +78,56 @@ const rangeText = computed(() => {
   return `${data.start_date} ~ ${data.end_date}`
 })
 
+/** 趋势图可切换的指标 */
+const TREND_METRICS = [
+  { key: 'cost', label: '消耗' },
+  { key: 'leads', label: '线索数' },
+  { key: 'cpl', label: '线索成本' },
+]
+const visibleTrend = ref(['cost', 'cpl'])
+
+/** 计划明细筛选与导出 */
+const planSearch = ref('')
+const planChannel = ref('all')
+const channelOptions = computed(() =>
+  channels.value.map((item) => ({ value: item.channel, label: item.label })),
+)
+const filteredPlans = computed(() => {
+  const keyword = planSearch.value.trim().toLowerCase()
+  return plans.value.filter(
+    (item) =>
+      (planChannel.value === 'all' || item.channel === planChannel.value) &&
+      (!keyword || item.plan_name.toLowerCase().includes(keyword)),
+  )
+})
+
+function fmtNum(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined) return '—'
+  return value.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+
+function fmtPercent(value: number | null | undefined): string {
+  return value === null || value === undefined ? '—' : `${(value * 100).toFixed(2)}%`
+}
+
+function exportPlans(): void {
+  downloadCsv(
+    `ad-agent-plans-${days.value}d`,
+    ['计划名称', '渠道', '消耗（元）', '线索数', '线索成本（元）', '点击率', '转化率', '投产比'],
+    filteredPlans.value.map((item) => [
+      item.plan_name,
+      item.channel_label || item.channel,
+      item.cost.toFixed(2),
+      item.leads,
+      item.cpl === null ? '' : item.cpl.toFixed(2),
+      item.ctr === null ? '' : (item.ctr * 100).toFixed(2) + '%',
+      item.cvr === null ? '' : (item.cvr * 100).toFixed(2) + '%',
+      item.roi === null ? '' : item.roi.toFixed(2),
+    ]),
+  )
+  ElMessage.success('已导出 CSV')
+}
+
 function deltaText(kpi: KpiItem): string {
   if (kpi.delta === null) return '—'
   const sign = kpi.delta > 0 ? '+' : ''
@@ -89,41 +141,19 @@ function deltaClass(kpi: KpiItem): string {
   return good ? 'good' : 'bad'
 }
 
-const trendOption = computed<EChartsCoreOption>(() => ({
-  color: [skin.value.blue, skin.value.red],
-  tooltip: { trigger: 'axis' },
-  legend: {
-    data: ['消耗', '线索成本'],
-    top: 0,
-    right: 0,
-    textStyle: { color: skin.value.text, fontSize: 12 },
-  },
-  grid: { left: 8, right: 8, top: 36, bottom: 4, containLabel: true },
-  xAxis: {
-    type: 'category',
-    boundaryGap: false,
-    data: trend.value.map((item) => item.date.slice(5)),
-    axisLine: { lineStyle: { color: skin.value.axis } },
-    axisLabel: { color: skin.value.text, fontSize: 11 },
-  },
-  yAxis: [
-    {
-      type: 'value',
-      name: '消耗（元）',
-      nameTextStyle: { color: skin.value.text, fontSize: 11 },
-      axisLabel: { color: skin.value.text, fontSize: 11, formatter: (value: number) => `${Math.round(value / 10000)}万` },
-      splitLine: { lineStyle: { color: skin.value.split } },
-    },
-    {
-      type: 'value',
-      name: 'CPL（元）',
-      nameTextStyle: { color: skin.value.text, fontSize: 11 },
-      axisLabel: { color: skin.value.text, fontSize: 11 },
-      splitLine: { show: false },
-    },
-  ],
-  series: [
-    {
+const rightAxisName = computed(() =>
+  [
+    visibleTrend.value.includes('leads') ? '线索数' : '',
+    visibleTrend.value.includes('cpl') ? 'CPL' : '',
+  ]
+    .filter(Boolean)
+    .join(' / '),
+)
+
+const trendOption = computed<EChartsCoreOption>(() => {
+  const series: Record<string, unknown>[] = []
+  if (visibleTrend.value.includes('cost')) {
+    series.push({
       name: '消耗',
       type: 'line',
       smooth: true,
@@ -131,9 +161,23 @@ const trendOption = computed<EChartsCoreOption>(() => ({
       data: trend.value.map((item) => Math.round(item.cost)),
       lineStyle: { width: 2, color: skin.value.blue },
       itemStyle: { color: skin.value.blue },
-      areaStyle: { color: 'skin.value.area' },
-    },
-    {
+      areaStyle: { color: skin.value.area },
+    })
+  }
+  if (visibleTrend.value.includes('leads')) {
+    series.push({
+      name: '线索数',
+      type: 'line',
+      yAxisIndex: 1,
+      smooth: true,
+      symbol: 'none',
+      data: trend.value.map((item) => item.leads),
+      lineStyle: { width: 2, color: skin.value.green },
+      itemStyle: { color: skin.value.green },
+    })
+  }
+  if (visibleTrend.value.includes('cpl')) {
+    series.push({
       name: '线索成本',
       type: 'line',
       yAxisIndex: 1,
@@ -142,15 +186,64 @@ const trendOption = computed<EChartsCoreOption>(() => ({
       data: trend.value.map((item) => item.cpl ?? 0),
       lineStyle: { width: 2, type: 'dashed', color: skin.value.red },
       itemStyle: { color: skin.value.red },
+    })
+  }
+  return {
+    color: [skin.value.blue, skin.value.green, skin.value.red],
+    tooltip: { trigger: 'axis' },
+    legend: {
+      data: series.map((item) => item.name),
+      top: 0,
+      right: 0,
+      textStyle: { color: skin.value.text, fontSize: 12 },
     },
-  ],
-}))
+    grid: { left: 8, right: 8, top: 36, bottom: 4, containLabel: true },
+    xAxis: {
+      type: 'category',
+      boundaryGap: false,
+      data: trend.value.map((item) => item.date.slice(5)),
+      axisLine: { lineStyle: { color: skin.value.axis } },
+      axisLabel: { color: skin.value.text, fontSize: 11 },
+    },
+    yAxis: [
+      {
+        type: 'value',
+        name: visibleTrend.value.includes('cost') ? '消耗（元）' : '',
+        nameTextStyle: { color: skin.value.text, fontSize: 11 },
+        axisLabel: {
+          color: skin.value.text,
+          fontSize: 11,
+          formatter: (value: number) => `${Math.round(value / 10000)}万`,
+        },
+        splitLine: { lineStyle: { color: skin.value.split } },
+      },
+      {
+        type: 'value',
+        name: rightAxisName.value,
+        nameTextStyle: { color: skin.value.text, fontSize: 11 },
+        axisLabel: { color: skin.value.text, fontSize: 11 },
+        splitLine: { show: false },
+      },
+    ],
+    series,
+  }
+})
 
 const channelOption = computed<EChartsCoreOption>(() => ({
   color: [skin.value.blue, skin.value.green, skin.value.amber, skin.value.purple],
   tooltip: {
     trigger: 'item',
-    formatter: '{b}<br/>消耗：{c} 元（{d}%）',
+    formatter: (params: unknown) => {
+      const item = channels.value[(params as { dataIndex: number }).dataIndex]
+      if (!item) return ''
+      return [
+        item.label,
+        `消耗：${fmtNum(Math.round(item.cost), 0)} 元`,
+        `线索数：${fmtNum(item.leads, 0)}`,
+        `线索成本：${fmtNum(item.cpl)} 元`,
+        `投产比：${fmtNum(item.roi)}`,
+      ].join('<br/>')
+    },
   },
   legend: { bottom: 0, textStyle: { color: skin.value.text, fontSize: 12 } },
   series: [
@@ -277,10 +370,14 @@ const planOption = computed<EChartsCoreOption>(() => ({
         <section class="chart-card trend-card">
           <div class="chart-head">
             <h2>消耗与线索成本趋势</h2>
-            <span class="muted">按日聚合 · CPL 取当日 cost / leads</span>
+            <el-checkbox-group v-model="visibleTrend" size="small" class="metric-toggles">
+              <el-checkbox-button v-for="item in TREND_METRICS" :key="item.key" :value="item.key">
+                {{ item.label }}
+              </el-checkbox-button>
+            </el-checkbox-group>
           </div>
-          <EChart v-if="trend.length" :option="trendOption" height="300px" />
-          <el-empty v-else description="暂无趋势数据" />
+          <EChart v-if="trend.length && visibleTrend.length" :option="trendOption" height="300px" />
+          <el-empty v-else :description="visibleTrend.length ? '暂无趋势数据' : '请至少选择一个指标'" />
         </section>
 
         <div class="chart-grid">
@@ -303,6 +400,57 @@ const planOption = computed<EChartsCoreOption>(() => ({
           </section>
         </div>
 
+        <section class="chart-card">
+          <div class="chart-head">
+            <h2>计划明细</h2>
+            <span class="muted">筛选后 {{ filteredPlans.length }} / {{ plans.length }} 条</span>
+            <div class="table-toolbar">
+              <el-select v-model="planChannel" size="small" class="toolbar-select">
+                <el-option value="all" label="全部渠道" />
+                <el-option v-for="item in channelOptions" :key="item.value" :value="item.value" :label="item.label" />
+              </el-select>
+              <el-input
+                v-model="planSearch"
+                size="small"
+                clearable
+                placeholder="搜索计划名称"
+                class="toolbar-input"
+              />
+              <el-button size="small" :disabled="!filteredPlans.length" @click="exportPlans">
+                <el-icon><Download /></el-icon>
+                导出 CSV
+              </el-button>
+            </div>
+          </div>
+          <el-table v-if="plans.length" :data="filteredPlans" size="small" max-height="420">
+            <el-table-column prop="plan_name" label="计划名称" min-width="190" show-overflow-tooltip />
+            <el-table-column label="渠道" width="90">
+              <template #default="{ row }">{{ row.channel_label || row.channel }}</template>
+            </el-table-column>
+            <el-table-column prop="cost" label="消耗（元）" align="right" width="130" sortable>
+              <template #default="{ row }">{{ fmtNum(row.cost) }}</template>
+            </el-table-column>
+            <el-table-column prop="leads" label="线索数" align="right" width="100" sortable>
+              <template #default="{ row }">{{ fmtNum(row.leads, 0) }}</template>
+            </el-table-column>
+            <el-table-column prop="cpl" label="线索成本（元）" align="right" width="130" sortable>
+              <template #default="{ row }">{{ fmtNum(row.cpl) }}</template>
+            </el-table-column>
+            <el-table-column prop="ctr" label="点击率" align="right" width="100" sortable>
+              <template #default="{ row }">{{ fmtPercent(row.ctr) }}</template>
+            </el-table-column>
+            <el-table-column prop="cvr" label="转化率" align="right" width="100" sortable>
+              <template #default="{ row }">{{ fmtPercent(row.cvr) }}</template>
+            </el-table-column>
+            <el-table-column prop="roi" label="投产比" align="right" width="100" sortable>
+              <template #default="{ row }">
+                <span :class="row.roi === null ? '' : row.roi >= 1 ? 'roi-good' : 'roi-bad'">{{ fmtNum(row.roi) }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else description="暂无计划数据" />
+        </section>
+
         <section class="chart-card anomaly-card">
           <AnomalyList :anomalies="anomalies" />
         </section>
@@ -310,3 +458,36 @@ const planOption = computed<EChartsCoreOption>(() => ({
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 趋势指标切换 */
+.metric-toggles {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* 计划明细工具条 */
+.table-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.toolbar-select {
+  width: 120px;
+}
+
+.toolbar-input {
+  width: 180px;
+}
+
+/* 投产比红绿标示 */
+.roi-good {
+  color: var(--success);
+}
+
+.roi-bad {
+  color: var(--danger);
+}
+</style>

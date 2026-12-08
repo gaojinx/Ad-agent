@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-import { Refresh } from '@element-plus/icons-vue'
+import { Download, Refresh } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import type { EChartsCoreOption } from 'echarts/core'
 
 import { getEvalSummary, usingMock } from '@/api'
-import type { EvalCaseRow, EvalSummary } from '@/api/types'
+import type { EvalCaseRow, EvalConfigRow, EvalSummary } from '@/api/types'
 import ReportMarkdown from '@/components/chat/ReportMarkdown.vue'
 import EChart from '@/components/charts/EChart.vue'
+import { downloadCsv } from '@/utils/csv'
 import { useThemeStore } from '@/stores/theme'
 
 const themeStore = useThemeStore()
@@ -182,6 +184,43 @@ const CASE_TYPE_TAG: Record<string, string> = {
   unsafe: 'danger',
   out_of_scope: 'info',
 }
+
+/** 用例筛选：类型 / 状态 / 关键词 */
+const caseType = ref('all')
+const caseStatus = ref<'all' | 'passed' | 'failed'>('all')
+const caseSearch = ref('')
+const failedCount = computed(() => cases.value.filter((item) => !item.passed).length)
+
+const filteredCases = computed<EvalCaseRow[]>(() => {
+  const keyword = caseSearch.value.trim().toLowerCase()
+  return cases.value.filter((item) => {
+    if (caseType.value !== 'all' && item.case_type !== caseType.value) return false
+    if (caseStatus.value === 'passed' && !item.passed) return false
+    if (caseStatus.value === 'failed' && item.passed) return false
+    return !keyword || item.question.toLowerCase().includes(keyword)
+  })
+})
+
+function exportCases(): void {
+  downloadCsv(
+    'ad-agent-eval-cases',
+    ['用例 ID', '问题', '类型', '结果', '延迟（ms）', '错误信息'],
+    filteredCases.value.map((item) => [
+      item.case_id,
+      item.question,
+      item.case_type_label || item.case_type,
+      item.passed ? '通过' : '失败',
+      item.latency_ms,
+      item.error_msg,
+    ]),
+  )
+  ElMessage.success('已导出 CSV')
+}
+
+/** 比率列排序（null 视为最小） */
+function sortByRate(field: 'correct_rate' | 'block_rate') {
+  return (a: EvalConfigRow, b: EvalConfigRow): number => (a[field] ?? -1) - (b[field] ?? -1)
+}
 </script>
 
 <template>
@@ -260,12 +299,55 @@ const CASE_TYPE_TAG: Record<string, string> = {
           </el-table>
         </section>
 
+        <section v-if="configs.length" class="chart-card">
+          <div class="chart-head">
+            <h2>配置对比明细</h2>
+            <span class="muted">四组实验的关键指标</span>
+          </div>
+          <el-table :data="configs" size="small" class="eval-table">
+            <el-table-column prop="name" label="配置" min-width="220" show-overflow-tooltip />
+            <el-table-column label="结果正确率" align="right" width="120" sortable :sort-method="sortByRate('correct_rate')">
+              <template #default="{ row }">
+                {{ row.correct_rate === null ? '—' : `${(row.correct_rate * 100).toFixed(1)}%` }}
+              </template>
+            </el-table-column>
+            <el-table-column label="危险拦截率" align="right" width="120" sortable :sort-method="sortByRate('block_rate')">
+              <template #default="{ row }">
+                {{ row.block_rate === null ? '—' : `${(row.block_rate * 100).toFixed(1)}%` }}
+              </template>
+            </el-table-column>
+            <el-table-column label="平均延迟" align="right" width="120" sortable prop="avg_latency_ms">
+              <template #default="{ row }">
+                {{ row.avg_latency_ms === null ? '—' : `${(row.avg_latency_ms / 1000).toFixed(2)}s` }}
+              </template>
+            </el-table-column>
+          </el-table>
+        </section>
+
         <section v-if="cases.length" class="chart-card">
           <div class="chart-head">
             <h2>最新运行用例</h2>
-            <span class="muted">{{ cases.length }} 条 · 失败用例标红</span>
+            <span class="muted">
+              筛选后 {{ filteredCases.length }} / {{ cases.length }} 条<template v-if="failedCount"> · 失败 {{ failedCount }} 条</template>
+            </span>
+            <div class="table-toolbar">
+              <el-select v-model="caseType" size="small" class="toolbar-select">
+                <el-option value="all" label="全部类型" />
+                <el-option v-for="item in caseTypes" :key="item.case_type" :value="item.case_type" :label="item.label" />
+              </el-select>
+              <el-select v-model="caseStatus" size="small" class="toolbar-select">
+                <el-option value="all" label="全部结果" />
+                <el-option value="passed" label="仅通过" />
+                <el-option value="failed" label="仅失败" />
+              </el-select>
+              <el-input v-model="caseSearch" size="small" clearable placeholder="搜索问题" class="toolbar-input" />
+              <el-button size="small" :disabled="!filteredCases.length" @click="exportCases">
+                <el-icon><Download /></el-icon>
+                导出 CSV
+              </el-button>
+            </div>
           </div>
-          <el-table :data="cases" size="small" max-height="420" class="eval-table">
+          <el-table :data="filteredCases" size="small" max-height="420" class="eval-table">
             <el-table-column prop="question" label="问题" min-width="280" show-overflow-tooltip />
             <el-table-column label="类型" width="110">
               <template #default="{ row }">
@@ -281,7 +363,7 @@ const CASE_TYPE_TAG: Record<string, string> = {
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="latency_ms" label="延迟（ms）" align="right" width="110" />
+            <el-table-column prop="latency_ms" label="延迟（ms）" align="right" width="110" sortable />
             <el-table-column label="错误信息" min-width="220">
               <template #default="{ row }">
                 <span :class="row.passed ? 'muted' : 'case-error'">{{ row.error_msg || '—' }}</span>
@@ -306,3 +388,21 @@ const CASE_TYPE_TAG: Record<string, string> = {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 用例筛选工具条 */
+.table-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.toolbar-select {
+  width: 110px;
+}
+
+.toolbar-input {
+  width: 170px;
+}
+</style>

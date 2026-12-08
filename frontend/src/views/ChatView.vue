@@ -63,6 +63,15 @@ watch(
   },
 )
 
+// 切换对话后回到最新消息
+watch(
+  () => store.activeConversationId,
+  () => {
+    atBottom.value = true
+    void nextTick(scrollToBottom)
+  },
+)
+
 onMounted(() => {
   void store.loadExamples()
 })

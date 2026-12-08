@@ -6,6 +6,8 @@ import { AgGridVue } from 'ag-grid-vue3'
 import { ElMessage } from 'element-plus'
 
 import type { ColumnMeta } from '@/api/types'
+import { AG_GRID_LOCALE_CN } from '@/constants/agGridLocale'
+import { fieldLabel } from '@/constants/fieldLabels'
 
 const props = defineProps<{
   columns: string[]
@@ -49,7 +51,7 @@ const columnDefs = computed<ColDef[]>(() =>
     const meta = metaMap.value.get(key)
     return {
       field: key,
-      headerName: meta?.label ?? key,
+      headerName: meta?.label ?? fieldLabel(key),
       minWidth: 120,
       flex: 1,
       resizable: true,
@@ -61,6 +63,8 @@ const columnDefs = computed<ColDef[]>(() =>
 )
 
 const defaultColDef: ColDef = { sortable: true, resizable: true, minWidth: 110 }
+
+const localeText = AG_GRID_LOCALE_CN
 
 const pagination = computed(() => props.rows.length > 50)
 
@@ -90,6 +94,7 @@ function exportCsv(): void {
         :column-defs="columnDefs"
         :row-data="rows"
         :default-col-def="defaultColDef"
+        :locale-text="localeText"
         :pagination="pagination"
         :pagination-page-size="50"
         :suppress-cell-focus="true"

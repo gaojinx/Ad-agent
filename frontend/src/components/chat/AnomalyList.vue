@@ -3,8 +3,25 @@ import type { Anomaly } from '@/api/types'
 
 defineProps<{ anomalies: Anomaly[] }>()
 
-function formatValue(value: number): string {
-  return Number(value).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const CHANNEL_LABELS: Record<string, string> = {
+  douyin: '抖音',
+  kuaishou: '快手',
+  xiaohongshu: '小红书',
+}
+
+function objectLabel(value: string): string {
+  return CHANNEL_LABELS[value] ?? value
+}
+
+function formatValue(value: number, unit?: string): string {
+  const rounded = Number(value).toLocaleString('zh-CN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })
+  if (!unit) return rounded
+  // 百分比指标在库里存小数（0.008），展示时换算成 0.80%
+  if (unit === '%') return `${(Number(value) * 100).toFixed(2)}%`
+  return `${rounded}${unit}`
 }
 </script>
 
@@ -22,11 +39,11 @@ function formatValue(value: number): string {
         <el-tag :type="item.level === 'high' ? 'danger' : 'warning'" size="small" effect="dark">
           {{ item.level === 'high' ? '高' : '低' }}
         </el-tag>
-        <span class="anomaly-object">{{ item.object }}</span>
+        <span class="anomaly-object">{{ objectLabel(item.object) }}</span>
         <span class="anomaly-metric">{{ item.metric_label || item.metric }}</span>
         <span class="anomaly-value">
-          {{ formatValue(item.value) }}
-          <span class="muted">/ 阈值 {{ formatValue(item.threshold) }}</span>
+          {{ formatValue(item.value, item.unit) }}
+          <span class="muted">/ 阈值 {{ formatValue(item.threshold, item.unit) }}</span>
         </span>
         <span v-if="item.ratio" class="anomaly-ratio">{{ item.ratio.toFixed(1) }}x</span>
         <span v-if="item.date" class="muted anomaly-date">{{ item.date }}</span>

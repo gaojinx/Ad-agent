@@ -26,6 +26,20 @@ export interface ChatMessage {
   progress?: StreamNodeEvent[]
 }
 
+/** 一个对话会话：侧栏只展示一条入口，内部保存完整消息。 */
+export interface Conversation {
+  id: string
+  title: string
+  messages: ChatMessage[]
+  createdAt: number
+  updatedAt: number
+}
+
+/** 回收站中的对话：额外记录删除时间，用于计算保留期。 */
+export interface TrashedConversation extends Conversation {
+  deletedAt: number
+}
+
 /** 排队中的问题草稿：停留在输入框上方，可编辑 / 直接发送 / 删除 */
 export interface QueuedItem {
   id: string
@@ -49,41 +63,111 @@ function newId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
-const HISTORY_STORAGE_KEY = 'ad-agent:chat-history'
-const SESSION_STORAGE_KEY = 'ad-agent:session-id'
+const CONVERSATIONS_KEY = 'ad-agent:conversations'
+const TRASH_KEY = 'ad-agent:trash-conversations'
+const ACTIVE_CONVERSATION_KEY = 'ad-agent:active-conversation'
+// 旧版单会话存储：首次启动时迁移为一个对话，迁移后删除
+const LEGACY_HISTORY_KEY = 'ad-agent:chat-history'
+const LEGACY_SESSION_KEY = 'ad-agent:session-id'
+const MAX_CONVERSATIONS = 50
 const MAX_PERSISTED = 20
+const MAX_TRASH = 100
+/** 回收站保留天数：到期后自动清理 */
+export const TRASH_RETENTION_DAYS = 30
+const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
 
-function loadSessionId(): string {
+function clip(text: string, max = 28): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean
+}
+
+function normalizeMessages(input: unknown): ChatMessage[] {
+  if (!Array.isArray(input)) return []
+  return input
+    .filter(
+      (item): item is ChatMessage =>
+        !!item &&
+        typeof item === 'object' &&
+        typeof (item as ChatMessage).id === 'string' &&
+        ((item as ChatMessage).role === 'user' || (item as ChatMessage).role === 'assistant') &&
+        typeof (item as ChatMessage).text === 'string' &&
+        // queued / pending 状态不恢复，避免刷新后出现无法推进的气泡
+        ((item as ChatMessage).status === 'success' || (item as ChatMessage).status === 'error'),
+    )
+    .slice(-MAX_PERSISTED)
+}
+
+function titleFromMessages(messages: ChatMessage[]): string {
+  const first = messages.find((message) => message.role === 'user' && message.text.trim())
+  return first ? clip(first.text) : '新对话'
+}
+
+function createConversation(): Conversation {
+  const ts = Date.now()
+  return { id: newId(), title: '新对话', messages: [], createdAt: ts, updatedAt: ts }
+}
+
+function normalizeConversation(input: unknown): Conversation | null {
+  if (!input || typeof input !== 'object') return null
+  const item = input as Conversation
+  if (typeof item.id !== 'string' || !Array.isArray(item.messages)) return null
+  const messages = normalizeMessages(item.messages)
+  const createdAt = Number(item.createdAt) || Date.now()
+  return {
+    id: item.id,
+    title: item.title?.trim() || titleFromMessages(messages),
+    messages,
+    createdAt,
+    updatedAt: Number(item.updatedAt) || createdAt,
+  }
+}
+
+function loadConversations(): Conversation[] {
   try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY)
-    if (raw) return raw
+    const raw = window.localStorage.getItem(CONVERSATIONS_KEY)
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        const list = parsed
+          .map((item) => normalizeConversation(item))
+          .filter((item): item is Conversation => item !== null)
+          .slice(0, MAX_CONVERSATIONS)
+        if (list.length) return list
+      }
+    }
   } catch {
     /* localStorage 不可用时忽略 */
   }
-  return newId()
+
+  // 旧版单会话迁移：沿用原 session_id，保证后端多轮上下文不断
+  try {
+    const legacyMessages = normalizeMessages(
+      JSON.parse(window.localStorage.getItem(LEGACY_HISTORY_KEY) ?? '[]'),
+    )
+    if (legacyMessages.length) {
+      const id = window.localStorage.getItem(LEGACY_SESSION_KEY) || newId()
+      const createdAt = legacyMessages[0].ts ?? Date.now()
+      const updatedAt = legacyMessages[legacyMessages.length - 1].ts ?? createdAt
+      window.localStorage.removeItem(LEGACY_HISTORY_KEY)
+      window.localStorage.removeItem(LEGACY_SESSION_KEY)
+      return [
+        { id, title: titleFromMessages(legacyMessages), messages: legacyMessages, createdAt, updatedAt },
+      ]
+    }
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+  return []
 }
 
-function loadPersistedMessages(): ChatMessage[] {
+function loadActiveId(list: Conversation[]): string {
   try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY)
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed
-      .filter(
-        (item): item is ChatMessage =>
-          !!item &&
-          typeof item === 'object' &&
-          typeof (item as ChatMessage).id === 'string' &&
-          ((item as ChatMessage).role === 'user' || (item as ChatMessage).role === 'assistant') &&
-          typeof (item as ChatMessage).text === 'string' &&
-          // queued / pending 状态不恢复，避免刷新后出现无法推进的气泡
-          ((item as ChatMessage).status === 'success' || (item as ChatMessage).status === 'error'),
-      )
-      .slice(-MAX_PERSISTED)
+    const stored = window.localStorage.getItem(ACTIVE_CONVERSATION_KEY)
+    if (stored && list.some((item) => item.id === stored)) return stored
   } catch {
-    return []
+    /* localStorage 不可用时忽略 */
   }
+  return list[0]?.id ?? ''
 }
 
 function serializeMessage(message: ChatMessage): ChatMessage {
@@ -97,53 +181,195 @@ function serializeMessage(message: ChatMessage): ChatMessage {
   }
 }
 
-function persistMessages(list: ChatMessage[]): void {
+function persistTrash(list: TrashedConversation[]): void {
   try {
-    // queued / pending 状态不落盘，避免刷新后出现永远转圈或卡死的气泡
-    const items = list
-      .filter((message) => message.status === 'success' || message.status === 'error')
-      .slice(-MAX_PERSISTED)
-      .map(serializeMessage)
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items))
+    const payload = list.map((item) => ({
+      ...item,
+      messages: item.messages.slice(-MAX_PERSISTED).map(serializeMessage),
+    }))
+    window.localStorage.setItem(TRASH_KEY, JSON.stringify(payload))
   } catch {
     /* localStorage 不可用时忽略 */
   }
 }
 
+/** 读取回收站：自动丢弃超过保留期的记录，避免启动后还存在过期数据。 */
+function loadTrash(): TrashedConversation[] {
+  try {
+    const raw = window.localStorage.getItem(TRASH_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const now = Date.now()
+    const list = parsed
+      .map((item) => {
+        const conversation = normalizeConversation(item)
+        if (!conversation) return null
+        const deletedAt = Number((item as { deletedAt?: unknown }).deletedAt) || now
+        return { ...conversation, deletedAt }
+      })
+      .filter(
+        (item): item is TrashedConversation =>
+          item !== null && now - item.deletedAt < TRASH_RETENTION_MS,
+      )
+      .sort((a, b) => b.deletedAt - a.deletedAt)
+      .slice(0, MAX_TRASH)
+    if (list.length !== parsed.length) persistTrash(list)
+    return list
+  } catch {
+    return []
+  }
+}
+
 export const useChatStore = defineStore('chat', () => {
-  const messages = ref<ChatMessage[]>(loadPersistedMessages())
-  const examples = ref<ExampleItem[]>(FALLBACK_EXAMPLES)
-  const sessionId = ref<string>(loadSessionId())
+  const conversations = ref<Conversation[]>(loadConversations())
+  if (!conversations.value.length) conversations.value = [createConversation()]
+  const trash = ref<TrashedConversation[]>(loadTrash())
+  const activeId = ref<string>(loadActiveId(conversations.value))
+  if (!conversations.value.some((item) => item.id === activeId.value)) {
+    activeId.value = conversations.value[0].id
+  }
+
+  const activeConversation = computed(
+    () => conversations.value.find((item) => item.id === activeId.value) ?? conversations.value[0],
+  )
+  const messages = computed<ChatMessage[]>(() => activeConversation.value?.messages ?? [])
+  const sessionId = computed(() => activeConversation.value?.id ?? '')
+  const activeConversationId = computed(() => activeConversation.value?.id ?? '')
+  /** 按最近更新时间倒序，供侧栏展示 */
+  const sortedConversations = computed(() =>
+    [...conversations.value].sort((a, b) => b.updatedAt - a.updatedAt),
+  )
 
   watch(
-    messages,
+    conversations,
     (list) => {
-      persistMessages(list)
+      try {
+        const payload = list.map((item) => ({
+          ...item,
+          messages: item.messages
+            .filter((message) => message.status === 'success' || message.status === 'error')
+            .slice(-MAX_PERSISTED)
+            .map(serializeMessage),
+        }))
+        window.localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(payload))
+      } catch {
+        /* localStorage 不可用时忽略 */
+      }
     },
     { deep: true },
   )
 
-  watch(sessionId, (value) => {
+  watch(activeId, (value) => {
     try {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, value)
+      window.localStorage.setItem(ACTIVE_CONVERSATION_KEY, value)
     } catch {
       /* localStorage 不可用时忽略 */
     }
   })
 
-  /** 开启新对话：清空消息与高亮，并轮换后端会话标识。 */
+  watch(trash, (list) => persistTrash(list), { deep: true })
+
+  const trashCount = computed(() => trash.value.length)
+
+  const examples = ref<ExampleItem[]>(FALLBACK_EXAMPLES)
+
+  /** 开启新对话：保留旧对话，新建一条空白会话并切换过去。 */
   function newConversation(): void {
-    messages.value = []
-    highlight.value = null
-    sessionId.value = newId()
-    try {
-      window.localStorage.removeItem(HISTORY_STORAGE_KEY)
-    } catch {
-      /* localStorage 不可用时忽略 */
+    const current = activeConversation.value
+    if (current && !current.messages.length) {
+      // 当前已是空白会话，不重复创建入口
+      highlight.value = null
+      return
     }
+    const conv = createConversation()
+    conversations.value = [conv, ...conversations.value].slice(0, MAX_CONVERSATIONS)
+    activeId.value = conv.id
+    queue.value = []
+    highlight.value = null
   }
 
-  const loading = computed(() => messages.value.some((message) => message.status === 'pending'))
+  function openConversation(id: string): void {
+    if (!conversations.value.some((item) => item.id === id)) return
+    if (id === activeId.value) return
+    activeId.value = id
+    highlight.value = null
+  }
+
+  function conversationHasPending(id: string): boolean {
+    const conv = conversations.value.find((item) => item.id === id)
+    return !!conv?.messages.some((message) => message.status === 'pending')
+  }
+
+  /** 删除指定对话：移入回收站保留 30 天；正在生成回答的对话不允许删除。 */
+  function deleteConversations(ids: string[]): number {
+    const targetIds = new Set(
+      ids.filter((id) => {
+        const conv = conversations.value.find((item) => item.id === id)
+        return !!conv && !conv.messages.some((message) => message.status === 'pending')
+      }),
+    )
+    if (!targetIds.size) return 0
+
+    const deletedAt = Date.now()
+    const removed = conversations.value
+      .filter((item) => targetIds.has(item.id))
+      .map((item) => ({ ...item, deletedAt }))
+    trash.value = [...removed, ...trash.value].slice(0, MAX_TRASH)
+
+    conversations.value = conversations.value.filter((item) => !targetIds.has(item.id))
+    if (!conversations.value.length) conversations.value = [createConversation()]
+    if (targetIds.has(activeId.value)) {
+      activeId.value = [...conversations.value].sort((a, b) => b.updatedAt - a.updatedAt)[0].id
+      queue.value = []
+      highlight.value = null
+    }
+    return targetIds.size
+  }
+
+  function deleteConversation(id: string): boolean {
+    return deleteConversations([id]) > 0
+  }
+
+  /** 从回收站恢复对话并切换到该对话。 */
+  function restoreConversation(id: string): boolean {
+    const item = trash.value.find((entry) => entry.id === id)
+    if (!item) return false
+    trash.value = trash.value.filter((entry) => entry.id !== id)
+    const { deletedAt: _deletedAt, ...conversation } = item
+    if (conversations.value.some((entry) => entry.id === conversation.id)) {
+      conversation.id = newId()
+    }
+    conversations.value = [conversation, ...conversations.value].slice(0, MAX_CONVERSATIONS)
+    activeId.value = conversation.id
+    return true
+  }
+
+  /** 彻底删除回收站中的单个对话。 */
+  function purgeConversation(id: string): boolean {
+    const before = trash.value.length
+    trash.value = trash.value.filter((item) => item.id !== id)
+    return trash.value.length < before
+  }
+
+  /** 清空回收站，返回清理数量。 */
+  function emptyTrash(): number {
+    const count = trash.value.length
+    trash.value = []
+    return count
+  }
+
+  /** 清理超过保留期的记录，返回清理数量。 */
+  function purgeExpiredTrash(): number {
+    const deadline = Date.now() - TRASH_RETENTION_MS
+    const before = trash.value.length
+    trash.value = trash.value.filter((item) => item.deletedAt > deadline)
+    return before - trash.value.length
+  }
+
+  const loading = computed(() =>
+    conversations.value.some((item) => item.messages.some((message) => message.status === 'pending')),
+  )
   const hasMessages = computed(() => messages.value.length > 0)
   const queue = ref<QueuedItem[]>([])
   const queueCount = computed(() => queue.value.length)
@@ -184,13 +410,20 @@ export const useChatStore = defineStore('chat', () => {
     return ids
   }
 
+  function ownerOf(messageId: string): Conversation | undefined {
+    return conversations.value.find((item) =>
+      item.messages.some((message) => message.id === messageId),
+    )
+  }
+
   async function run(
     id: string,
     payload: ChatRequest,
     attachments?: AttachmentMeta[],
   ): Promise<void> {
-    const target = messages.value.find((message) => message.id === id)
+    const target = ownerOf(id)?.messages.find((message) => message.id === id)
     if (!target) return
+    const conversation = ownerOf(id)
     try {
       const attachmentIds = await uploadAttachments(attachments)
       target.response = await postChatStream(
@@ -219,17 +452,24 @@ export const useChatStore = defineStore('chat', () => {
       target.error = error instanceof Error ? error.message : '请求失败，请稍后重试'
       pushNotice('error', '请求执行失败', target.error.slice(0, 80))
     } finally {
+      if (conversation) conversation.updatedAt = Date.now()
       processQueue()
     }
   }
 
   async function startAsk(text: string, attachments?: AttachmentMeta[]): Promise<void> {
     const ts = Date.now()
+    const conv = activeConversation.value ?? conversations.value[0]
+    if (!conv) return
     // 仅附件消息给一个默认问题，后端 ChatRequest.question 要求非空
     const question = text || (attachments?.length ? '请分析附件内容' : '')
-    messages.value.push({ id: newId(), role: 'user', text: question, status: 'success', attachments, ts })
+    conv.messages.push({ id: newId(), role: 'user', text: question, status: 'success', attachments, ts })
+    if (conv.title === '新对话') {
+      conv.title = text.trim() ? clip(text) : attachments?.[0]?.name ? clip(attachments[0].name) : '新对话'
+    }
+    conv.updatedAt = ts
     const assistantId = newId()
-    messages.value.push({
+    conv.messages.push({
       id: assistantId,
       role: 'assistant',
       text: '',
@@ -238,7 +478,7 @@ export const useChatStore = defineStore('chat', () => {
       attachments,
       ts,
     })
-    await run(assistantId, { question, session_id: sessionId.value }, attachments)
+    await run(assistantId, { question, session_id: conv.id }, attachments)
   }
 
   /** 当前请求结束后按顺序出队下一个排队问题。 */
@@ -289,15 +529,17 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function resend(id: string): Promise<void> {
-    const index = messages.value.findIndex((message) => message.id === id)
+    const conv = activeConversation.value
+    if (!conv) return
+    const index = conv.messages.findIndex((message) => message.id === id)
     if (index < 0) return
-    const target = messages.value[index]
+    const target = conv.messages[index]
     if (target.role !== 'assistant' || (!target.question && !target.attachments?.length)) return
     const question = target.question ?? ''
     const attachments = target.attachments
-    messages.value.splice(index, 1)
+    conv.messages.splice(index, 1)
     const assistantId = newId()
-    messages.value.push({
+    conv.messages.push({
       id: assistantId,
       role: 'assistant',
       text: '',
@@ -305,7 +547,7 @@ export const useChatStore = defineStore('chat', () => {
       status: 'pending',
       attachments,
     })
-    await run(assistantId, { question, session_id: sessionId.value }, attachments)
+    await run(assistantId, { question, session_id: conv.id }, attachments)
   }
 
   async function loadExamples(): Promise<void> {
@@ -317,8 +559,15 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  function clearNotices(): void {
+    notices.value = []
+  }
+
   return {
     messages,
+    conversations,
+    sortedConversations,
+    activeConversationId,
     examples,
     sessionId,
     loading,
@@ -330,7 +579,18 @@ export const useChatStore = defineStore('chat', () => {
     notices,
     unreadNotices,
     markNoticesRead,
+    clearNotices,
+    trash,
+    trashCount,
     newConversation,
+    openConversation,
+    deleteConversation,
+    deleteConversations,
+    restoreConversation,
+    purgeConversation,
+    emptyTrash,
+    purgeExpiredTrash,
+    conversationHasPending,
     ask,
     resend,
     sendQueuedNow,

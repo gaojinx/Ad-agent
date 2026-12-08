@@ -1,0 +1,58 @@
+/** AG Grid 内置文案的中文映射（筛选弹层、分页、加载等） */
+export const AG_GRID_LOCALE_CN: Record<string, string> = {
+  // 筛选弹层
+  filterOoo: '筛选…',
+  searchOoo: '搜索…',
+  equals: '等于',
+  notEqual: '不等于',
+  contains: '包含',
+  notContains: '不包含',
+  startsWith: '开头是',
+  endsWith: '结尾是',
+  greaterThan: '大于',
+  greaterThanOrEqual: '大于等于',
+  lessThan: '小于',
+  lessThanOrEqual: '小于等于',
+  inRange: '介于',
+  blank: '为空',
+  notBlank: '不为空',
+  empty: '（空）',
+  before: '早于',
+  after: '晚于',
+  andCondition: '并且',
+  orCondition: '或者',
+  applyFilter: '应用',
+  resetFilter: '重置',
+  clearFilter: '清空',
+  cancelFilter: '取消',
+  noMatches: '无匹配项',
+  dateFormatOoo: 'yyyy-mm-dd',
+
+  // 加载与空数据
+  loadingOoo: '加载中…',
+  noRowsToShow: '暂无数据',
+
+  // 分页
+  page: '页',
+  of: '/',
+  to: '至',
+  more: '更多',
+  nextPage: '下一页',
+  previousPage: '上一页',
+  firstPage: '第一页',
+  lastPage: '最后一页',
+  pageSizeSelectorLabel: '每页行数：',
+
+  // 选择与右键菜单（兜底）
+  selectAll: '（全选）',
+  copy: '复制',
+  copyWithGroupHeaders: '复制（含分组表头）',
+  copyWithHeaders: '复制（含表头）',
+  paste: '粘贴',
+  export: '导出',
+  autosizeThisColumn: '自适应列宽',
+  autosizeAllColumns: '自适应所有列宽',
+  pinColumn: '固定列',
+  resetColumns: '重置列',
+  columnFilter: '列筛选',
+}

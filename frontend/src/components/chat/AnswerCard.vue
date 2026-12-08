@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { ArrowDown, Connection, CopyDocument, Loading, RefreshRight, VideoPlay } from '@element-plus/icons-vue'
+import { CopyDocument, Loading, RefreshRight, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
@@ -10,32 +10,30 @@ import type { ChatMessage } from '@/stores/chat'
 import AnomalyList from './AnomalyList.vue'
 import ReportMarkdown from './ReportMarkdown.vue'
 import ResultGrid from './ResultGrid.vue'
-import SqlBlock from './SqlBlock.vue'
-import TraceTimeline from './TraceTimeline.vue'
 
 const props = defineProps<{ message: ChatMessage }>()
 const emit = defineEmits<{ (event: 'retry'): void; (event: 'ask', question: string): void }>()
 
 const PIPELINE_STEPS = [
-  '意图判定',
-  '元信息检索',
-  'SQL 生成',
-  '安全校验',
-  '只读执行',
-  '结果校验',
-  '日报生成',
+  '理解问题',
+  '查找数据',
+  '生成查询',
+  '安全检查',
+  '读取数据',
+  '核对结果',
+  '生成结论',
 ]
 
 const NODE_LABELS: Record<string, string> = {
-  intent: '意图判定',
-  retrieve_meta: '元信息检索',
-  gen_sql: 'SQL 生成',
-  validate_sql: '安全校验',
-  execute_sql: '只读执行',
-  check_result: '结果校验',
-  gen_report: '日报生成',
-  trace_log: '追踪记录',
-  reject: '安全拦截',
+  intent: '理解问题',
+  retrieve_meta: '查找数据',
+  gen_sql: '生成查询',
+  validate_sql: '安全检查',
+  execute_sql: '读取数据',
+  check_result: '核对结果',
+  gen_report: '生成结论',
+  trace_log: '整理结果',
+  reject: '已拦截',
 }
 
 /** SSE 已返回的节点进度；为空时回退到占位动画 */
@@ -44,41 +42,52 @@ const progressSteps = computed(() =>
     node: event.node,
     label: NODE_LABELS[event.node] ?? event.node,
     failed: event.status === 'failed',
-    duration: Math.round(event.duration_ms ?? 0),
   })),
 )
 
+const SKILL_LABELS: Record<string, string> = {
+  anomaly_diagnosis: '异常诊断',
+  channel_compare: '渠道对比',
+  daily_report: '日报汇报',
+}
+
 const view = computed(() => props.message.response)
+const skillLabel = computed(() => SKILL_LABELS[view.value?.skill ?? ''] ?? '')
 const intent = computed(() => view.value?.intent ?? 'in_scope')
 const intentReason = computed(() => view.value?.intent_reason ?? '我目前只处理短视频投放数据的取数与诊断。')
 const validateMsg = computed(() => view.value?.validate_msg ?? '')
-const latencyMs = computed(() => view.value?.latency_ms ?? 0)
-const retryCount = computed(() => view.value?.retry_count ?? 0)
 const requestId = computed(() => view.value?.request_id ?? '')
-const sql = computed(() => view.value?.sql ?? '')
 const sqlValid = computed(() => view.value?.sql_valid ?? false)
 const report = computed(() => view.value?.report ?? '')
 const rows = computed(() => view.value?.rows ?? [])
 const columns = computed(() => view.value?.columns ?? [])
 const columnMeta = computed(() => view.value?.column_meta ?? [])
 const anomalies = computed(() => view.value?.anomalies ?? [])
-const trace = computed(() => view.value?.trace ?? [])
-const rowCount = computed(() => view.value?.row_count ?? rows.value.length)
-const truncated = computed(() => view.value?.truncated ?? false)
 const filename = computed(() => `ad-agent-${requestId.value || 'query'}`)
-
-async function copyRequestId(): Promise<void> {
-  if (!requestId.value) return
-  try {
-    await navigator.clipboard.writeText(requestId.value)
-    ElMessage.success('追踪码已复制')
-  } catch {
-    ElMessage.error('复制失败，请手动复制')
-  }
-}
 
 const speaking = ref(false)
 const feedback = ref<'up' | 'down' | null>(null)
+
+/** 工作中已用秒数：pending 期间每秒刷新 */
+const elapsed = ref(0)
+let elapsedTimer: number | undefined
+
+function syncElapsed(): void {
+  const start = props.message.ts
+  if (props.message.status !== 'pending' || !start) {
+    window.clearInterval(elapsedTimer)
+    elapsedTimer = undefined
+    return
+  }
+  elapsed.value = Math.max(0, Math.round((Date.now() - start) / 1000))
+  if (!elapsedTimer) {
+    elapsedTimer = window.setInterval(() => {
+      elapsed.value = Math.max(0, Math.round((Date.now() - start) / 1000))
+    }, 1000)
+  }
+}
+
+watch(() => props.message.status, syncElapsed, { immediate: true })
 
 async function copyReport(): Promise<void> {
   const text = report.value || intentReason.value
@@ -122,12 +131,10 @@ function setFeedback(value: 'up' | 'down'): void {
 
 onBeforeUnmount(() => {
   if (typeof window.speechSynthesis !== 'undefined') window.speechSynthesis.cancel()
+  window.clearInterval(elapsedTimer)
 })
 
 const suggestions = FALLBACK_EXAMPLES.slice(0, 3)
-
-const showSql = ref(false)
-const showTrace = ref(false)
 
 const intentLabel = computed(() => {
   if (intent.value === 'unsafe') return '安全拦截'
@@ -139,9 +146,21 @@ const intentLabel = computed(() => {
 <template>
   <article class="answer-card" :class="{ pending: message.status === 'pending', failed: message.status === 'error' }">
     <template v-if="message.status === 'pending'">
-      <div class="pending-head">
-        <el-icon class="is-loading"><Loading /></el-icon>
-        <span>Agent 正在分析问题…</span>
+      <div class="thinking-state">
+        <div class="thinking-row idle">
+          <svg class="brain-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+            <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+            <path d="M12 5v13" />
+          </svg>
+          <span>正在思考</span>
+        </div>
+        <div class="thinking-row working">
+          <svg class="working-spinner" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke-dasharray="40 20" />
+          </svg>
+          <span>工作中 {{ elapsed }} 秒</span>
+        </div>
       </div>
       <ul class="pipeline">
         <template v-if="progressSteps.length">
@@ -150,7 +169,7 @@ const intentLabel = computed(() => {
             :key="step.node"
             :class="step.failed ? 'failed' : 'done'"
           >
-            {{ step.label }}<span v-if="step.duration"> · {{ step.duration }}ms</span>
+            {{ step.label }}
           </li>
           <li class="running">处理中…</li>
         </template>
@@ -175,18 +194,15 @@ const intentLabel = computed(() => {
     <template v-else>
       <div class="answer-head">
         <span class="status-dot" :class="intent" />
-        <span class="head-meta">
-          {{ intentLabel }} · {{ latencyMs }} ms<template v-if="retryCount > 0"> · 自动重试 {{ retryCount }} 次</template>
-        </span>
+        <span class="head-meta">{{ intentLabel }}</span>
+        <span v-if="skillLabel" class="skill-chip">技能 · {{ skillLabel }}</span>
       </div>
 
       <template v-if="intent === 'unsafe'">
         <div class="callout danger">
-          <strong>查询已被安全策略拦截</strong>
-          <p>{{ validateMsg || '检测到危险 SQL 操作，已拦截且未执行。' }}</p>
+          <strong>该请求已被安全策略拦截</strong>
+          <p>{{ validateMsg || '检测到危险操作，已拦截且未执行。' }}</p>
         </div>
-        <SqlBlock v-if="sql" :sql="sql" invalid class="blocked-sql" />
-        <p class="muted scope-note">安全策略：仅允许单条 SELECT；表白名单 ad_plan / ad_creative / ad_stat / ad_metric_meta。</p>
       </template>
 
       <template v-else-if="intent === 'out_of_scope'">
@@ -220,29 +236,6 @@ const intentLabel = computed(() => {
 
         <ResultGrid :columns="columns" :column-meta="columnMeta" :rows="rows" :filename="filename" />
 
-        <div v-if="sql || trace.length" class="detail-links">
-          <button v-if="sql" class="detail-link" :class="{ open: showSql }" type="button" @click="showSql = !showSql">
-            <span>SQL 与执行信息</span>
-            <el-icon :size="13"><ArrowDown /></el-icon>
-          </button>
-          <button v-if="trace.length" class="detail-link" :class="{ open: showTrace }" type="button" @click="showTrace = !showTrace">
-            <span>执行过程（{{ trace.length }} 步）</span>
-            <el-icon :size="13"><ArrowDown /></el-icon>
-          </button>
-        </div>
-        <div v-if="sql && showSql" class="detail-panel">
-          <SqlBlock :sql="sql" :invalid="!sqlValid" />
-          <div class="exec-meta">
-            <span>结果行数：{{ rowCount }}</span>
-            <span v-if="truncated">结果已按 LIMIT 截断</span>
-            <span>自动重试：{{ retryCount }} 次</span>
-            <span>请求 ID：{{ requestId }}</span>
-          </div>
-        </div>
-        <div v-if="trace.length && showTrace" class="detail-panel">
-          <TraceTimeline :steps="trace" />
-        </div>
-
         <div class="answer-toolbar">
           <el-tooltip content="复制报告" placement="top" :show-after="150" :hide-after="0">
             <el-button text class="tool-btn" @click="copyReport">
@@ -252,17 +245,6 @@ const intentLabel = computed(() => {
           <el-tooltip content="重新生成" placement="top" :show-after="150" :hide-after="0">
             <el-button text class="tool-btn" @click="emit('retry')">
               <el-icon :size="15"><RefreshRight /></el-icon>
-            </el-button>
-          </el-tooltip>
-          <el-tooltip
-            v-if="requestId"
-            :content="`追踪码 ${requestId}（点击复制）`"
-            placement="top"
-            :show-after="150"
-            :hide-after="0"
-          >
-            <el-button text class="tool-btn" @click="copyRequestId">
-              <el-icon :size="15"><Connection /></el-icon>
             </el-button>
           </el-tooltip>
           <el-tooltip :content="speaking ? '停止朗读' : '朗读报告'" placement="top" :show-after="150" :hide-after="0">
