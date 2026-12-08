@@ -1,4 +1,4 @@
-.PHONY: help install init gen meta etl up down logs demo api eval eval-batch test lint
+.PHONY: help install init gen meta etl up down logs demo api eval eval-batch test lint daily daily-push
 
 help:
 	@echo "make install  安装依赖"
@@ -11,6 +11,8 @@ help:
 	@echo "make up       Docker Compose 一键启动"
 	@echo "make eval     运行完整四组评估"
 	@echo "make eval-batch 分两批运行评估，规避限流"
+	@echo "make daily    生成当日投放日报到 reports/"
+	@echo "make daily-push 生成日报并推送企业微信"
 
 install:
 	python -m pip install -r requirements.txt
@@ -54,3 +56,9 @@ test:
 
 lint:
 	ruff check .
+
+daily:
+	python scripts/daily_report.py
+
+daily-push:
+	python scripts/daily_report.py --push

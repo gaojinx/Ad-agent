@@ -21,7 +21,7 @@ pyyaml>=6.0
 pytest>=8.0
 httpx>=0.27
 ruff>=0.6
-# 可选：离线向量检索（Python 3.11 环境安装；不可用时自动降级为关键词检索）
+# 可选：更强的离线语义向量（Python 3.11~3.13 安装；3.14+ 自动使用内置哈希向量）
 sentence-transformers>=3.0; python_version < "3.14"
 # 可选：trace 上报（默认关闭，写本地 jsonl）
 langfuse>=2.50; python_version < "3.14"

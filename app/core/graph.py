@@ -34,6 +34,13 @@ def route_validate(state: AgentState) -> str:
     return "reject"
 
 
+def route_gen_sql(state: AgentState) -> str:
+    """合并意图与生成后，域外/危险问题不再进入 SQL 校验链。"""
+    if state.get("intent") in {"out_of_scope", "unsafe"} and not state.get("sql"):
+        return "reject"
+    return "validate_sql"
+
+
 def route_execute(state: AgentState) -> str:
     if not state.get("exec_error"):
         return "check_result"
@@ -76,7 +83,11 @@ def build_graph():
     )
     builder.add_edge("answer_attachment", "trace_log")
     builder.add_edge("retrieve_meta", "gen_sql")
-    builder.add_edge("gen_sql", "validate_sql")
+    builder.add_conditional_edges(
+        "gen_sql",
+        route_gen_sql,
+        {"validate_sql": "validate_sql", "reject": "reject"},
+    )
     builder.add_conditional_edges(
         "validate_sql",
         route_validate,
@@ -117,6 +128,7 @@ def _initial_state(
         "session_id": session_id,
         "question": question,
         "original_question": original_question or question,
+        "skill_name": "",
         "started_at": time.time(),
         "attachment_context": attachment_context,
         "attachment_names": attachment_names or [],
@@ -138,63 +150,6 @@ def _initial_state(
         "report": "",
         "trace": [],
     }
-
-
-COLUMN_LABELS = {
-    "stat_date": "日期",
-    "plan_id": "计划ID",
-    "plan_name": "计划名称",
-    "channel": "渠道",
-    "creative_id": "创意ID",
-    "creative_title": "创意标题",
-    "title": "创意标题",
-    "cost": "消耗",
-    "impression": "曝光量",
-    "click": "点击量",
-    "leads": "线索数",
-    "conversion": "转化数",
-    "revenue": "成交金额",
-    "budget": "预算",
-    "status": "状态",
-    "start_date": "开始日期",
-    "end_date": "结束日期",
-    "created_at": "创建时间",
-    "video_type": "创意类型",
-    "duration_sec": "时长(秒)",
-    "cpl": "线索成本",
-    "ctr": "点击率",
-    "cvr": "转化率",
-    "cpm": "千次曝光成本",
-    "roi": "投产比",
-}
-_CURRENCY_COLUMNS = {"cost", "revenue", "budget", "cpl", "cpm"}
-_PERCENT_COLUMNS = {"ctr", "cvr"}
-_DATE_COLUMNS = {"stat_date", "start_date", "end_date", "created_at"}
-
-
-def _column_meta(columns: list[str]) -> list[dict[str, Any]]:
-    """按后端元信息生成列头，避免前端只能显示英文原始列名。"""
-    metrics = meta_store.load_metrics_config()
-    meta: list[dict[str, Any]] = []
-    for column in columns:
-        key = str(column)
-        lowered = key.lower()
-        metric = metrics.get(lowered, {})
-        label = COLUMN_LABELS.get(lowered) or metric.get("display_name") or key
-        if lowered in _PERCENT_COLUMNS:
-            item = {"key": key, "label": label, "type": "percent", "precision": 2}
-        elif lowered in _CURRENCY_COLUMNS:
-            item = {"key": key, "label": label, "type": "currency", "precision": 2}
-        elif lowered in _DATE_COLUMNS:
-            item = {"key": key, "label": label, "type": "date"}
-        elif lowered == "roi":
-            item = {"key": key, "label": label, "type": "number", "precision": 2}
-        elif lowered in {"plan_id", "creative_id", "leads", "impression", "click", "conversion"}:
-            item = {"key": key, "label": label, "type": "number", "precision": 0}
-        else:
-            item = {"key": key, "label": label, "type": "string"}
-        meta.append(item)
-    return meta
 
 
 def _public_trace(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -249,12 +204,13 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "attachments": result.get("attachment_names", []),
         "intent": result.get("intent"),
         "intent_reason": result.get("intent_reason", ""),
+        "skill": result.get("skill_name", ""),
         "sql": result.get("sql", ""),
         "sql_valid": result.get("sql_valid", False),
         "validate_msg": result.get("validate_msg", ""),
         "retry_count": result.get("retry_count", 0),
         "columns": columns,
-        "column_meta": _column_meta(columns),
+        "column_meta": meta_store.build_column_meta(columns),
         "rows": rows,
         "row_count": len(rows),
         "truncated": bool(result.get("truncated", False)),
@@ -284,6 +240,19 @@ def _finalize(
     session_store.append_turn(
         session_id, question, result.get("sql", ""), result.get("columns", [])
     )
+    # 后台从成功对话中沉淀技能，不阻塞本次响应
+    try:
+        from app.skills.learner import schedule_learn
+
+        schedule_learn(
+            question=question,
+            sql=result.get("sql", ""),
+            report=result.get("report", ""),
+            rows=result.get("rows", []),
+            skill_name=result.get("skill_name", ""),
+        )
+    except Exception:
+        pass
     return result
 
 

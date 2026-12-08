@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from functools import lru_cache
 from string import Template
@@ -21,16 +22,21 @@ def render_prompt(name: str, **kwargs: Any) -> str:
     return load_prompt(name).substitute(**kwargs)
 
 
-def extract_json(text: str) -> dict[str, Any]:
-    """从模型输出中提取第一个完整 JSON 对象，容忍 ```json 包裹与前后废话。"""
-    if not text:
-        raise ValueError("模型输出为空")
-
+def _strip_code_fence(text: str) -> str:
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[-1]
         if cleaned.rstrip().endswith("```"):
             cleaned = cleaned.rstrip()[:-3]
+    return cleaned
+
+
+def extract_json(text: str) -> dict[str, Any]:
+    """从模型输出中提取第一个完整 JSON 对象，容忍 ```json 包裹与前后废话。"""
+    if not text:
+        raise ValueError("模型输出为空")
+
+    cleaned = _strip_code_fence(text)
 
     start = cleaned.find("{")
     if start < 0:
@@ -59,6 +65,77 @@ def extract_json(text: str) -> dict[str, Any]:
                 return json.loads(cleaned[start : index + 1])
 
     raise ValueError("模型输出的 JSON 不完整")
+
+
+_FIELD_RE = re.compile(r'"(sql|answer|conclusion|suggestions)"\s*:\s*', re.I)
+
+
+def _scan_json_string(text: str, index: int) -> tuple[str, int, bool]:
+    """从 index 处的引号开始读取字符串，返回 (值, 结束位置, 是否正常闭合)。"""
+    out: list[str] = []
+    escaped = False
+    position = index + 1
+    mapping = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "/": "/"}
+    while position < len(text):
+        char = text[position]
+        if escaped:
+            out.append(mapping.get(char, char))
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            return "".join(out), position + 1, True
+        else:
+            out.append(char)
+        position += 1
+    return "".join(out), position, False
+
+
+def extract_json_any(text: str) -> dict[str, Any]:
+    """优先按完整 JSON 解析；失败时从被截断的输出中尽量抢救字段。
+
+    - sql 必须完整闭合才采用，避免执行半截 SQL；
+    - answer/conclusion 允许截断，报告仍可展示前半句；
+    - suggestions 只取已完整闭合的字符串项。
+    """
+    try:
+        return extract_json(text)
+    except Exception as exc:
+        first_error = exc
+
+    cleaned = _strip_code_fence(text)
+    result: dict[str, Any] = {}
+    for match in _FIELD_RE.finditer(cleaned):
+        key = match.group(1).lower()
+        position = match.end()
+        if key == "suggestions":
+            if position >= len(cleaned) or cleaned[position] != "[":
+                continue
+            tail = cleaned[position:]
+            items: list[str] = []
+            for item in re.finditer(r'"((?:[^"\\]|\\.)*)"', tail):
+                try:
+                    items.append(json.loads(f'"{item.group(1)}"'))
+                except json.JSONDecodeError:
+                    items.append(item.group(1))
+                if len(items) >= 2:
+                    break
+            if items:
+                result["suggestions"] = items
+            continue
+        if position >= len(cleaned) or cleaned[position] != '"':
+            continue
+        value, _, closed = _scan_json_string(cleaned, position)
+        value = value.strip()
+        if key == "sql":
+            if closed and value:
+                result["sql"] = value
+        elif value:
+            result[key] = value
+
+    if not result:
+        raise ValueError(f"模型输出无法解析：{first_error}")
+    return result
 
 
 def _retry_after_seconds(exc: Exception, cap: float = 10.0) -> float | None:
@@ -140,6 +217,10 @@ class LLMClient:
                     }
                 content = response.choices[0].message.content or ""
                 if not content.strip():
+                    finish_reason = getattr(response.choices[0], "finish_reason", None)
+                    if finish_reason == "length":
+                        # 推理模型把 max_tokens 全用在 reasoning 上，正文为空
+                        raise ValueError("模型推理占满 max_tokens，正文为空")
                     raise ValueError("模型返回空内容")
                 return content
             except Exception as exc:  # 网络、限流、鉴权等统一重试后降级

@@ -1,13 +1,18 @@
 """表结构与指标口径元信息：yaml 加载、入库向量化、检索。
 
 元信息量只有几十条，不引入独立向量库：MySQL 存 JSON 向量，numpy 做余弦相似度；
-embedding 不可用时自动降级为关键词匹配。
+向量化优先 sentence-transformers，模型不可用时使用内置字符 n-gram 哈希向量，
+不会退化成纯关键词检索。
 """
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import json
+import logging
 import math
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -18,8 +23,12 @@ from sqlalchemy import text
 from app.config import get_settings
 from app.core import db
 
+logger = logging.getLogger(__name__)
+
 # 兜底检索时优先补充的核心指标
 CORE_METRIC_KEYS = ("cost", "leads", "cpl", "ctr", "cvr", "roi")
+# 向量维度不一致的提示只打印一次，避免刷日志
+_dim_warning_emitted = False
 
 
 @dataclass
@@ -55,6 +64,48 @@ def load_tables_config() -> dict[str, dict[str, Any]]:
     with path.open("r", encoding="utf-8") as file:
         data = yaml.safe_load(file) or {}
     return data.get("tables", {})
+
+
+@lru_cache
+def load_column_meta_config() -> dict[str, dict[str, Any]]:
+    path = get_settings().config_dir / "column_meta.yaml"
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            data = yaml.safe_load(file) or {}
+    except OSError:
+        return {}
+    return data.get("columns", {}) or {}
+
+
+def build_column_meta(columns: list[str]) -> list[dict[str, Any]]:
+    """按「指标口径优先 → 非指标列 yaml → 兜底原样」生成前端列头元数据。"""
+    metrics = load_metrics_config()
+    tables_meta = load_column_meta_config()
+    items: list[dict[str, Any]] = []
+    for column in columns:
+        key = str(column).lower()
+        metric = metrics.get(key)
+        if metric:
+            unit = metric.get("unit", "")
+            if unit == "%":
+                col_type, precision = "percent", 2
+            elif unit == "元":
+                col_type, precision = "currency", 2
+            else:
+                col_type, precision = "number", 2 if key == "roi" else 0
+            items.append(
+                {
+                    "key": key,
+                    "label": metric.get("display_name", key),
+                    "type": col_type,
+                    "precision": precision,
+                }
+            )
+        elif key in tables_meta:
+            items.append({"key": key, **tables_meta[key]})
+        else:
+            items.append({"key": key, "label": key, "type": "string"})
+    return items
 
 
 def schema_from_config() -> dict[str, set[str]]:
@@ -127,36 +178,131 @@ def load_docs() -> list[MetaDoc]:
     return docs
 
 
+_HASH_DIM = 384
+_LATIN_TOKEN_RE = re.compile(r"[a-z][a-z0-9_]*|\d+(?:\.\d+)?")
+
+
+def _hash_text_vector(text: str) -> list[float]:
+    """不依赖第三方模型的字符 n-gram 哈希向量。
+
+    Python 3.15 暂无 torch/sentence-transformers 轮子时使用：中文按单字 +
+    相邻二元组、英文按词切分，带符号哈希到固定维度后做次线性 TF 与 L2 归一化。
+    使用 blake2b 保证确定性和跨进程一致性，入库向量与查询向量可直接比较。
+    """
+    lowered = (text or "").lower()
+    chinese = [char for char in lowered if "\u4e00" <= char <= "\u9fff"]
+    tokens: list[str] = [*chinese, *(left + right for left, right in zip(chinese, chinese[1:]))]
+    tokens.extend(_LATIN_TOKEN_RE.findall(lowered))
+    if not tokens:
+        return [0.0] * _HASH_DIM
+
+    counts: dict[int, float] = {}
+    for token in tokens:
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+        value = int.from_bytes(digest, "big")
+        index = value % _HASH_DIM
+        sign = 1.0 if (value >> 63) & 1 else -1.0
+        counts[index] = counts.get(index, 0.0) + sign
+
+    vector = [0.0] * _HASH_DIM
+    for index, value in counts.items():
+        if value:
+            vector[index] = math.copysign(math.log1p(abs(value)), value)
+    norm = math.sqrt(sum(item * item for item in vector))
+    return [item / norm for item in vector] if norm else vector
+
+
 class Embedder:
-    """懒加载本地 embedding 模型；失败后不再重试，直接走关键词降级。"""
+    """向量化优先级：远程 embedding API > sentence-transformers > 内置哈希向量。"""
 
     def __init__(self) -> None:
+        self._client: Any = None
         self._model: Any = None
-        self._failed = False
+        self._api_failed = False
+        # 启动时先判断依赖是否可用，健康检查可立即显示真实模式
+        try:
+            self._local_missing = importlib.util.find_spec("sentence_transformers") is None
+        except Exception:
+            self._local_missing = True
+
+    def reset(self) -> None:
+        """运行时切换 embedding 配置后释放旧客户端与模型。"""
+        self._client = None
+        self._model = None
+        self._api_failed = False
+
+    def _api_configured(self) -> bool:
+        settings = get_settings()
+        return bool(
+            settings.embedding_api_base_url
+            and settings.embedding_api_key
+            and settings.embedding_api_model
+        )
 
     @property
     def status(self) -> str:
         settings = get_settings()
         if not settings.embedding_enabled:
             return "disabled"
-        if self._failed:
-            return "fallback_keyword"
-        return "ready" if self._model is not None else "lazy"
+        if self._api_configured() and not self._api_failed:
+            return "api"
+        if self._model is not None:
+            return "ready"
+        return "hashing" if self._local_missing else "lazy"
+
+    def _get_api_client(self) -> Any:
+        if self._client is None:
+            from openai import OpenAI
+
+            settings = get_settings()
+            self._client = OpenAI(
+                base_url=settings.embedding_api_base_url,
+                api_key=settings.embedding_api_key,
+                timeout=settings.embedding_api_timeout_sec,
+                max_retries=0,
+            )
+        return self._client
+
+    def _encode_api(self, texts: list[str]) -> list[list[float]]:
+        settings = get_settings()
+        response = self._get_api_client().embeddings.create(
+            model=settings.embedding_api_model, input=texts
+        )
+        # 部分网关不保证返回顺序，按 index 还原
+        data = sorted(response.data, key=lambda item: item.index)
+        return [[float(value) for value in item.embedding] for item in data]
 
     def encode(self, texts: list[str]) -> list[list[float]] | None:
         settings = get_settings()
-        if not settings.embedding_enabled or self._failed:
+        if not settings.embedding_enabled:
             return None
-        try:
-            if self._model is None:
+
+        if self._api_configured() and not self._api_failed:
+            try:
+                vectors = self._encode_api(texts)
+                if len(vectors) == len(texts):
+                    return vectors
+                logger.warning("embedding API 返回数量不匹配，降级本地向量")
+            except Exception as exc:
+                self._api_failed = True
+                logger.warning("embedding API 不可用，降级本地向量：%s", exc)
+
+        if self._model is None and not self._local_missing:
+            try:
                 from sentence_transformers import SentenceTransformer
 
                 self._model = SentenceTransformer(settings.embedding_model)
-            vectors = self._model.encode(texts, normalize_embeddings=True)
-            return [vector.tolist() for vector in vectors]
-        except Exception:
-            self._failed = True
-            return None
+            except Exception:
+                # 没有 torch/模型权重时改用内置哈希向量，不阻断检索
+                self._local_missing = True
+        if self._model is not None:
+            try:
+                vectors = self._model.encode(texts, normalize_embeddings=True)
+                return [vector.tolist() for vector in vectors]
+            except Exception:
+                self._model = None
+                self._local_missing = True
+        return [_hash_text_vector(text) for text in texts]
 
 
 embedder = Embedder()
@@ -271,6 +417,7 @@ def search_meta(
     """
     settings = get_settings()
     top_k = top_k or settings.meta_top_k
+    global _dim_warning_emitted
 
     db_rows = _rows_from_db(engine)
     if db_rows:
@@ -323,12 +470,22 @@ def search_meta(
     scores = [_keyword_score(question, doc) for doc in docs]
 
     query_vector = embedder.encode([question])
-    used_vector = bool(query_vector) and any(vector is not None for vector in vectors)
-    if used_vector:
+    used_vector = False
+    if query_vector:
         query = query_vector[0]
+        matched = 0
         for index, vector in enumerate(vectors):
-            if vector is not None:
+            # 维度不一致说明库里是旧模型向量，跳过而不是按 0 分计入
+            if vector is not None and len(vector) == len(query):
                 scores[index] += _cosine(query, vector) * 6.0
+                matched += 1
+        used_vector = matched > 0
+        if not matched and any(vector is not None for vector in vectors):
+            if not _dim_warning_emitted:
+                _dim_warning_emitted = True
+                logger.warning(
+                    "库中向量维度与当前 embedding 不一致，请运行 python scripts/build_meta.py 重建"
+                )
 
     ranked = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
     table_indices = [index for index, doc in enumerate(docs) if doc.meta_type == "table"]

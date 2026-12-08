@@ -19,6 +19,8 @@ from app.config import BASE_DIR
 TASKS_FILE = BASE_DIR / "config" / "scheduled_tasks.json"
 FREQUENCIES = {"daily", "weekdays"}
 DEFAULT_QUESTION = "生成昨日投放日报"
+# 删除的任务在回收站保留天数，到期自动清理
+TRASH_RETENTION_DAYS = 30
 
 _LOCK = threading.Lock()
 _LOOP_TASK: asyncio.Task | None = None
@@ -37,7 +39,7 @@ def _parse_hhmm(value: str) -> tuple[int, int]:
     return hour, minute
 
 
-def _read_locked() -> list[dict[str, Any]]:
+def _read_all_locked() -> list[dict[str, Any]]:
     try:
         data = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -45,6 +47,11 @@ def _read_locked() -> list[dict[str, Any]]:
     if not isinstance(data, list):
         return []
     return [item for item in data if isinstance(item, dict) and item.get("id")]
+
+
+def _read_locked() -> list[dict[str, Any]]:
+    """仅返回未删除的任务；回收站中的任务不参与调度。"""
+    return [item for item in _read_all_locked() if not item.get("deleted_at")]
 
 
 def _write_locked(tasks: list[dict[str, Any]]) -> None:
@@ -141,12 +148,89 @@ def upsert_task(payload: dict[str, Any], task_id: str | None = None) -> dict[str
 
 
 def delete_task(task_id: str) -> bool:
-    tasks = load_tasks()
-    remaining = [item for item in tasks if item.get("id") != task_id]
-    if len(remaining) == len(tasks):
-        return False
-    save_tasks(remaining)
+    """把任务移入回收站：保留原启用状态，30 天内可恢复。"""
+    with _LOCK:
+        tasks = _read_all_locked()
+        for task in tasks:
+            if task.get("id") != task_id or task.get("deleted_at"):
+                continue
+            task["trash_enabled"] = bool(task.get("enabled", True))
+            task["enabled"] = False
+            task["next_run_at"] = ""
+            task["deleted_at"] = _now().isoformat(timespec="seconds")
+            _write_locked(tasks)
+            return True
+    return False
+
+
+def _drop_expired_trash(tasks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    deadline = _now() - timedelta(days=TRASH_RETENTION_DAYS)
+    kept: list[dict[str, Any]] = []
+    removed = 0
+    for task in tasks:
+        deleted_at = task.get("deleted_at")
+        if deleted_at:
+            try:
+                expired = datetime.fromisoformat(str(deleted_at)) < deadline
+            except ValueError:
+                expired = True
+            if expired:
+                removed += 1
+                continue
+        kept.append(task)
+    return kept, removed
+
+
+def list_trashed_tasks() -> list[dict[str, Any]]:
+    """回收站任务列表；读取时顺带清理超过保留期的记录。"""
+    with _LOCK:
+        tasks, removed = _drop_expired_trash(_read_all_locked())
+        if removed:
+            _write_locked(tasks)
+        trashed = [item for item in tasks if item.get("deleted_at")]
+    return sorted(trashed, key=lambda item: str(item.get("deleted_at")), reverse=True)
+
+
+def restore_task(task_id: str) -> dict[str, Any] | None:
+    """从回收站恢复任务，并恢复删除前的启用状态与下次运行时间。"""
+    with _LOCK:
+        tasks = _read_all_locked()
+        target: dict[str, Any] | None = None
+        for task in tasks:
+            if task.get("id") != task_id or not task.get("deleted_at"):
+                continue
+            task.pop("deleted_at", None)
+            task["enabled"] = bool(task.pop("trash_enabled", True))
+            task["next_run_at"] = compute_next_run(task)
+            target = task
+            break
+        if target is not None:
+            _write_locked(tasks)
+    return target
+
+
+def purge_task(task_id: str) -> bool:
+    """彻底删除回收站中的任务。"""
+    with _LOCK:
+        tasks = _read_all_locked()
+        remaining = [
+            item for item in tasks if not (item.get("id") == task_id and item.get("deleted_at"))
+        ]
+        if len(remaining) == len(tasks):
+            return False
+        _write_locked(remaining)
     return True
+
+
+def empty_trash() -> int:
+    """清空任务回收站，返回清理数量。"""
+    with _LOCK:
+        tasks = _read_all_locked()
+        remaining = [item for item in tasks if not item.get("deleted_at")]
+        removed = len(tasks) - len(remaining)
+        if removed:
+            _write_locked(remaining)
+    return removed
 
 
 def _update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:

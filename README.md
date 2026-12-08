@@ -55,7 +55,7 @@
 
 ### 1. 环境
 
-- Python 3.11+（3.11~3.13 可用本地 embedding；3.14+ 自动降级为关键词检索）
+- Python 3.11+（3.11~3.13 可选 sentence-transformers；3.14+ 使用内置哈希向量，无需额外依赖）
 - MySQL 8.0+
 
 ```bash
@@ -105,6 +105,16 @@ VISION_MODEL=your-vl-model
 LongCat-2.5 已实测支持图片输入；未配置模型时图片上传会返回明确的 400 提示。
 
 也可以在「设置」页维护多个模型（Base URL / 模型名 / Key / 超时），任选一个作为当前使用项；主页面不展示模型信息，切换后对新请求生效。
+
+元信息检索支持远程 embedding：配置 OpenAI 兼容的 `/embeddings` 接口后，优先级为「远程 API → 本地 sentence-transformers → 内置哈希向量」：
+
+```dotenv
+EMBEDDING_API_BASE_URL=https://api.siliconflow.cn/v1
+EMBEDDING_API_KEY=your_key
+EMBEDDING_API_MODEL=BAAI/bge-m3
+```
+
+配置后执行 `python scripts/build_meta.py` 重建入库向量，再重启服务；`/health` 的 `embedding.status` 会显示 `api`。未配置时保持本地/哈希向量，检索仍可用。
 
 未配置 Key 时自动使用 5 类确定性 SQL 模板，覆盖总计/渠道/计划/创意/零线索等 10 种常见问法。
 
@@ -206,6 +216,37 @@ curl -X POST http://127.0.0.1:8000/chat \
 | `GET /docs` | OpenAPI 文档 |
 
 `API_TOKEN` 非空时，`/chat`、`/chat/stream`、`/report` 需要携带 `Authorization: Bearer <token>`。
+前端可在浏览器 `localStorage` 写入 `ad-agent:api-token`，请求会自动带上该请求头（设置页暂不暴露输入框）。
+
+## 定时日报
+
+`scripts/daily_report.py` 直接调用 `run_agent("生成昨日投放日报")`，把 Markdown 写入 `reports/日报-YYYYMMDD.md`，可选推送企业微信群机器人：
+
+```bash
+# 仅生成
+make daily
+
+# 生成并推送（需先 export WECOM_WEBHOOK=...）
+make daily-push
+
+# 直接指定 webhook
+python scripts/daily_report.py --wecom-webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx
+```
+
+企业微信 webhook 获取路径：群设置 → 群机器人 → 添加 → 复制 webhook。
+
+调度示例：
+
+```bash
+# Linux/macOS crontab：工作日 09:00
+0 9 * * 1-5 cd /opt/ad-agent && /opt/ad-agent/.venv/bin/python scripts/daily_report.py --push >> logs/daily.log 2>&1
+
+# Windows 任务计划程序（一次性注册）
+schtasks /Create /TN "AdAgent日报" /SC DAILY /ST 09:00 ^
+  /TR "cmd /c cd /d D:\AllProject\MY\Ad-agent && .venv\Scripts\python scripts\daily_report.py --push"
+```
+
+日期语义沿用 `time_range`：以 `MAX(stat_date)` 为基准，适配 ETL T+1。
 
 ## 评估
 
@@ -328,7 +369,7 @@ tests/
 - 图片解析依赖视觉模型；未配置时只能解析文本/表格/PDF/Word。
 - 附件内容最多保留 30 分钟，且文件问答模式不会执行 SQL。
 - 附件缓存是进程内内存；多 worker 部署需要换成 Redis 或启用会话粘滞。
-- 本地 Python 3.14+ 无法安装 sentence-transformers，embedding 自动降级为关键词检索；Docker 环境默认启用。
+- 本地 Python 3.14+ 无法安装 sentence-transformers，会自动使用内置字符 n-gram 哈希向量，检索仍是“向量 + 关键词”；Docker 环境默认启用。
 - 默认未设置 `API_TOKEN`；公网部署需配置令牌并配合网关限流。
 - Langfuse 未配置时只写本地 JSONL；启用后上报失败也会自动降级。
 - 环比仅在 SQL 含明确日期区间且结果有 plan_id/channel/creative_id 维度时生效；`CURDATE()` 等动态 SQL 会跳过。

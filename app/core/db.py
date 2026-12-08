@@ -64,8 +64,17 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+class SelectRows(list[dict[str, Any]]):
+    """查询结果行；附带是否被行数上限截断的标记。"""
+
+    truncated: bool = False
+
+
 def execute_select(sql: str, max_rows: int | None = None) -> tuple[list[str], list[dict[str, Any]]]:
-    """以只读连接执行 SELECT，返回列名与行数据。"""
+    """以只读连接执行 SELECT，返回列名与行数据。
+
+    多取一行仅用于判断是否截断，超出部分不返回。
+    """
     settings = get_settings()
     limit = max_rows or settings.sql_max_rows
     engine = get_read_engine()
@@ -75,12 +84,14 @@ def execute_select(sql: str, max_rows: int | None = None) -> tuple[list[str], li
             conn.execute(text(f"SET SESSION MAX_EXECUTION_TIME={settings.sql_timeout_sec * 1000}"))
         result = conn.execute(text(sql))
         columns = list(result.keys())
-        raw_rows = result.fetchmany(limit)
+        raw_rows = result.fetchmany(limit + 1)
 
-    rows = [
+    truncated = len(raw_rows) > limit
+    rows = SelectRows(
         {column: _jsonable(value) for column, value in zip(columns, raw)}
-        for raw in raw_rows
-    ]
+        for raw in raw_rows[:limit]
+    )
+    rows.truncated = truncated
     return columns, rows
 
 

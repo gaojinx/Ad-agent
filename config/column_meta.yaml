@@ -1,0 +1,20 @@
+# 非指标列的展示元数据；指标列（cpl/ctr/cvr/cpm/roi/cost/leads）以 config/metrics.yaml 为准
+columns:
+  stat_date:      { label: 日期,        type: date }
+  plan_id:        { label: 计划ID,      type: number, precision: 0 }
+  plan_name:      { label: 计划名称,    type: string }
+  channel:        { label: 渠道,        type: string }
+  creative_id:    { label: 创意ID,      type: number, precision: 0 }
+  creative_title: { label: 创意标题,    type: string }
+  title:          { label: 创意标题,    type: string }
+  impression:     { label: 曝光量,      type: number, precision: 0 }
+  click:          { label: 点击量,      type: number, precision: 0 }
+  conversion:     { label: 转化数,      type: number, precision: 0 }
+  revenue:        { label: 成交金额,    type: currency, precision: 2 }
+  budget:         { label: 日预算,      type: currency, precision: 2 }
+  status:         { label: 状态,        type: string }
+  start_date:     { label: 开始日期,    type: date }
+  end_date:       { label: 结束日期,    type: date }
+  created_at:     { label: 创建时间,    type: date }
+  video_type:     { label: 创意类型,    type: string }
+  duration_sec:   { label: 时长(秒),    type: number, precision: 0 }

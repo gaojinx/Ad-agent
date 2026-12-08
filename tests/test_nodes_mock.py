@@ -94,6 +94,7 @@ def test_missing_channel_dimension_requests_retry():
     result = nodes.check_result_node(state)
     assert result["result_ok"] is False
     assert "channel" in result["validate_msg"]
+    assert result["trace"][-1]["status"] == "failed"
 
 
 def test_anomaly_question_missing_metric_requests_retry():
@@ -263,8 +264,8 @@ def test_graph_end_to_end_with_mock_db(monkeypatch):
     assert result["intent"] == "in_scope"
     assert result["sql_valid"] is True
     assert len(result["rows"]) == 1
-    assert result["report"].startswith("## 结论")
-    assert "异常提醒" in result["report"]
+    assert result["report"].startswith("**回答**")
+    assert "核心数据" not in result["report"]
     executed_nodes = [item["node"] for item in result["trace"]]
     assert "validate_sql" in executed_nodes
     assert "execute_sql" in executed_nodes
@@ -303,7 +304,7 @@ def test_fallback_report_without_leads_column():
         }
     )
     assert "0 条线索" not in report
-    assert "消耗 100.00 元" in report
+    assert "消耗 100 元" in report
 
 
 def test_multiturn_followup(monkeypatch):
@@ -447,6 +448,18 @@ def test_fallback_comparison_returns_guidance():
     assert "对比" in reason
 
 
+def test_fallback_causal_returns_guidance():
+    sql, reason = nodes._fallback_sql("为什么上周转化率下降了", "为什么上周转化率下降了")
+    assert sql == ""
+    assert "原因分析" in reason
+
+
+def test_fallback_trend_returns_guidance():
+    sql, reason = nodes._fallback_sql("最近7天消耗趋势怎么样", "最近7天消耗趋势怎么样")
+    assert sql == ""
+    assert "趋势" in reason
+
+
 def test_public_response_contract(monkeypatch):
     from app.core.graph import _public_anomalies, public_response
 
@@ -485,3 +498,52 @@ def test_public_response_contract(monkeypatch):
     )[0]
     assert aliased["metric_label"] == "线索成本"
     assert aliased["ratio"] == 2.5
+
+
+def test_merged_intent_out_of_scope_uses_scope_message(monkeypatch):
+    class MergedLLM:
+        available = True
+        last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+        def chat(self, *args, **kwargs):
+            return json.dumps(
+                {
+                    "intent": "out_of_scope",
+                    "intent_reason": "天气与投放无关",
+                    "sql": "",
+                    "reason": "",
+                },
+                ensure_ascii=False,
+            )
+
+    monkeypatch.setattr(nodes, "llm_client", MergedLLM())
+    result = run_agent("抖音明天的天气怎么样")
+
+    assert result["intent"] == "out_of_scope"
+    assert "不在短视频投放数据分析范围内" in result["report"]
+    assert "安全校验" not in result["report"]
+    assert "execute_sql" not in [item["node"] for item in result["trace"]]
+
+
+def test_merged_intent_in_scope_uses_generated_sql(monkeypatch):
+    expected = (
+        "SELECT SUM(cost) AS cost FROM ad_stat "
+        "WHERE stat_date BETWEEN '2026-12-01' AND '2026-12-07'"
+    )
+
+    class MergedLLM:
+        available = True
+        last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+        def chat(self, *args, **kwargs):
+            return json.dumps(
+                {"intent": "in_scope", "intent_reason": "", "sql": expected, "reason": "汇总"},
+                ensure_ascii=False,
+            )
+
+    monkeypatch.setattr(nodes, "llm_client", MergedLLM())
+    result = nodes.gen_sql_node({"question": "上周总消耗是多少", "trace": []})
+
+    assert result["intent"] == "in_scope"
+    assert result["sql"] == expected
+    assert result["trace"][-1]["status"] == "success"

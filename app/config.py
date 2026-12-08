@@ -52,9 +52,17 @@ class Settings(BaseSettings):
     sql_max_rows: int = 500
     sql_max_retry: int = 2
 
+    # 技能：被停用的技能名列表（仍保留在注册表中，仅不参与路由）
+    disabled_skills: list[str] = []
+
     # 元信息
     embedding_enabled: bool = True
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    # 远程 embedding（OpenAI 兼容 /embeddings）；配置齐全时优先于本地模型
+    embedding_api_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_api_model: str = ""
+    embedding_api_timeout_sec: int = 30
     meta_top_k: int = 6
 
     # 可观测

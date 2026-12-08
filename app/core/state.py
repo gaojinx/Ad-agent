@@ -12,6 +12,8 @@ class AgentState(TypedDict, total=False):
     question: str
     # 本轮用户原句；多轮补全只用于提示词，时间/维度/异常解析一律看原句
     original_question: str
+    # 命中的技能名（app/skills/library/*/SKILL.md），未命中为空
+    skill_name: str
     started_at: float
     attachment_context: str
     attachment_names: list[str]

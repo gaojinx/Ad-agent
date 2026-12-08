@@ -23,6 +23,15 @@ from app.core import dashboard, db, eval_report, meta_store, scheduler
 from app.core.attachments import MAX_FILE_BYTES, AttachmentError, parse_upload
 from app.core.graph import public_response, run_agent, stream_agent
 from app.core.llm import llm_client
+from app.skills import (
+    empty_skill_trash,
+    list_skills,
+    list_trashed_skills,
+    purge_skill,
+    reload_skills,
+    restore_skill,
+    trash_skill,
+)
 
 
 @asynccontextmanager
@@ -84,6 +93,10 @@ class SettingsUpdate(BaseModel):
     mysql_host: str | None = Field(default=None, max_length=255)
     mysql_port: int | None = Field(default=None, ge=1, le=65535)
     mysql_db: str | None = Field(default=None, max_length=64)
+
+
+class SkillUpdate(BaseModel):
+    enabled: bool
 
 
 class ScheduledTaskPayload(BaseModel):
@@ -182,10 +195,20 @@ def root() -> dict[str, Any]:
             "GET /metrics",
             "GET /dashboard/summary",
             "GET /eval/summary",
+            "GET /skills",
+            "PUT /skills/{name}",
+            "DELETE /skills/{name}",
+            "POST /skills/reload",
+            "GET /skills/trash",
+            "POST /skills/trash/{name}/restore",
+            "DELETE /skills/trash/{name}",
             "GET/PUT /settings",
             "GET/POST /tasks",
             "PUT/DELETE /tasks/{id}",
             "POST /tasks/{id}/run",
+            "GET /tasks/trash",
+            "POST /tasks/trash/{id}/restore",
+            "DELETE /tasks/trash/{id}",
         ],
     }
 
@@ -240,6 +263,69 @@ def eval_summary() -> dict[str, Any]:
         return eval_report.load_summary()
     except Exception as exc:  # pragma: no cover - 兜底
         raise HTTPException(status_code=500, detail=f"评估报告读取失败：{exc}") from exc
+
+
+@app.get("/skills")
+def read_skills() -> dict[str, Any]:
+    """技能注册表：标题、关键词、优先级、启停状态与指引正文。"""
+    return {"items": list_skills()}
+
+
+@app.put("/skills/{name}", dependencies=[Depends(require_settings_token)])
+def update_skill(name: str, payload: SkillUpdate) -> dict[str, Any]:
+    """启用/停用技能；停用后保留定义但不再参与关键词路由。"""
+    if not any(item["name"] == name for item in list_skills()):
+        raise HTTPException(status_code=404, detail="技能不存在")
+
+    settings = get_settings()
+    disabled = {str(item) for item in (settings.disabled_skills or [])}
+    if payload.enabled:
+        disabled.discard(name)
+    else:
+        disabled.add(name)
+    update_runtime_settings({"disabled_skills": sorted(disabled)})
+    return {"items": list_skills()}
+
+
+@app.post("/skills/reload", dependencies=[Depends(require_settings_token)])
+def refresh_skills() -> dict[str, Any]:
+    """重新扫描 app/skills/library，新增或修改 SKILL.md 后无需重启服务。"""
+    reload_skills()
+    return {"items": list_skills()}
+
+
+@app.get("/skills/trash")
+def read_skill_trash() -> dict[str, Any]:
+    """技能回收站：删除的技能目录保留 30 天。"""
+    return {"items": list_trashed_skills()}
+
+
+@app.post("/skills/trash/{name}/restore", dependencies=[Depends(require_settings_token)])
+def restore_skill_from_trash(name: str) -> dict[str, Any]:
+    item = restore_skill(name)
+    if item is None:
+        raise HTTPException(status_code=404, detail="回收站中没有该技能")
+    return item
+
+
+@app.delete("/skills/trash", dependencies=[Depends(require_settings_token)])
+def empty_skill_trash_endpoint() -> dict[str, Any]:
+    return {"ok": True, "removed": empty_skill_trash()}
+
+
+@app.delete("/skills/trash/{name}", dependencies=[Depends(require_settings_token)])
+def purge_skill_from_trash(name: str) -> dict[str, Any]:
+    if not purge_skill(name):
+        raise HTTPException(status_code=404, detail="回收站中没有该技能")
+    return {"ok": True}
+
+
+@app.delete("/skills/{name}", dependencies=[Depends(require_settings_token)])
+def delete_skill(name: str) -> dict[str, Any]:
+    """删除技能：目录移入回收站保留 30 天，期间可恢复。"""
+    if not trash_skill(name):
+        raise HTTPException(status_code=404, detail="技能不存在")
+    return {"items": list_skills()}
 
 
 @app.get("/settings", dependencies=[Depends(require_settings_token)])
@@ -404,6 +490,7 @@ def _task_payload(task: dict[str, Any]) -> dict[str, Any]:
         "last_error": task.get("last_error", ""),
         "last_report": task.get("last_report", ""),
         "last_latency_ms": int(task.get("last_latency_ms") or 0),
+        "deleted_at": task.get("deleted_at", ""),
     }
 
 
@@ -424,8 +511,34 @@ def update_task(task_id: str, payload: ScheduledTaskPayload) -> dict[str, Any]:
     return _task_payload(scheduler.upsert_task(payload.model_dump(), task_id=task_id))
 
 
+@app.get("/tasks/trash", dependencies=[Depends(require_settings_token)])
+def read_task_trash() -> dict[str, Any]:
+    return {"items": [_task_payload(item) for item in scheduler.list_trashed_tasks()]}
+
+
+@app.post("/tasks/trash/{task_id}/restore", dependencies=[Depends(require_settings_token)])
+def restore_task(task_id: str) -> dict[str, Any]:
+    task = scheduler.restore_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="回收站中没有该任务")
+    return _task_payload(task)
+
+
+@app.delete("/tasks/trash", dependencies=[Depends(require_settings_token)])
+def empty_task_trash() -> dict[str, Any]:
+    return {"ok": True, "removed": scheduler.empty_trash()}
+
+
+@app.delete("/tasks/trash/{task_id}", dependencies=[Depends(require_settings_token)])
+def purge_task(task_id: str) -> dict[str, Any]:
+    if not scheduler.purge_task(task_id):
+        raise HTTPException(status_code=404, detail="回收站中没有该任务")
+    return {"ok": True}
+
+
 @app.delete("/tasks/{task_id}", dependencies=[Depends(require_settings_token)])
 def remove_task(task_id: str) -> dict[str, Any]:
+    """删除任务：移入回收站保留 30 天，期间可恢复。"""
     if not scheduler.delete_task(task_id):
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"ok": True}

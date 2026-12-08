@@ -32,7 +32,7 @@ def main() -> None:
         f"embedding_status={result['embedding_status']}"
     )
     if not result["embedded"]:
-        print("[build_meta] 当前走关键词检索降级；安装 sentence-transformers 后可重建向量")
+        print("[build_meta] embedding 未启用；可在 .env 设置 EMBEDDING_ENABLED=true 后重建")
 
 
 if __name__ == "__main__":
