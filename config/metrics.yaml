@@ -1,0 +1,71 @@
+metrics:
+  ctr:
+    display_name: 点击率
+    aliases: [点击率, 点击, ctr]
+    definition: 点击量占曝光量的比例，反映素材吸引力
+    formula: click / impression
+    unit: "%"
+    threshold: 0.015
+    threshold_op: lt
+    level: low
+    table_name: ad_stat
+
+  cpl:
+    display_name: 线索成本
+    aliases: [线索成本, 获客成本, 表单成本, cpl]
+    definition: 每获取一条线索的平均消耗，线索成本越高获客效率越差
+    formula: cost / leads
+    unit: 元
+    threshold: 120
+    threshold_op: gt
+    level: high
+    table_name: ad_stat
+
+  cvr:
+    display_name: 转化率
+    aliases: [转化率, 转化成本, cvr]
+    definition: 转化数占点击数的比例，反映落地页与链路效率
+    formula: conversion / click
+    unit: "%"
+    threshold: 0.03
+    threshold_op: lt
+    level: low
+    table_name: ad_stat
+
+  cpm:
+    display_name: 千次曝光成本
+    aliases: [千次曝光成本, 千次展示成本, cpm]
+    definition: 每一千次曝光的平均花费，反映流量成本
+    formula: cost / impression * 1000
+    unit: 元
+    threshold: 60
+    threshold_op: gt
+    level: high
+    table_name: ad_stat
+
+  roi:
+    display_name: 投产比
+    aliases: [投产比, 投资回报率, roi]
+    definition: 成交金额与消耗的比值，低于 1.2 视为投放效率不佳
+    formula: revenue / cost
+    unit: ""
+    threshold: 1.2
+    threshold_op: lt
+    level: low
+    table_name: ad_stat
+
+  cost:
+    display_name: 消耗
+    aliases: [消耗, 花费, 成本, cost]
+    definition: 投放产生的总消耗金额
+    formula: SUM(cost)
+    unit: 元
+    table_name: ad_stat
+
+  leads:
+    display_name: 线索数
+    aliases: [线索数, 线索量, 表单数, leads]
+    definition: 投放带来的有效线索数量
+    formula: SUM(leads)
+    unit: 条
+    table_name: ad_stat

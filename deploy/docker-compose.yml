@@ -1,0 +1,69 @@
+services:
+  mysql:
+    image: mysql:8.0
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD_RW:-root_pass_123}
+      MYSQL_DATABASE: ${MYSQL_DB:-ad_agent}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mysqladmin ping -h 127.0.0.1 -uroot -p${MYSQL_PASSWORD_RW:-root_pass_123} --silent",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  ad-agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.longcat.chat/openai/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-LongCat-2.5}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ${MYSQL_DB:-ad_agent}
+      MYSQL_USER_RO: ${MYSQL_USER_RO:-ad_ro}
+      MYSQL_PASSWORD_RO: ${MYSQL_PASSWORD_RO:-ro_pass_123}
+      MYSQL_USER_RW: root
+      MYSQL_PASSWORD_RW: ${MYSQL_PASSWORD_RW:-root_pass_123}
+      SQL_TIMEOUT_SEC: ${SQL_TIMEOUT_SEC:-10}
+      SQL_MAX_ROWS: ${SQL_MAX_ROWS:-500}
+      EMBEDDING_ENABLED: ${EMBEDDING_ENABLED:-true}
+      VISION_BASE_URL: ${VISION_BASE_URL:-}
+      VISION_API_KEY: ${VISION_API_KEY:-}
+      VISION_MODEL: ${VISION_MODEL:-LongCat-2.5}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      LOG_DIR: /app/logs
+    ports:
+      - "8000:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - agent_logs:/app/logs
+
+  frontend:
+    build:
+      context: ../frontend
+    ports:
+      - "8501:80"
+    depends_on:
+      ad-agent:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  mysql_data:
+  agent_logs:

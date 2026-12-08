@@ -1,0 +1,53 @@
+tables:
+  ad_plan:
+    display_name: 投放计划表
+    description: 记录投放计划的渠道、预算、状态和投放周期
+    columns:
+      plan_id: BIGINT 主键，计划 ID
+      plan_name: VARCHAR(64) 计划名称
+      channel: VARCHAR(32) 投放渠道，取值 douyin/kuaishou/xiaohongshu
+      budget: DECIMAL(12,2) 日预算，单位元
+      status: VARCHAR(16) 计划状态，取值 running/paused/finished
+      start_date: DATE 投放开始日期
+      end_date: DATE 投放结束日期，可为空
+      created_at: DATETIME 创建时间
+
+  ad_creative:
+    display_name: 投放创意表
+    description: 记录计划下的视频/图文创意及类型、时长
+    columns:
+      creative_id: BIGINT 主键，创意 ID
+      plan_id: BIGINT 所属计划 ID
+      title: VARCHAR(128) 创意标题
+      video_type: VARCHAR(16) 创意类型，取值 口播/剧情/图文
+      duration_sec: INT 视频时长（秒）
+      created_at: DATETIME 创建时间
+
+  ad_stat:
+    display_name: 投放日统计事实表
+    description: 核心事实表，按日期/计划/创意记录消耗、曝光、点击、线索、转化、成交金额
+    columns:
+      stat_date: DATE 统计日期
+      plan_id: BIGINT 计划 ID
+      creative_id: BIGINT 创意 ID
+      cost: DECIMAL(12,2) 消耗，单位元
+      impression: INT 曝光量
+      click: INT 点击量
+      leads: INT 线索数
+      conversion: INT 转化数
+      revenue: DECIMAL(12,2) 成交金额，单位元
+
+  ad_metric_meta:
+    display_name: 指标与表结构元信息表
+    description: 存放表结构说明与指标口径，供检索使用；embedding 字段禁止在业务查询中出现
+    columns:
+      meta_id: INT 主键
+      meta_type: VARCHAR(16) 类型，table/metric/dimension
+      meta_key: VARCHAR(64) 标识
+      display_name: VARCHAR(64) 中文名
+      definition: TEXT 口径定义
+      formula: VARCHAR(255) 计算公式
+      threshold: DECIMAL(10,4) 告警阈值
+      threshold_op: VARCHAR(8) 阈值方向 gt/lt
+      table_name: VARCHAR(64) 所属表
+      embedding: JSON 向量，禁止查询

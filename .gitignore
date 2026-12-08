@@ -1,0 +1,39 @@
+# Python
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+logs/
+*.db
+*.sqlite
+
+# Runtime config (contains secrets)
+config/runtime_settings.json
+config/runtime_settings.tmp
+config/scheduled_tasks.json
+config/scheduled_tasks.tmp
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Build artifacts
+build/
+dist/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Evaluation reports (may contain sensitive data)
+eval_report*.md

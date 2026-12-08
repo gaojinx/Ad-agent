@@ -1,0 +1,182 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+
+import { Close, Document, Paperclip, Picture, Top } from '@element-plus/icons-vue'
+
+import { ElMessage } from 'element-plus'
+
+import type { AttachmentKind, AttachmentMeta } from '@/api/types'
+
+defineProps<{ loading: boolean }>()
+const emit = defineEmits<{ (event: 'submit', question: string, attachments: AttachmentMeta[]): void }>()
+
+const MAX_FILES = 5
+const MAX_SIZE = 10 * 1024 * 1024
+const DOC_EXTENSIONS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt', 'md', 'json']
+const ACCEPT = 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.md,.json'
+
+const text = ref('')
+const attachments = ref<AttachmentMeta[]>([])
+const fileInput = ref<HTMLInputElement | null>(null)
+const dragging = ref(false)
+
+// 处理中仍可发送：新问题会进入队列等待依次执行；附件或文字任一存在即可发送
+const canSubmit = computed(() => text.value.trim().length > 0 || attachments.value.length > 0)
+
+function newId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
+    return crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+function extOf(name: string): string {
+  const index = name.lastIndexOf('.')
+  return index >= 0 ? name.slice(index + 1).toLowerCase() : ''
+}
+
+function kindOf(file: File): AttachmentKind | null {
+  if (file.type.startsWith('image/')) return 'image'
+  if (DOC_EXTENSIONS.includes(extOf(file.name))) return 'document'
+  return null
+}
+
+function formatSize(size: number): string {
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function addFiles(files: Iterable<File>): void {
+  for (const file of files) {
+    if (attachments.value.length >= MAX_FILES) {
+      ElMessage.warning(`单条消息最多 ${MAX_FILES} 个附件`)
+      break
+    }
+    const kind = kindOf(file)
+    if (!kind) {
+      ElMessage.warning(`不支持的文件类型：${file.name}`)
+      continue
+    }
+    if (file.size > MAX_SIZE) {
+      ElMessage.warning(`文件超过 10MB 上限：${file.name}`)
+      continue
+    }
+    attachments.value.push({
+      id: newId(),
+      name: file.name,
+      size: file.size,
+      mime: file.type || `application/${extOf(file.name)}`,
+      kind,
+      preview_url: kind === 'image' ? URL.createObjectURL(file) : undefined,
+    })
+  }
+}
+
+function removeAttachment(id: string): void {
+  const target = attachments.value.find((item) => item.id === id)
+  if (target?.preview_url) URL.revokeObjectURL(target.preview_url)
+  attachments.value = attachments.value.filter((item) => item.id !== id)
+}
+
+function pickFiles(): void {
+  fileInput.value?.click()
+}
+
+function onFileChange(event: Event): void {
+  const input = event.target as HTMLInputElement
+  if (input.files?.length) addFiles(input.files)
+  input.value = ''
+}
+
+function onDrop(event: DragEvent): void {
+  dragging.value = false
+  if (event.dataTransfer?.files?.length) addFiles(event.dataTransfer.files)
+}
+
+function onPaste(event: ClipboardEvent): void {
+  const files = Array.from(event.clipboardData?.files ?? [])
+  if (files.length) {
+    event.preventDefault()
+    addFiles(files)
+  }
+}
+
+function submit(): void {
+  if (!canSubmit.value) return
+  // preview_url 所有权随消息移交（气泡内继续展示图片缩略图），发送前取消的附件才回收
+  emit('submit', text.value.trim(), [...attachments.value])
+  attachments.value = []
+  text.value = ''
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter' || event.isComposing) return
+  // 带修饰键时保留换行（Ctrl / Cmd / Shift / Alt + Enter），单独 Enter 发送
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  submit()
+}
+</script>
+
+<template>
+  <div
+    class="composer"
+    :class="{ dragging }"
+    @dragover.prevent="dragging = true"
+    @dragleave.prevent="dragging = false"
+    @drop.prevent="onDrop"
+  >
+    <div v-if="attachments.length" class="attach-list">
+      <div v-for="item in attachments" :key="item.id" class="attach-chip">
+        <img v-if="item.preview_url" :src="item.preview_url" class="attach-thumb" alt="" />
+        <el-icon v-else :size="15" class="attach-icon">
+          <Picture v-if="item.kind === 'image'" />
+          <Document v-else />
+        </el-icon>
+        <span class="attach-name" :title="item.name">{{ item.name }}</span>
+        <span class="attach-size">{{ formatSize(item.size) }}</span>
+        <el-icon class="attach-remove" title="移除" @click="removeAttachment(item.id)">
+          <Close />
+        </el-icon>
+      </div>
+    </div>
+
+    <el-input
+      v-model="text"
+      type="textarea"
+      :autosize="{ minRows: 2, maxRows: 8 }"
+      maxlength="500"
+      resize="none"
+      placeholder="用一句话问投放数据，也可以粘贴或拖入图片 / 文档"
+      @keydown="onKeydown"
+      @paste="onPaste"
+    />
+
+    <div class="composer-toolbar">
+      <el-button text class="attach-btn" title="添加图片或文档" @click="pickFiles">
+        <el-icon :size="16"><Paperclip /></el-icon>
+      </el-button>
+      <span class="composer-hint">图片 / PDF / Word / Excel / CSV 等 · Enter 发送，Ctrl + Enter 换行</span>
+      <el-button
+        type="primary"
+        class="composer-send"
+        :disabled="!canSubmit"
+        :loading="loading"
+        title="发送"
+        @click="submit"
+      >
+        <el-icon v-if="!loading" :size="18"><Top /></el-icon>
+      </el-button>
+    </div>
+
+    <input
+      ref="fileInput"
+      type="file"
+      multiple
+      hidden
+      :accept="ACCEPT"
+      @change="onFileChange"
+    />
+  </div>
+</template>

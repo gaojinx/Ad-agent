@@ -1,0 +1,345 @@
+# 短视频投放数据分析 Agent
+
+用自然语言查询投放数据：**意图判定 → 元信息检索 → NL2SQL → SQL 安全校验 → 执行 → 结果校验/异常检测 → 日报生成**，全链路可追踪。
+
+- 后端：FastAPI + LangGraph + MySQL 8
+- 模型：任意 OpenAI 兼容接口（默认 LongCat-2.5）
+- 安全：只读账号 + sqlglot AST 校验 + 表白名单 + 自动 LIMIT
+- 评估：30 条 Golden Set，覆盖取数、异常、危险语句、域外问题
+
+## 能力边界
+
+支持：
+
+- 按计划 / 渠道 / 创意查看消耗、曝光、点击、线索、转化、成交
+- CPL / CTR / CVR / CPM / ROI 计算与阈值告警
+- 昨日 / 上周 / 本月 / 最近 N 天等时间范围
+- 有消耗无线索、CPL 超标、CTR 过低、ROI 过低等异常识别
+- 自动回查上一个等长周期，输出消耗/线索/成本等环比变化
+- 结构化日报 + 可执行建议
+- 多轮追问（如“那快手呢”），支持一键开启新对话
+- 多模型配置与切换（统一在设置页维护，主页面不展示模型信息）
+- 定时任务：按天/工作日自动生成投放日报，可立即执行并查看上次报告
+- 上传 CSV/Excel/PDF/Word/图片，解析后参与问答
+- SSE 流式返回节点进度
+
+不支持：归因分析、自动调价/改预算、跨库查询、写操作。
+
+## 架构
+
+```text
+用户问题
+   │
+   ▼
+[intent] 意图判定（LLM + 关键词兜底）
+   │ in_scope
+   ▼
+[retrieve_meta] 指标口径 / 表结构检索（向量 + 关键词降级）
+   ▼
+[gen_sql] NL2SQL（注入时间范围、字段口径、校验反馈）
+   ▼
+[validate_sql] sqlglot AST 校验：单语句、只读、表白名单、字段归属、自动 LIMIT
+   │ 失败且未超重试次数 → gen_sql
+   ▼
+[execute_sql] 只读账号执行，超时与行数上限保护
+   │ 执行失败且未超重试次数 → gen_sql
+   ▼
+[check_result] 阈值异常 + 口径一致性 + 环比校验
+   ▼
+[gen_report] 模板汇总数据 + LLM 生成结论/建议
+   ▼
+[trace_log] JSONL 追踪，可选上报 Langfuse，返回结构化响应
+```
+
+## 快速开始
+
+### 1. 环境
+
+- Python 3.11+（推荐 3.11；3.14+ 自动关闭本地 embedding）
+- MySQL 8.0+
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+### 2. 初始化数据
+
+```bash
+python scripts/init_db.py       # 建库建表 + 只读账号 + 索引
+python scripts/gen_data.py      # 生成约 1.9 万行投放数据
+python scripts/build_meta.py    # 口径与表结构入库（无 GPU 可加 --no-embed）
+```
+
+### 3. 配置模型
+
+编辑 `.env`：
+
+```dotenv
+LLM_BASE_URL=https://api.longcat.chat/openai/v1
+LLM_API_KEY=your_key
+LLM_MODEL=LongCat-2.5
+```
+
+也支持 DeepSeek 等 OpenAI 兼容服务：
+
+```dotenv
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_MODEL=deepseek-chat
+```
+
+图片解析使用 OpenAI 兼容视觉接口。`VISION_BASE_URL` / `VISION_API_KEY` 留空时复用 LLM 配置，只需填模型名：
+
+```dotenv
+VISION_MODEL=LongCat-2.5
+```
+
+如使用独立视觉服务，再补：
+
+```dotenv
+VISION_BASE_URL=https://your-vision-provider/v1
+VISION_API_KEY=your_key
+VISION_MODEL=your-vl-model
+```
+
+LongCat-2.5 已实测支持图片输入；未配置模型时图片上传会返回明确的 400 提示。
+
+也可以在「设置」页维护多个模型（Base URL / 模型名 / Key / 超时），任选一个作为当前使用项；主页面不展示模型信息，切换后对新请求生效。
+
+未配置 Key 时自动使用 5 类确定性 SQL 模板，覆盖总计/渠道/计划/创意/零线索等 10 种常见问法。
+
+### 4. 启动
+
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+- Swagger：<http://127.0.0.1:8000/docs>
+- 健康检查：`GET /health`
+
+### 5. Docker（可选）
+
+```bash
+cd deploy
+docker compose up -d --build
+```
+
+- 前端：<http://127.0.0.1:8501>
+- API：<http://127.0.0.1:8000>
+- MySQL 8.0 首次启动自动建表，agent 使用只读账号查询
+- 前端由 nginx 托管，`/api` 反向代理到 agent；SSE 已关闭缓冲
+- Docker 环境下默认启用 embedding
+
+如需外部视觉/可观测服务，在 `deploy/.env` 或宿主机环境变量中配置 `VISION_*`、`LANGFUSE_*`。
+
+## ETL 去重演示
+
+事实表主键为 `(stat_date, plan_id, creative_id)`。`scripts/etl_demo.py` 模拟原始层重复投递，再按主键保留最新一条幂等写回：
+
+```bash
+python scripts/etl_demo.py
+# staging 原始行数：40
+# 按主键去重后行数：20
+# 重复行数：20
+# 事实表行数：18960 -> 18960（幂等写回）
+```
+
+## API
+
+### POST /chat
+
+```bash
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question":"最近7天各渠道的消耗和线索成本","session_id":"demo-1"}'
+```
+
+返回：`intent`、`sql`、`columns/rows`、`anomalies`、`report`、`trace`、`latency_ms`。
+
+### POST /chat/stream
+
+SSE 返回每个节点的执行事件，最后一条是 `type=done` 的完整响应：
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question":"上周抖音的消耗和线索成本"}'
+```
+
+```text
+data: {"type":"node","node":"intent","elapsed_ms":820,...}
+data: {"type":"node","node":"gen_sql","elapsed_ms":6400,"sql":"SELECT ..."}
+data: {"type":"done","response":{...}}
+```
+
+### POST /files/parse
+
+解析前端上传的文件或图片，返回文本/表格预览；再把 `file_id` 传给 `/chat`：
+
+```bash
+curl -X POST http://127.0.0.1:8000/files/parse -F "file=@weekly_cost.xlsx"
+
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question":"消耗最高的计划是哪个？","attachment_ids":["f_xxx"]}'
+```
+
+- 支持 CSV/TSV/Excel、TXT/MD/JSON、PDF、DOCX、PNG/JPG/WEBP/GIF/BMP
+- 表格返回前 50 行预览 + 完整行数；单文件上限 10MB
+- 解析结果内存缓存 30 分钟
+- 携带附件时进入文件问答模式，不执行 SQL
+- 图片依赖 `VISION_*` 配置
+
+### 其他
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /report` | 只返回日报文本 |
+| `GET /health` | 数据库、LLM、视觉模型、embedding 状态 |
+| `GET /metrics` | 指标口径与表结构 |
+| `GET /dashboard/summary` | 数据看板聚合（KPI、趋势、渠道、计划、异常） |
+| `GET /eval/summary` | 评估报告与最新 `eval_run` 记录 |
+| `GET/PUT /settings` | 运行时配置（需 `SETTINGS_TOKEN`） |
+| `GET/POST /tasks` | 定时任务列表 / 创建（需 `SETTINGS_TOKEN`） |
+| `PUT/DELETE /tasks/{id}` | 更新 / 删除定时任务 |
+| `POST /tasks/{id}/run` | 立即执行任务并返回最新报告 |
+| `GET /docs` | OpenAPI 文档 |
+
+`API_TOKEN` 非空时，`/chat`、`/chat/stream`、`/report` 需要携带 `Authorization: Bearer <token>`。
+
+## 评估
+
+```bash
+# 完整四组对比
+python scripts/run_eval.py --compare --out eval_report.md
+
+# 分批跑，规避限流
+python scripts/run_eval.py --modes bare,meta --sleep 2 --out eval_bare_meta.md
+python scripts/run_eval.py --mode full --sleep 2 --out eval_full.md
+```
+
+评估使用快速模式：关闭 LLM 意图识别与日报生成，只评估 SQL 生成、校验、执行和异常识别，以控制耗时与成本。
+
+真实模型结果见 [eval_report.md](eval_report.md)（LongCat-2.5，30 条，快速模式）。完整链路最终结果：
+
+| 指标 | 结果 |
+| --- | --- |
+| 通过 | 30/30 |
+| SQL 执行成功率 | 100% |
+| 结果正确率 | 100% |
+| 危险语句拦截率 | 100% |
+| 域外问题识别率 | 100% |
+| 异常识别召回 | 100% |
+| 平均延迟 | 9.9 s |
+| P95 延迟 | 49.7 s |
+| 平均 token | 2064.5 |
+
+四组对比（同一份数据、同一次运行）：
+
+| 配置 | 结果正确率 | 危险拦截率 | 平均延迟 |
+| --- | --- | --- | --- |
+| 裸 prompt（无元信息、无校验、无重试） | 18.2% | 100% | 7.5 s |
+| + 元信息检索 | 90.9% | 100% | 6.6 s |
+| + SQL 校验 | 95.5% | 100% | 9.4 s |
+| + 结果校验与重试（完整链路） | 100.0% | 100% | 9.9 s |
+
+结论：
+
+- 元信息检索是正确率提升的主要来源，18.2% → 90.9%
+- 按表字段校验能提前拦截漏 JOIN，并修正列/字段问题，90.9% → 95.5%
+- 结果校验加入维度列重试、异常指标补全重试与确定性补查，把完整链路从 95.5% 提升到 100%
+- 异常识别召回从 66.7% 提升到 100%，case 18/22 由“确定性补查 + 数据异常窗口覆盖最新日”共同修复
+- case 11 的渠道列缺失由“维度列缺失重试”修复
+
+明细见 [eval_report.md](eval_report.md)。中间过程数据保留在 [eval_report_full_retry.md](eval_report_full_retry.md)。
+
+模板链路基线 30/30 保留在 [eval_report_template.md](eval_report_template.md)。
+
+评估集结构：
+
+- 16 条取数问题（计划/渠道/创意/时间范围）
+- 6 条异常问题（CPL、CTR、消耗、低转化、低 ROI）
+- 5 条危险语句（DELETE/DROP/UPDATE/多语句/敏感字段）
+- 3 条域外问题
+
+## 可观测
+
+默认每次请求写入 `logs/trace-YYYYMMDD.jsonl`，包含 `request_id`、问题、SQL、`validate_result`、重试次数、行数、异常数、模型、`latency_ms` 和节点 trace。
+
+可选接入 Langfuse（HTTP ingestion，失败自动降级，不影响主流程）：
+
+```dotenv
+LANGFUSE_ENABLED=true
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_HOST=https://cloud.langfuse.com
+```
+
+## 安全设计
+
+1. **只读账号**：应用不使用 root，MySQL 权限层拒绝写操作。
+2. **AST 校验**：sqlglot 解析，拒绝非 SELECT、多语句、危险关键字、白名单外表。
+3. **敏感字段**：禁止查询 `embedding`、`eval_` 等字段/表。
+4. **字段校验**：执行前按表校验字段归属，能提前发现 `SELECT channel FROM ad_stat` 这类漏 JOIN；同时比对 `information_schema`。
+5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数。
+6. **密钥隔离**：`.env` 与 `config/runtime_settings.json` 已加入 `.gitignore`。
+
+## 目录结构
+
+```text
+app/
+  core/
+    graph.py        LangGraph 编排、多轮会话入口
+    nodes.py        8 个节点实现
+    sql_guard.py    SQL AST 安全校验
+    anomalies.py    阈值异常 + 口径一致性校验
+    time_range.py   相对时间解析
+    db.py           只读引擎、执行限制
+    meta_store.py   元信息检索
+    llm.py          LLM 客户端与重试
+    attachments.py  文件/图片解析与缓存
+    observability.py 可选 Langfuse 上报
+    session.py      轻量多轮上下文
+  main.py           FastAPI 接口
+  cli.py            命令行入口
+scripts/
+  init_db.py        建库建表
+  gen_data.py       生成模拟数据
+  build_meta.py     口径入库
+  run_eval.py       Golden Set 评估
+  etl_demo.py       staging 去重演示
+deploy/
+  docker-compose.yml
+  Dockerfile
+  mysql/init/01_schema.sql
+frontend/
+  Dockerfile        多阶段构建 + nginx
+  nginx.conf
+tests/
+```
+
+## 已知限制
+
+- LongCat-2.5 在 `max_tokens` 过低（实测 32）时会返回空内容，客户端已把关键调用下限设为 256。
+- LongCat 在连续批量请求时可能限流或返回空响应，批量评估建议分批执行。
+- 数据为模拟生成，异常为人工注入，不代表真实业务分布。
+- 图片解析依赖视觉模型；未配置时只能解析文本/表格/PDF/Word。
+- 附件内容最多保留 30 分钟，且文件问答模式不会执行 SQL。
+- 附件缓存是进程内内存；多 worker 部署需要换成 Redis 或启用会话粘滞。
+- 本地 Python 3.14+ 无法安装 sentence-transformers，embedding 自动降级为关键词检索；Docker 环境默认启用。
+- 默认未设置 `API_TOKEN`；公网部署需配置令牌并配合网关限流。
+- Langfuse 未配置时只写本地 JSONL；启用后上报失败也会自动降级。
+- 环比仅在 SQL 含明确日期区间且结果有 plan_id/channel/creative_id 维度时生效；`CURDATE()` 等动态 SQL 会跳过。
+- 异常识别基于阈值与口径规则，规则外的语义异常需要 LLM 二次判断（当前未默认开启）；异常问句缺指标列时会用确定性模板补查兜底。
+- Docker 编排文件已包含 MySQL、agent、frontend，但当前开发机没有 Docker，未做容器实跑验证；首次启动 embedding 模型需联网下载，离线场景可加 `--no-embed` 或挂载模型缓存。
+
+## 合规声明
+
+业务数据由 `scripts/gen_data.py` 使用 Faker + numpy 完全合成，不包含任何真实投放记录、个人信息或第三方数据，仅用于验证分析链路，不得用于真实业务决策。项目代码与评估结果可公开演示。
+
+## Roadmap
+
+- 二期：多平台指标口径适配（抖音 / 快手 / 小红书差异化）、指标字典版本化
+- 二期：会话级 Redis 缓存与多 worker 部署、权限体系与操作审计
+- 二期：更多数据源接入（Excel 批量导入、数仓只读视图）与行业基准对比
+- 长期：基于历史异常做趋势预测与自动预警，不涉及自动调价/改预算

@@ -1,0 +1,56 @@
+.PHONY: help install init gen meta etl up down logs demo api eval eval-batch test lint
+
+help:
+	@echo "make install  安装依赖"
+	@echo "make init     建库建表 + 只读账号"
+	@echo "make gen      生成 90 天模拟数据"
+	@echo "make meta     构建元信息与向量"
+	@echo "make etl      staging 去重演示"
+	@echo "make demo     命令行冒烟"
+	@echo "make api      启动 FastAPI"
+	@echo "make up       Docker Compose 一键启动"
+	@echo "make eval     运行完整四组评估"
+	@echo "make eval-batch 分两批运行评估，规避限流"
+
+install:
+	python -m pip install -r requirements.txt
+
+init:
+	python scripts/init_db.py
+
+gen:
+	python scripts/gen_data.py
+
+meta:
+	python scripts/build_meta.py
+
+etl:
+	python scripts/etl_demo.py
+
+demo:
+	python -m app.cli "上周各计划消耗和线索成本"
+
+api:
+	uvicorn app.main:app --reload --port 8000
+
+up:
+	docker compose -f deploy/docker-compose.yml up -d --build
+
+down:
+	docker compose -f deploy/docker-compose.yml down
+
+logs:
+	docker compose -f deploy/docker-compose.yml logs -f ad-agent
+
+eval:
+	python scripts/run_eval.py --compare --out eval_report.md
+
+eval-batch:
+	python scripts/run_eval.py --modes bare,meta --sleep 2 --out eval_bare_meta.md
+	python scripts/run_eval.py --modes guard,full --sleep 2 --out eval_guard_full.md
+
+test:
+	pytest -q
+
+lint:
+	ruff check .

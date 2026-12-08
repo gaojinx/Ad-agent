@@ -1,0 +1,27 @@
+langgraph>=0.2.60
+langchain-core>=0.3.15
+openai>=1.50.0
+pydantic>=2.8
+pydantic-settings>=2.5
+sqlalchemy>=2.0
+pymysql>=1.1
+sqlglot>=25.0
+pandas>=2.2
+numpy>=1.26
+openpyxl>=3.1
+xlrd>=2.0
+pypdf>=5.0
+python-docx>=1.1
+python-multipart>=0.0.9
+faker>=25.0
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-dotenv>=1.0
+pyyaml>=6.0
+pytest>=8.0
+httpx>=0.27
+ruff>=0.6
+# 可选：离线向量检索（Python 3.11 环境安装；不可用时自动降级为关键词检索）
+sentence-transformers>=3.0; python_version < "3.14"
+# 可选：trace 上报（默认关闭，写本地 jsonl）
+langfuse>=2.50; python_version < "3.14"

@@ -1,0 +1,17 @@
+.git
+.env
+.venv
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+logs/
+config/runtime_settings.json
+config/runtime_settings.tmp
+config/scheduled_tasks.json
+config/scheduled_tasks.tmp
+*.db
+*.sqlite
+tests/
+frontend/node_modules/
+frontend/dist/

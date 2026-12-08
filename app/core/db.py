@@ -1,0 +1,115 @@
+"""只读数据库访问层。
+
+Agent 运行时只使用只读账号（权限层兜底），这里再做自动 LIMIT 与查询超时。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import decimal
+from typing import Any
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+from app.config import get_settings
+
+_READ_ENGINE: Engine | None = None
+_RW_ENGINE: Engine | None = None
+
+
+def get_read_engine() -> Engine:
+    global _READ_ENGINE
+    if _READ_ENGINE is None:
+        settings = get_settings()
+        _READ_ENGINE = create_engine(
+            settings.dsn(readonly=True),
+            pool_pre_ping=True,
+            pool_recycle=1800,
+            connect_args={"connect_timeout": 5, "read_timeout": settings.sql_timeout_sec + 5},
+        )
+    return _READ_ENGINE
+
+
+def get_rw_engine() -> Engine:
+    global _RW_ENGINE
+    if _RW_ENGINE is None:
+        _RW_ENGINE = create_engine(
+            get_settings().dsn(readonly=False),
+            pool_pre_ping=True,
+            pool_recycle=1800,
+        )
+    return _RW_ENGINE
+
+
+def reset_engines() -> None:
+    """测试或配置变更后清理连接池。"""
+    global _READ_ENGINE, _RW_ENGINE
+    for engine in (_READ_ENGINE, _RW_ENGINE):
+        if engine is not None:
+            engine.dispose()
+    _READ_ENGINE = None
+    _RW_ENGINE = None
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, dt.timedelta):
+        return value.total_seconds()
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def execute_select(sql: str, max_rows: int | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+    """以只读连接执行 SELECT，返回列名与行数据。"""
+    settings = get_settings()
+    limit = max_rows or settings.sql_max_rows
+    engine = get_read_engine()
+
+    with engine.connect() as conn:
+        if engine.dialect.name == "mysql":
+            conn.execute(text(f"SET SESSION MAX_EXECUTION_TIME={settings.sql_timeout_sec * 1000}"))
+        result = conn.execute(text(sql))
+        columns = list(result.keys())
+        raw_rows = result.fetchmany(limit)
+
+    rows = [
+        {column: _jsonable(value) for column, value in zip(columns, raw)}
+        for raw in raw_rows
+    ]
+    return columns, rows
+
+
+def fetch_schema_columns() -> dict[str, set[str]] | None:
+    """从 information_schema 取字段清单；数据库不可用时返回 None，由调用方降级到 yaml。"""
+    settings = get_settings()
+    try:
+        engine = get_read_engine()
+        with engine.connect() as conn:
+            result = conn.execute(
+                text(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = :db"
+                ),
+                {"db": settings.mysql_db},
+            )
+            schema: dict[str, set[str]] = {}
+            for table_name, column_name in result:
+                schema.setdefault(str(table_name).lower(), set()).add(str(column_name).lower())
+            return schema or None
+    except Exception:
+        return None
+
+
+def ping() -> tuple[bool, str]:
+    try:
+        engine = get_read_engine()
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True, "ok"
+    except Exception as exc:  # pragma: no cover - 依赖真实环境
+        return False, str(exc)[:200]

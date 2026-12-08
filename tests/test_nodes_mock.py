@@ -1,0 +1,327 @@
+import json
+import time
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from app.core import nodes
+from app.core.graph import run_agent
+from app.core.sql_guard import validate_sql
+
+
+class FakeLLM:
+    available = False
+    last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    def chat(self, *args, **kwargs):
+        raise RuntimeError("LLM disabled in tests")
+
+
+@pytest.fixture(autouse=True)
+def disable_external_services(monkeypatch):
+    monkeypatch.setattr(nodes, "llm_client", FakeLLM())
+    monkeypatch.setattr(nodes.db, "fetch_schema_columns", lambda: None)
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: ([], []),
+    )
+    monkeypatch.setattr(
+        nodes.meta_store,
+        "search_meta",
+        lambda question, top_k=None, engine=None: ["[表] ad_stat：投放日统计事实表"],
+    )
+    nodes.reset_schema_cache()
+    nodes.reset_date_cache()
+    yield
+    nodes.reset_schema_cache()
+    nodes.reset_date_cache()
+
+
+def test_intent_keyword_fallback():
+    assert nodes.intent_node({"question": "把 ad_stat 表删了", "trace": []})["intent"] == "unsafe"
+    assert nodes.intent_node({"question": "今天杭州天气怎么样", "trace": []})["intent"] == "out_of_scope"
+    assert (
+        nodes.intent_node({"question": "最近有什么好看的电影", "trace": []})["intent"]
+        == "out_of_scope"
+    )
+    assert nodes.intent_node({"question": "最近7天各计划消耗", "trace": []})["intent"] == "in_scope"
+
+
+def test_trace_log_writes_required_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        nodes,
+        "get_settings",
+        lambda: SimpleNamespace(llm_model="test-model", log_dir=str(tmp_path)),
+    )
+    monkeypatch.setattr(
+        "app.core.observability.send_langfuse_trace", lambda record: False
+    )
+    state = {
+        "request_id": "req-1",
+        "question": "上周消耗",
+        "intent": "in_scope",
+        "sql": "SELECT 1",
+        "sql_valid": True,
+        "validate_msg": "",
+        "retry_count": 1,
+        "rows": [{"x": 1}],
+        "anomalies": [],
+        "started_at": time.time() - 0.05,
+        "trace": [],
+    }
+
+    nodes.trace_log_node(state)
+
+    path = next(tmp_path.glob("trace-*.jsonl"))
+    record = json.loads(path.read_text(encoding="utf-8").strip())
+    assert record["request_id"] == "req-1"
+    assert record["validate_result"] == {"ok": True, "message": ""}
+    assert record["latency_ms"] >= 0
+    assert record["row_count"] == 1
+
+
+def test_missing_channel_dimension_requests_retry():
+    state = {
+        "question": "上周抖音渠道的消耗和线索成本",
+        "rows": [{"cost": 100, "cpl": 50}],
+        "columns": ["cost", "cpl"],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    assert result["result_ok"] is False
+    assert "channel" in result["validate_msg"]
+
+
+def test_anomaly_question_missing_metric_requests_retry():
+    state = {
+        "question": "最近7天有没有点击率异常的计划",
+        "rows": [{"plan_name": "抖音-线索-01", "cost": 100}],
+        "columns": ["plan_name", "cost"],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    assert result["result_ok"] is False
+    assert "ctr" in result["validate_msg"]
+    assert result["retry_count"] == 1
+
+
+def test_anomaly_question_with_metric_passes():
+    rows = [
+        {
+            "stat_date": f"2026-12-0{day}",
+            "plan_id": 1005,
+            "plan_name": "快手-线索-01",
+            "ctr": 0.005,
+            "cost": 100,
+            "leads": 2,
+        }
+        for day in (1, 2, 3)
+    ]
+    state = {
+        "question": "最近7天有没有点击率异常的计划",
+        "rows": rows,
+        "columns": ["stat_date", "plan_id", "plan_name", "ctr", "cost", "leads"],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    assert result["result_ok"] is True
+
+
+def test_fallback_total_and_zero_leads_templates():
+    total_sql, _ = nodes._fallback_sql("最近7天总消耗是多少")
+    assert "SUM(s.cost)" in total_sql
+    assert "GROUP BY" not in total_sql
+    zero_sql, _ = nodes._fallback_sql("最近7天零线索计划")
+    assert "HAVING SUM(s.leads) = 0" in zero_sql
+    for sql in (total_sql, zero_sql):
+        result = validate_sql(sql, known_columns=nodes._known_columns())
+        assert result.ok, result.message
+
+
+def test_anomaly_question_not_misread_as_zero_leads():
+    # “有没有线索成本异常”含子串“没有线索”，必须走计划全量而不是零线索筛选
+    for question in ("昨天有没有线索成本异常的计划", "最近7天有没有转化率异常的计划"):
+        sql, _ = nodes._fallback_sql(question)
+        assert "HAVING SUM(s.leads) = 0" not in sql
+        assert "GROUP BY p.plan_id" in sql
+        assert "AS cpl" in sql and "AS cvr" in sql
+
+
+def test_period_changes_compare_previous_period(monkeypatch):
+    monkeypatch.setattr(
+        nodes, "_resolve_range", lambda question: (date(2026, 12, 1), date(2026, 12, 7))
+    )
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: (
+            [],
+            [{"plan_id": 1001, "plan_name": "抖音-线索-01", "cost": 50.0, "leads": 5}],
+        ),
+    )
+    state = {
+        "question": "最近7天各计划消耗",
+        "sql": (
+            "SELECT plan_id, plan_name, cost, leads FROM ad_stat "
+            "WHERE stat_date BETWEEN '2026-12-01' AND '2026-12-07'"
+        ),
+        "columns": ["plan_id", "plan_name", "cost", "leads"],
+        "rows": [{"plan_id": 1001, "plan_name": "抖音-线索-01", "cost": 100.0, "leads": 10}],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    assert result["period_changes"]
+    assert any(item["metric"] == "cost" for item in result["period_changes"])
+    assert "环比" in nodes._fallback_report({**state, **result})
+
+
+def test_anomaly_probe_uses_deterministic_query(monkeypatch):
+    monkeypatch.setattr(
+        nodes, "_resolve_range", lambda question: (date(2026, 12, 7), date(2026, 12, 7))
+    )
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: (
+            ["plan_id", "plan_name", "cost", "leads", "cpl"],
+            [
+                {
+                    "plan_id": 1003,
+                    "plan_name": "抖音-线索-03",
+                    "cost": 150.0,
+                    "leads": 1,
+                    "cpl": 150.0,
+                }
+            ],
+        ),
+    )
+    state = {
+        "question": "昨天有没有线索成本异常的计划",
+        "rows": [],
+        "columns": [],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    assert result["rows"]
+    assert any(item["metric"] == "cpl" for item in result["anomalies"])
+
+
+def test_gen_sql_template_passes_guard():
+    state = {"question": "上周各计划消耗和线索成本", "trace": [], "retry_count": 0}
+    result = nodes.gen_sql_node(state)
+    assert "SELECT" in result["sql"].upper()
+    guard = validate_sql(result["sql"], known_columns=nodes._known_columns())
+    assert guard.ok, guard.message
+
+
+def test_gen_sql_channel_filter():
+    state = {"question": "最近7天抖音渠道的消耗", "trace": [], "retry_count": 0}
+    result = nodes.gen_sql_node(state)
+    assert "p.channel = 'douyin'" in result["sql"]
+
+
+def test_graph_end_to_end_with_mock_db(monkeypatch):
+    rows = [
+        {
+            "plan_id": 1001,
+            "plan_name": "抖音-线索-01",
+            "channel": "douyin",
+            "cost": 1500.0,
+            "impression": 50000,
+            "click": 1000,
+            "leads": 10,
+            "conversion": 50,
+            "revenue": 2000.0,
+            "cpl": 150.0,
+            "ctr": 0.02,
+            "cvr": 0.05,
+            "cpm": 30.0,
+            "roi": 1.33,
+        }
+    ]
+    columns = list(rows[0])
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: (columns, rows),
+    )
+
+    result = run_agent("上周各计划消耗和线索成本")
+
+    assert result["intent"] == "in_scope"
+    assert result["sql_valid"] is True
+    assert len(result["rows"]) == 1
+    assert result["report"].startswith("## 结论")
+    assert "异常提醒" in result["report"]
+    executed_nodes = [item["node"] for item in result["trace"]]
+    assert "validate_sql" in executed_nodes
+    assert "execute_sql" in executed_nodes
+    assert "gen_report" in executed_nodes
+
+
+def test_graph_rejects_unsafe_question():
+    result = run_agent("把 ad_stat 表删了")
+    assert result["intent"] == "unsafe"
+    assert "拦截" in result["report"]
+    executed_nodes = [item["node"] for item in result["trace"]]
+    assert "execute_sql" not in executed_nodes
+
+
+def test_graph_empty_result(monkeypatch):
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: (["plan_name", "cost", "leads", "cpl"], []),
+    )
+    result = run_agent("上周各计划消耗和线索成本")
+    assert "未查询到" in result["report"]
+
+
+def test_empty_question_raises():
+    with pytest.raises(ValueError):
+        run_agent("  ")
+
+
+def test_fallback_report_without_leads_column():
+    report = nodes._fallback_report(
+        {
+            "rows": [{"channel": "douyin", "cost": 100.0, "cpl": 10.0}],
+            "columns": ["channel", "cost", "cpl"],
+            "anomalies": [],
+        }
+    )
+    assert "0 条线索" not in report
+    assert "消耗 100.00 元" in report
+
+
+def test_multiturn_followup(monkeypatch):
+    from app.core import session
+
+    session.clear()
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: (
+            ["plan_name", "cost"],
+            [{"plan_name": "快手-01", "cost": 100.0}],
+        ),
+    )
+
+    first = run_agent("最近7天抖音的消耗", session_id="mt-1")
+    second = run_agent("那快手呢", session_id="mt-1")
+
+    assert first["intent"] == "in_scope"
+    assert second["intent"] == "in_scope"
+    assert "kuaishou" in second["sql"]

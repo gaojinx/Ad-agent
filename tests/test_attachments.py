@@ -1,0 +1,104 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core import attachments, nodes
+from app.core.attachments import AttachmentError, build_attachment_context, parse_upload
+from app.core.graph import run_agent
+from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def clean_attachments():
+    attachments.clear()
+    yield
+    attachments.clear()
+
+
+def test_parse_csv_table():
+    record = parse_upload(
+        "cost.csv",
+        "plan,cost,leads\n抖音-01,100,2\n抖音-02,200,4\n".encode("utf-8"),
+        "text/csv",
+    )
+    assert record["kind"] == "table"
+    assert record["columns"] == ["plan", "cost", "leads"]
+    assert record["row_count"] == 2
+    assert record["rows"][0]["plan"] == "抖音-01"
+    assert "总行数：2" in record["text"]
+
+
+def test_parse_text_and_cache():
+    record = parse_upload("notes.md", "# 投放备注\n测试内容".encode("utf-8"), "text/markdown")
+    assert record["kind"] == "text"
+    cached = attachments.get_attachment(record["file_id"])
+    assert cached is not None
+    assert "测试内容" in cached["text"]
+
+
+def test_parse_unsupported_type():
+    with pytest.raises(AttachmentError):
+        parse_upload("virus.exe", b"not a file")
+
+
+def test_file_size_limit(monkeypatch):
+    monkeypatch.setattr(attachments, "MAX_FILE_BYTES", 10)
+    with pytest.raises(AttachmentError, match="MB 限制"):
+        parse_upload("a.txt", b"x" * 11)
+
+
+def test_image_uses_vision_model(monkeypatch):
+    monkeypatch.setattr(
+        attachments, "_vision_extract", lambda content, mime: "| 计划 | 消耗 |\n| --- | --- |"
+    )
+    record = parse_upload("dashboard.png", b"fake-image", "image/png")
+    assert record["kind"] == "image"
+    assert "计划" in record["text"]
+
+
+def test_build_attachment_context():
+    record = parse_upload("a.txt", b"hello", "text/plain")
+    context, names = build_attachment_context([record["file_id"]])
+    assert "a.txt" in context
+    assert names == ["a.txt"]
+    with pytest.raises(AttachmentError):
+        build_attachment_context(["f_missing"])
+
+
+def test_parse_file_endpoint():
+    with TestClient(app) as client:
+        response = client.post(
+            "/files/parse",
+            files={"file": ("cost.csv", b"plan,cost\nA,1\n", "text/csv")},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["kind"] == "table"
+    assert payload["row_count"] == 1
+    assert payload["file_id"].startswith("f_")
+
+
+class FakeAttachmentLLM:
+    available = True
+    last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    def chat(self, *args, **kwargs):
+        return "## 结论\n附件中共有 2 条计划，合计消耗 300 元。"
+
+
+def test_chat_with_attachment_skips_sql(monkeypatch):
+    record = parse_upload("cost.csv", b"plan,cost\nA,100\nB,200\n", "text/csv")
+    monkeypatch.setattr(nodes, "llm_client", FakeAttachmentLLM())
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("附件问答不应执行 SQL")
+
+    monkeypatch.setattr(nodes.db, "execute_select", fail_if_called)
+
+    result = run_agent("这个文件里有哪些数据", attachment_ids=[record["file_id"]])
+
+    assert result["intent"] == "in_scope"
+    assert result["sql"] == ""
+    assert "2 条计划" in result["report"]
+    executed_nodes = [item["node"] for item in result["trace"]]
+    assert "answer_attachment" in executed_nodes
+    assert "execute_sql" not in executed_nodes

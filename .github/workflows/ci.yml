@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            "langgraph>=0.2.60" "langchain-core>=0.3.15" "openai>=1.50.0" \
+            "pydantic>=2.8" "pydantic-settings>=2.5" "sqlalchemy>=2.0" \
+            "pymysql>=1.1" "sqlglot>=25.0" "pandas>=2.2" "numpy>=1.26" \
+            "openpyxl>=3.1" "xlrd>=2.0" "pypdf>=5.0" "python-docx>=1.1" "python-multipart>=0.0.9" \
+            "fastapi>=0.115" "uvicorn[standard]>=0.30" "python-dotenv>=1.0" \
+            "pyyaml>=6.0" "pytest>=8.0" "httpx>=0.27" "ruff>=0.6"
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Test
+        run: pytest -q

@@ -1,0 +1,296 @@
+export type Intent = 'in_scope' | 'out_of_scope' | 'unsafe'
+
+export type ColumnType = 'string' | 'number' | 'currency' | 'percent' | 'date'
+
+export type AnomalyLevel = 'high' | 'low'
+
+export type TraceStatus = 'success' | 'failed' | 'skipped'
+
+export interface ColumnMeta {
+  key: string
+  label: string
+  type: ColumnType
+  precision?: number
+}
+
+export interface Anomaly {
+  metric: string
+  metric_label?: string
+  object: string
+  value: number
+  threshold: number
+  level: AnomalyLevel
+  ratio?: number
+  date?: string
+}
+
+export interface TraceTokens {
+  prompt?: number
+  completion?: number
+}
+
+export interface TraceStep {
+  node: string
+  status: TraceStatus
+  duration_ms: number
+  summary?: string
+  tokens?: TraceTokens
+}
+
+export interface ChatHistoryItem {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export type AttachmentKind = 'image' | 'document'
+
+export interface AttachmentMeta {
+  id: string
+  name: string
+  size: number
+  mime: string
+  kind: AttachmentKind
+  /** 图片会话内预览地址（blob URL），仅内存中存在，不落盘 */
+  preview_url?: string
+}
+
+export interface ChatRequest {
+  question: string
+  history?: ChatHistoryItem[]
+  attachments?: AttachmentMeta[]
+  session_id?: string
+}
+
+export interface ChatResponse {
+  request_id: string
+  question: string
+  intent: Intent
+  intent_reason: string
+  sql: string
+  sql_valid: boolean
+  validate_msg: string
+  retry_count: number
+  columns: string[]
+  column_meta: ColumnMeta[]
+  rows: Record<string, unknown>[]
+  row_count: number
+  truncated: boolean
+  anomalies: Anomaly[]
+  report: string
+  trace: TraceStep[]
+  latency_ms: number
+  model: string
+  created_at: string
+}
+
+export interface HealthResponse {
+  status: 'ok' | 'degraded'
+  db: boolean
+  llm: boolean
+  embedding: boolean
+  model: string
+}
+
+export interface ExampleItem {
+  label: string
+  question: string
+  category?: string
+}
+
+export interface ExampleResponse {
+  items: ExampleItem[]
+}
+
+export interface SettingsResponse {
+  llm_base_url: string
+  llm_model: string
+  llm_timeout_sec: number
+  llm_api_key_masked: string
+  llm_configured: boolean
+  llm_models: ModelProfile[]
+  llm_active_model: string
+  sql_timeout_sec: number
+  sql_max_rows: number
+  mysql_host: string
+  mysql_port: number
+  mysql_db: string
+  source?: 'backend' | 'browser'
+}
+
+export interface ModelProfile {
+  name: string
+  base_url: string
+  model: string
+  timeout_sec: number
+  api_key?: string
+  api_key_masked?: string
+  configured?: boolean
+}
+
+export interface SettingsUpdate {
+  llm_base_url?: string
+  llm_api_key?: string
+  llm_model?: string
+  llm_timeout_sec?: number
+  llm_models?: ModelProfile[]
+  llm_active_model?: string
+  sql_timeout_sec?: number
+  sql_max_rows?: number
+  mysql_host?: string
+  mysql_port?: number
+  mysql_db?: string
+}
+
+export interface ScheduledTask {
+  id: string
+  name: string
+  question: string
+  frequency: 'daily' | 'weekdays'
+  time: string
+  enabled: boolean
+  next_run_at: string
+  last_run_at: string
+  last_status: string
+  last_error: string
+  last_report: string
+  last_latency_ms: number
+}
+
+export interface ScheduledTaskPayload {
+  name: string
+  question: string
+  frequency: 'daily' | 'weekdays'
+  time: string
+  enabled: boolean
+}
+
+export interface TaskListResponse {
+  items: ScheduledTask[]
+}
+
+export interface SettingsTestResult {
+  ok: boolean
+  latency_ms: number
+  model: string
+  error: string
+}
+
+/* ---------- 数据看板 ---------- */
+
+export type GoodWhen = 'up' | 'down'
+
+export interface KpiItem {
+  key: string
+  label: string
+  value: number
+  display: string
+  unit: string
+  good_when: GoodWhen
+  delta: number | null
+}
+
+export interface TrendPoint {
+  date: string
+  cost: number
+  leads: number
+  cpl: number | null
+  roi: number | null
+}
+
+export interface ChannelStat {
+  channel: string
+  label: string
+  cost: number
+  leads: number
+  cpl: number | null
+  ctr: number | null
+  roi: number | null
+}
+
+export interface PlanStat {
+  plan_name: string
+  channel: string
+  channel_label?: string
+  cost: number
+  leads: number
+  cpl: number | null
+  ctr: number | null
+  cvr: number | null
+  roi: number | null
+}
+
+export interface DashboardAnomaly {
+  metric: string
+  metric_label: string
+  object: string
+  value: number
+  threshold: number
+  level: AnomalyLevel
+  ratio: number | null
+  unit?: string
+}
+
+export interface DashboardSummary {
+  ok: boolean
+  days: number
+  start_date: string
+  end_date: string
+  generated_at: string
+  kpis: KpiItem[]
+  trend: TrendPoint[]
+  channels: ChannelStat[]
+  plans: PlanStat[]
+  anomalies: DashboardAnomaly[]
+}
+
+/* ---------- 评估报告 ---------- */
+
+export interface EvalMetric {
+  label: string
+  display: string
+  value: number | null
+}
+
+export interface EvalConfigRow {
+  name: string
+  correct_rate: number | null
+  block_rate: number | null
+  avg_latency_ms: number | null
+}
+
+export interface EvalCaseType {
+  case_type: string
+  label: string
+  total: number
+}
+
+export interface EvalCaseRow {
+  case_id: number
+  question: string
+  case_type: string
+  case_type_label: string
+  passed: boolean
+  latency_ms: number
+  error_msg: string
+}
+
+export interface EvalLatestRun {
+  run_id: string
+  created_at: string
+  total: number
+  passed: number
+  passed_rate: number | null
+  avg_latency_ms: number
+  p95_latency_ms: number | null
+}
+
+export interface EvalSummary {
+  ok: boolean
+  updated_at: string
+  report_md: string
+  core_metrics: EvalMetric[]
+  configs: EvalConfigRow[]
+  case_types: EvalCaseType[]
+  latest_run: EvalLatestRun | null
+  cases: EvalCaseRow[]
+}
