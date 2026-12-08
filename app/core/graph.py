@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import datetime
 from functools import lru_cache
 from typing import Any
 
 from langgraph.graph import END, StateGraph
 
-from app.core import attachments, nodes
+from app.config import get_settings
+from app.core import attachments, meta_store, nodes
 from app.core import session as session_store
 from app.core.state import AgentState
 
@@ -23,6 +25,8 @@ def route_intent(state: AgentState) -> str:
 
 
 def route_validate(state: AgentState) -> str:
+    if state.get("boundary_message"):
+        return "reject"
     if state.get("sql_valid"):
         return "execute_sql"
     if int(state.get("retry_count", 0)) <= nodes.effective_max_retry():
@@ -106,11 +110,13 @@ def _initial_state(
     session_id: str | None,
     attachment_context: str = "",
     attachment_names: list[str] | None = None,
+    original_question: str | None = None,
 ) -> AgentState:
     return {
         "request_id": request_id,
         "session_id": session_id,
         "question": question,
+        "original_question": original_question or question,
         "started_at": time.time(),
         "attachment_context": attachment_context,
         "attachment_names": attachment_names or [],
@@ -126,12 +132,116 @@ def _initial_state(
         "columns": [],
         "anomalies": [],
         "period_changes": [],
+        "time_matched": True,
+        "truncated": False,
+        "boundary_message": "",
         "report": "",
         "trace": [],
     }
 
 
+COLUMN_LABELS = {
+    "stat_date": "日期",
+    "plan_id": "计划ID",
+    "plan_name": "计划名称",
+    "channel": "渠道",
+    "creative_id": "创意ID",
+    "creative_title": "创意标题",
+    "title": "创意标题",
+    "cost": "消耗",
+    "impression": "曝光量",
+    "click": "点击量",
+    "leads": "线索数",
+    "conversion": "转化数",
+    "revenue": "成交金额",
+    "budget": "预算",
+    "status": "状态",
+    "start_date": "开始日期",
+    "end_date": "结束日期",
+    "created_at": "创建时间",
+    "video_type": "创意类型",
+    "duration_sec": "时长(秒)",
+    "cpl": "线索成本",
+    "ctr": "点击率",
+    "cvr": "转化率",
+    "cpm": "千次曝光成本",
+    "roi": "投产比",
+}
+_CURRENCY_COLUMNS = {"cost", "revenue", "budget", "cpl", "cpm"}
+_PERCENT_COLUMNS = {"ctr", "cvr"}
+_DATE_COLUMNS = {"stat_date", "start_date", "end_date", "created_at"}
+
+
+def _column_meta(columns: list[str]) -> list[dict[str, Any]]:
+    """按后端元信息生成列头，避免前端只能显示英文原始列名。"""
+    metrics = meta_store.load_metrics_config()
+    meta: list[dict[str, Any]] = []
+    for column in columns:
+        key = str(column)
+        lowered = key.lower()
+        metric = metrics.get(lowered, {})
+        label = COLUMN_LABELS.get(lowered) or metric.get("display_name") or key
+        if lowered in _PERCENT_COLUMNS:
+            item = {"key": key, "label": label, "type": "percent", "precision": 2}
+        elif lowered in _CURRENCY_COLUMNS:
+            item = {"key": key, "label": label, "type": "currency", "precision": 2}
+        elif lowered in _DATE_COLUMNS:
+            item = {"key": key, "label": label, "type": "date"}
+        elif lowered == "roi":
+            item = {"key": key, "label": label, "type": "number", "precision": 2}
+        elif lowered in {"plan_id", "creative_id", "leads", "impression", "click", "conversion"}:
+            item = {"key": key, "label": label, "type": "number", "precision": 0}
+        else:
+            item = {"key": key, "label": label, "type": "string"}
+        meta.append(item)
+    return meta
+
+
+def _public_trace(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """内部 trace（elapsed_ms/summary）映射为前端契约 {node,status,duration_ms,...}。"""
+    result: list[dict[str, Any]] = []
+    for entry in trace:
+        summary = str(entry.get("summary", ""))
+        status = entry.get("status")
+        if not status:
+            if summary.startswith("skipped") or summary == "skipped":
+                status = "skipped"
+            elif entry.get("node") in {"reject"} or summary in {"fail", "error"}:
+                status = "failed"
+            else:
+                status = "success"
+        item: dict[str, Any] = {
+            "node": entry.get("node", ""),
+            "status": status,
+            "duration_ms": entry.get("duration_ms", entry.get("elapsed_ms", 0)),
+            "summary": summary,
+        }
+        tokens = entry.get("tokens")
+        if isinstance(tokens, dict):
+            item["tokens"] = {
+                "prompt": int(tokens.get("prompt_tokens", tokens.get("prompt", 0)) or 0),
+                "completion": int(
+                    tokens.get("completion_tokens", tokens.get("completion", 0)) or 0
+                ),
+            }
+        result.append(item)
+    return result
+
+
+def _public_anomalies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for item in items:
+        merged = dict(item)
+        # 前端契约使用 metric_label/ratio，保留旧键兼容
+        merged.setdefault("metric_label", item.get("metric_name", item.get("metric", "")))
+        merged.setdefault("ratio", item.get("deviation"))
+        result.append(merged)
+    return result
+
+
 def public_response(result: dict[str, Any]) -> dict[str, Any]:
+    rows = result.get("rows", [])
+    columns = result.get("columns", [])
     return {
         "request_id": result.get("request_id"),
         "session_id": result.get("session_id"),
@@ -141,14 +251,21 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "intent_reason": result.get("intent_reason", ""),
         "sql": result.get("sql", ""),
         "sql_valid": result.get("sql_valid", False),
+        "validate_msg": result.get("validate_msg", ""),
         "retry_count": result.get("retry_count", 0),
-        "columns": result.get("columns", []),
-        "rows": result.get("rows", []),
-        "anomalies": result.get("anomalies", []),
+        "columns": columns,
+        "column_meta": _column_meta(columns),
+        "rows": rows,
+        "row_count": len(rows),
+        "truncated": bool(result.get("truncated", False)),
+        "anomalies": _public_anomalies(result.get("anomalies", [])),
         "period_changes": result.get("period_changes", []),
         "report": result.get("report", ""),
         "latency_ms": result.get("latency_ms"),
-        "trace": result.get("trace", []),
+        "model": get_settings().llm_model,
+        "created_at": result.get("created_at")
+        or datetime.now().isoformat(timespec="seconds"),
+        "trace": _public_trace(result.get("trace", [])),
     }
 
 
@@ -163,7 +280,10 @@ def _finalize(
     result["question"] = question
     result["session_id"] = session_id
     result["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
-    session_store.append_turn(session_id, question, result.get("sql", ""))
+    result["created_at"] = datetime.now().isoformat(timespec="seconds")
+    session_store.append_turn(
+        session_id, question, result.get("sql", ""), result.get("columns", [])
+    )
     return result
 
 
@@ -187,7 +307,12 @@ def run_agent(
     started = time.perf_counter()
     result = get_graph().invoke(
         _initial_state(
-            effective, request_id, session_id, attachment_context, attachment_names
+            effective,
+            request_id,
+            session_id,
+            attachment_context,
+            attachment_names,
+            original_question=original,
         )
     )
     return _finalize(result, original, request_id, session_id, started)
@@ -213,7 +338,12 @@ def stream_agent(
 
     started = time.perf_counter()
     initial = _initial_state(
-        effective, request_id, session_id, attachment_context, attachment_names
+        effective,
+        request_id,
+        session_id,
+        attachment_context,
+        attachment_names,
+        original_question=original,
     )
     final: dict[str, Any] = dict(initial)
     seen = 0
@@ -224,7 +354,7 @@ def stream_agent(
         for entry in trace[seen:]:
             yield {
                 "type": "node",
-                **entry,
+                **_public_trace([entry])[0],
                 "sql": snapshot.get("sql", ""),
                 "row_count": len(snapshot.get("rows", [])),
                 "anomaly_count": len(snapshot.get("anomalies", [])),

@@ -61,6 +61,21 @@ def extract_json(text: str) -> dict[str, Any]:
     raise ValueError("模型输出的 JSON 不完整")
 
 
+def _retry_after_seconds(exc: Exception, cap: float = 10.0) -> float | None:
+    """读取 429 响应的 Retry-After（秒），无头信息时返回 None。"""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    value = headers.get("retry-after") or headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        return min(max(float(value), 0.0), cap)
+    except (TypeError, ValueError):
+        return None
+
+
 class LLMClient:
     def __init__(self) -> None:
         self._client: Any = None
@@ -83,6 +98,8 @@ class LLMClient:
                 base_url=settings.llm_base_url,
                 api_key=settings.llm_api_key,
                 timeout=settings.llm_timeout_sec,
+                # SDK 层不再重试，避免与应用层 3 次退避叠加放大请求数
+                max_retries=0,
             )
         return self._client
 
@@ -113,8 +130,6 @@ class LLMClient:
                     kwargs["response_format"] = {"type": "json_object"}
                 if max_tokens is not None:
                     kwargs["max_tokens"] = max_tokens
-                if max_tokens is not None:
-                    kwargs["max_tokens"] = max_tokens
                 response = self._get_client().chat.completions.create(**kwargs)
                 usage = getattr(response, "usage", None)
                 if usage is not None:
@@ -130,7 +145,8 @@ class LLMClient:
             except Exception as exc:  # 网络、限流、鉴权等统一重试后降级
                 last_error = exc
                 if attempt < 2:
-                    time.sleep(2**attempt)
+                    wait = _retry_after_seconds(exc)
+                    time.sleep(wait if wait is not None else 2**attempt)
         raise RuntimeError(f"LLM 调用失败：{last_error}")
 
 

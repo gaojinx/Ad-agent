@@ -1,13 +1,32 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, watch } from 'vue'
 
-import { Close, Document, Picture } from '@element-plus/icons-vue'
+import { Delete, Document, EditPen, Picture, Promotion } from '@element-plus/icons-vue'
 
 import AnswerCard from '@/components/chat/AnswerCard.vue'
 import QuestionComposer from '@/components/chat/QuestionComposer.vue'
+import type { QueuedItem } from '@/stores/chat'
 import { useChatStore } from '@/stores/chat'
 
 const store = useChatStore()
+
+/* 排队问题：点击文字或编辑按钮进入行内编辑，Enter 保存、Esc 取消 */
+const editingId = ref<string | null>(null)
+const editingText = ref('')
+
+function startEdit(item: QueuedItem): void {
+  editingId.value = item.id
+  editingText.value = item.text
+}
+
+function saveEdit(): void {
+  if (editingId.value) store.updateQueued(editingId.value, editingText.value)
+  editingId.value = null
+}
+
+function cancelEdit(): void {
+  editingId.value = null
+}
 
 const scroller = ref<HTMLElement | null>(null)
 const atBottom = ref(true)
@@ -105,11 +124,7 @@ watch(
           :class="message.role"
           :data-mid="message.id"
         >
-          <div
-            v-if="message.role === 'user'"
-            class="user-bubble"
-            :class="{ queued: message.status === 'queued' }"
-          >
+          <div v-if="message.role === 'user'" class="user-bubble">
             <span v-if="message.text" class="bubble-text">{{ message.text }}</span>
             <div v-if="message.attachments?.length" class="bubble-attach">
               <span
@@ -126,17 +141,11 @@ watch(
                 <span class="bubble-file-name">{{ item.name }}</span>
               </span>
             </div>
-            <template v-if="message.status === 'queued'">
-              <span class="queued-tag">排队中</span>
-              <el-icon class="queued-cancel" title="取消" @click="store.cancelQueued(message.id)">
-                <Close />
-              </el-icon>
-            </template>
           </div>
           <template v-else>
             <div class="ai-avatar" aria-hidden="true">
               <svg viewBox="0 0 32 32" width="32" height="32" role="img">
-                <rect width="32" height="32" rx="8" fill="#1f2328" />
+                <rect width="32" height="32" rx="8" fill="#21262d" stroke="#30363d" />
                 <rect x="7" y="17" width="4" height="8" rx="1.5" fill="#e6edf3" />
                 <rect x="14" y="12" width="4" height="13" rx="1.5" fill="#e6edf3" />
                 <rect x="21" y="7" width="4" height="18" rx="1.5" fill="#4493f8" />
@@ -157,6 +166,45 @@ watch(
     </Transition>
 
     <div class="composer-wrap">
+      <!-- 排队中的问题：停留在输入框上方，可编辑 / 直接发送 / 删除 -->
+      <TransitionGroup name="queue" tag="div" class="queue-list">
+        <div v-for="item in store.queue" :key="item.id" class="queue-card">
+          <template v-if="editingId === item.id">
+            <el-input
+              v-model="editingText"
+              type="textarea"
+              :autosize="{ minRows: 1, maxRows: 4 }"
+              maxlength="500"
+              class="queue-edit-input"
+              @keydown.enter.exact.prevent="saveEdit"
+              @keydown.esc.prevent="cancelEdit"
+            />
+            <div class="queue-edit-hint">Enter 保存 · Esc 取消</div>
+          </template>
+          <template v-else>
+            <span class="queue-tag">排队中</span>
+            <span class="queue-text" title="点击编辑" @click="startEdit(item)">{{ item.text }}</span>
+            <div class="queue-actions">
+              <el-tooltip content="编辑" placement="top" :show-after="150" :hide-after="0">
+                <button class="queue-btn" aria-label="编辑" @click="startEdit(item)">
+                  <el-icon :size="14"><EditPen /></el-icon>
+                </button>
+              </el-tooltip>
+              <el-tooltip content="直接发送" placement="top" :show-after="150" :hide-after="0">
+                <button class="queue-btn primary" aria-label="直接发送" @click="store.sendQueuedNow(item.id)">
+                  <el-icon :size="14"><Promotion /></el-icon>
+                </button>
+              </el-tooltip>
+              <el-tooltip content="删除" placement="top" :show-after="150" :hide-after="0">
+                <button class="queue-btn danger" aria-label="删除" @click="store.removeQueued(item.id)">
+                  <el-icon :size="14"><Delete /></el-icon>
+                </button>
+              </el-tooltip>
+            </div>
+          </template>
+        </div>
+      </TransitionGroup>
+
       <QuestionComposer :loading="store.loading" @submit="store.ask" />
       <p class="composer-tip">
         <template v-if="store.queueCount > 0">

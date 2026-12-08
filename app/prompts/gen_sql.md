@@ -13,7 +13,8 @@ $date_range
 1. 只能使用上述表和字段；字段名必须完全一致，禁止臆造字段。
 2. 时间过滤优先使用 stat_date；用户问题若未指定具体日期，直接使用上面的“已解析时间范围”，不要自行计算相对日期。
 3. 指标必须按上述口径计算；线索成本 CPL = cost / leads，点击率 CTR = click / impression，转化率 CVR = conversion / click，投产比 ROI = revenue / cost。
-4. 除法必须用 NULLIF 防止除零；金额与比率保留 2 位小数。
+4. 除法必须用 NULLIF 防止除零；ctr/cvr 用 ROUND(..., 4)，金额与 cpl/cpm/roi 用 ROUND(..., 2)。
+5. 用户显式给出阈值（如「CPL 超过 200」「消耗低于 5000」）时必须落实：聚合指标用 HAVING，原始列可用 WHERE，不得忽略用户阈值。
 5. 只输出 JSON：{"sql": "...", "reason": "一句话说明取数逻辑"}
 6. 禁止输出 INSERT/UPDATE/DELETE/DROP 等任何写操作，禁止查询 embedding 字段与 eval_ 开头的表。
 7. 结果列别名必须使用英文字段名（如 cost、leads、cpl、ctr、cvr、roi、channel、plan_name），禁止使用中文别名。

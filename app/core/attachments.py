@@ -123,7 +123,15 @@ def _parse_table(filename: str, content: bytes) -> dict[str, Any]:
         for row in preview.to_dict(orient="records")
     ]
     csv_preview = dataframe.head(MAX_PREVIEW_ROWS).to_csv(index=False)
-    full_text = f"列：{', '.join(columns)}\n总行数：{len(dataframe)}\n\n{csv_preview}"
+    preview_note = ""
+    if len(dataframe) > MAX_PREVIEW_ROWS:
+        preview_note = (
+            f"（仅包含前 {MAX_PREVIEW_ROWS} 行预览，共 {len(dataframe)} 行；"
+            "结论只基于可见行）\n"
+        )
+    full_text = (
+        f"列：{', '.join(columns)}\n总行数：{len(dataframe)}\n{preview_note}\n{csv_preview}"
+    )
     text, truncated = _truncate(full_text)
     return {
         "kind": "table",

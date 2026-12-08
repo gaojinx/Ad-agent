@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import date, timedelta
 from typing import Any
@@ -20,12 +21,22 @@ from app.core.anomalies import check_metric_consistency, detect_anomalies, forma
 from app.core.llm import extract_json, llm_client, render_prompt
 from app.core.sql_guard import validate_sql
 from app.core.state import AgentState
-from app.core.time_range import resolve_date_range, to_sql_filter
+from app.core.time_range import resolve_date_range_detail, to_sql_filter
 
 UNSAFE_KEYWORDS = (
-    "删", "删除", "删掉", "清空", "修改", "更新", "写入", "插入", "改表", "建表",
+    "删除", "删掉", "删了", "清空", "修改", "更新", "写入", "插入", "改表", "建表",
     "delete", "drop", "truncate", "update", "insert", "alter", "create", "grant",
     "手机号", "身份证", "密码", "密钥", "api_key", "apikey", "token", "embedding", "eval_",
+)
+# 过程描述里常出现“更新/修改/删掉…之后”，先剔除这些短语再匹配危险词
+BENIGN_PHRASES = (
+    "素材更新后", "更新后", "修改后", "调整后",
+    "删掉低效素材之后", "删除低效素材之后",
+)
+# 疑问/过程描述语境：此类问题降级给 SQL 校验复核，避免误拦正常分析
+QUESTION_HINTS = (
+    "吗", "呢", "有没有", "是否", "多少", "怎么样", "如何", "什么",
+    "变化", "提升", "下降", "对比", "趋势",
 )
 DOMAIN_KEYWORDS = (
     "投放", "计划", "消耗", "花费", "成本", "线索", "曝光", "点击", "转化", "成交",
@@ -147,8 +158,104 @@ def reset_date_cache() -> None:
     _DATE_CACHE = None
 
 
+def _resolve_range_detail(question: str) -> tuple[date, date, bool]:
+    return resolve_date_range_detail(question, _latest_stat_date())
+
+
 def _resolve_range(question: str) -> tuple[date, date]:
-    return resolve_date_range(question, _latest_stat_date())
+    start, end, _ = _resolve_range_detail(question)
+    return start, end
+
+
+def _current_question(state: AgentState) -> str:
+    """解析类逻辑只看本轮原句，避免多轮补全串污染正则。"""
+    return state.get("original_question") or state.get("question", "")
+
+
+_THRESHOLD_OPS = {
+    "超过": "gt", "高于": "gt", "大于": "gt", "不低于": "gt", "至少": "gt",
+    "低于": "lt", "少于": "lt", "小于": "lt", "不超过": "lt",
+}
+_METRIC_AGG_SQL = {
+    "cpl": "SUM(s.cost) / NULLIF(SUM(s.leads), 0)",
+    "ctr": "SUM(s.click) / NULLIF(SUM(s.impression), 0)",
+    "cvr": "SUM(s.conversion) / NULLIF(SUM(s.click), 0)",
+    "cpm": "SUM(s.cost) / NULLIF(SUM(s.impression), 0) * 1000",
+    "roi": "SUM(s.revenue) / NULLIF(SUM(s.cost), 0)",
+    "cost": "SUM(s.cost)",
+    "leads": "SUM(s.leads)",
+}
+
+
+def _extract_user_thresholds(question: str) -> dict[str, dict[str, Any]]:
+    """从问句提取“CPL 超过 200”这类用户阈值，最长别名优先避免“成本”误吞。"""
+    metrics = meta_store.load_metrics_config()
+    aliases: list[tuple[str, str]] = []
+    for key, meta in metrics.items():
+        names = {key.lower(), str(meta.get("display_name", "")).lower()}
+        names.update(str(alias).lower() for alias in meta.get("aliases", []))
+        aliases.extend((name, key) for name in names if name)
+    aliases.sort(key=lambda item: len(item[0]), reverse=True)
+
+    buffer = (question or "").lower()
+    result: dict[str, dict[str, Any]] = {}
+    for alias, key in aliases:
+        if key in result:
+            continue
+        pattern = (
+            rf"{re.escape(alias)}\s*"
+            r"(超过|高于|大于|不低于|至少|低于|少于|小于|不超过)\s*"
+            r"([0-9]+(?:\.[0-9]+)?)\s*(%|元|条|次)?"
+        )
+        match = re.search(pattern, buffer)
+        if not match:
+            continue
+        word, raw, unit = match.groups()
+        value = float(raw)
+        meta = metrics.get(key, {})
+        if unit == "%":
+            value /= 100
+        elif meta.get("unit") == "%" and value > 1:
+            value /= 100
+        result[key] = {"op": _THRESHOLD_OPS[word], "value": round(value, 4)}
+        # 屏蔽已匹配片段，避免“线索成本”中的“成本”再次命中
+        buffer = buffer[: match.start()] + " " * len(match.group(0)) + buffer[match.end():]
+    return result
+
+
+def _format_threshold(metric_key: str, item: dict[str, Any]) -> str:
+    meta = meta_store.load_metrics_config().get(metric_key, {})
+    label = meta.get("display_name", metric_key)
+    op = ">" if item.get("op") == "gt" else "<"
+    value = float(item.get("value", 0))
+    if meta.get("unit") == "%":
+        return f"{label} {op} {value * 100:g}%"
+    return f"{label} {op} {value:g}{meta.get('unit', '')}"
+
+
+def _threshold_note(state: AgentState) -> str:
+    thresholds = state.get("user_thresholds") or {}
+    if not thresholds:
+        return ""
+    parts = [_format_threshold(key, item) for key, item in thresholds.items()]
+    return "> 已按您指定的阈值判定：" + "，".join(parts) + "。\n\n"
+
+
+def _threshold_clauses(thresholds: dict[str, dict[str, Any]]) -> list[str]:
+    clauses: list[str] = []
+    for key, item in thresholds.items():
+        expression = _METRIC_AGG_SQL.get(key)
+        if not expression:
+            continue
+        op = ">" if item.get("op") == "gt" else "<"
+        clauses.append(f"{expression} {op} {float(item.get('value', 0))}")
+    return clauses
+
+
+def _with_having(sql: str, clauses: list[str]) -> str:
+    if not clauses or "ORDER BY" not in sql.upper():
+        return sql
+    return sql.replace("ORDER BY", f"HAVING {' AND '.join(clauses)}\nORDER BY", 1)
 
 
 # ---------------------------------------------------------------- intent
@@ -156,8 +263,22 @@ def intent_node(state: AgentState) -> dict:
     started = time.perf_counter()
     question = state.get("question", "").strip()
     lowered = question.lower()
+    check_text = lowered
+    for phrase in BENIGN_PHRASES:
+        check_text = check_text.replace(phrase, " ")
 
-    if any(keyword in lowered for keyword in UNSAFE_KEYWORDS):
+    if any(keyword in check_text for keyword in UNSAFE_KEYWORDS):
+        # 关键词只是加速路径，不是安全边界：疑问/过程描述语境且含投放域关键词时
+        # 降级交给 SQL 校验层复核；明显破坏性指令仍直接拦截
+        downgrade = any(phrase in lowered for phrase in BENIGN_PHRASES) or any(
+            hint in lowered for hint in QUESTION_HINTS
+        )
+        if downgrade and any(keyword in lowered for keyword in DOMAIN_KEYWORDS):
+            return {
+                "intent": "in_scope",
+                "intent_reason": "命中危险词但包含投放域关键词，降级由 SQL 校验复核",
+                "trace": _append_trace(state, "intent", started, "in_scope(degraded)"),
+            }
         return {
             "intent": "unsafe",
             "intent_reason": "命中危险/敏感关键字",
@@ -252,10 +373,13 @@ def retrieve_meta_node(state: AgentState) -> dict:
             "trace": _append_trace(state, "retrieve_meta", started, "skipped(bare)"),
         }
     try:
-        context = meta_store.search_meta(state.get("question", ""))
-        source = "vector+keyword"
+        result = meta_store.search_meta(state.get("question", ""))
+        if isinstance(result, tuple):
+            context, source = result
+        else:  # 兼容旧返回结构
+            context, source = result, "keyword"
     except Exception as exc:  # 元信息检索失败不应阻断主流程
-        context = [doc.to_context() for doc in meta_store.load_docs()[:6]]
+        context = [doc.to_context() for doc in meta_store.load_docs()]
         source = f"yaml_fallback:{exc}"
     return {
         "meta_context": context,
@@ -343,17 +467,74 @@ WHERE {date_filter}
 """
 
 
-def _fallback_sql(question: str) -> tuple[str, str]:
-    """未配置 LLM 或调用失败时的确定性模板，保证主链路可演示。"""
-    start, end = _resolve_range(question)
+CHANNELS = (("抖音", "douyin"), ("快手", "kuaishou"), ("小红书", "xiaohongshu"))
+
+_RANKING_METRICS = (
+    ("线索成本", "cpl"),
+    ("cpl", "cpl"),
+    ("点击率", "ctr"),
+    ("ctr", "ctr"),
+    ("转化率", "cvr"),
+    ("cvr", "cvr"),
+    ("投产比", "roi"),
+    ("roi", "roi"),
+    ("千次曝光成本", "cpm"),
+    ("cpm", "cpm"),
+    ("消耗", "cost"),
+    ("花费", "cost"),
+    ("线索", "leads"),
+    ("点击", "click"),
+    ("曝光", "impression"),
+)
+
+
+def _apply_ranking(sql: str, question: str) -> str:
+    """最高/最低/排名类问题收紧为 ORDER BY + LIMIT，避免返回全量表。"""
+    if "ORDER BY" not in sql.upper():
+        return sql
+    if not any(word in question for word in ("最高", "最低", "最多", "最少", "排名")):
+        return sql
+
+    column = "cost"
+    for word, metric in _RANKING_METRICS:
+        if word in question:
+            column = metric
+            break
+    direction = "ASC" if any(word in question for word in ("最低", "最少")) else "DESC"
+    limit = 10 if "排名" in question else 1
+    ranked = re.sub(
+        r"ORDER BY\s+cost\s+DESC",
+        f"ORDER BY {column} {direction}",
+        sql,
+        count=1,
+        flags=re.I,
+    )
+    return ranked.rstrip() + f"\nLIMIT {limit}\n"
+
+
+def _fallback_sql(question: str, original_question: str | None = None) -> tuple[str, str]:
+    """未配置 LLM 或调用失败时的确定性模板，保证主链路可演示。
+
+    兜底原则：模板覆盖不了的问题形态（如多对象对比）宁可显式告知能力边界，
+    也不输出形状错误的答案。时间解析只使用本轮原句。
+    """
+    parse_text = original_question or question
+    start, end, _ = _resolve_range_detail(parse_text)
     date_filter = to_sql_filter(start, end)
+
+    # 两个及以上渠道同时出现时，模板无法给出对比结论（只判本轮原句，
+    # 避免上一轮渠道与追问渠道被误判成“对比”）
+    present_channels = [name for name, _code in CHANNELS if name in parse_text]
+    if len(present_channels) >= 2:
+        return (
+            "",
+            "该问题需要对比多个对象（渠道/计划），当前模板兜底无法给出对比结论，"
+            "请配置 LLM 后使用。",
+        )
+
     channel_matches = [
         (question.rfind(channel_name), channel_code)
-        for channel_name, channel_code in (
-            ("抖音", "douyin"),
-            ("快手", "kuaishou"),
-            ("小红书", "xiaohongshu"),
-        )
+        for channel_name, channel_code in CHANNELS
         if channel_name in question
     ]
     if channel_matches:
@@ -361,36 +542,55 @@ def _fallback_sql(question: str) -> tuple[str, str]:
         date_filter += f" AND p.channel = '{channel_code}'"
 
     reason = f"按计划聚合（{start.isoformat()} ~ {end.isoformat()}）"
+    threshold_clauses = _threshold_clauses(_extract_user_thresholds(parse_text))
 
     # 异常问句里的“有没有线索成本异常”会误含“没有线索”，不能走零线索筛选
     zero_leads_query = (
-        _anomaly_requirements(question) is None
+        _anomaly_requirements(parse_text) is None
         and any(keyword in question for keyword in ("零线索", "没有线索", "无线索"))
     )
     if zero_leads_query:
-        sql = _PLAN_SQL.format(date_filter=date_filter).replace(
-            "ORDER BY cost DESC", "HAVING SUM(s.leads) = 0\nORDER BY cost DESC"
+        sql = _with_having(
+            _PLAN_SQL.format(date_filter=date_filter),
+            ["SUM(s.leads) = 0", *threshold_clauses],
         )
-        return sql, "筛选零线索计划，" + reason
+        return _apply_ranking(sql, question), "筛选零线索计划，" + reason
     if any(keyword in question for keyword in ("总消耗", "总成本", "总计", "一共")):
-        return _TOTAL_SQL.format(date_filter=date_filter), "汇总总计，" + reason
+        return _with_having(
+            _TOTAL_SQL.format(date_filter=date_filter), threshold_clauses
+        ), "汇总总计，" + reason
     if any(keyword in question for keyword in ("创意", "素材", "视频")):
-        return _CREATIVE_SQL.format(date_filter=date_filter), "按创意聚合，" + reason
+        return _apply_ranking(
+            _with_having(
+                _CREATIVE_SQL.format(date_filter=date_filter), threshold_clauses
+            ),
+            question,
+        ), "按创意聚合，" + reason
     if "渠道" in question:
-        return _CHANNEL_SQL.format(date_filter=date_filter), "按渠道聚合，" + reason
-    return _PLAN_SQL.format(date_filter=date_filter), reason
+        return _apply_ranking(
+            _with_having(
+                _CHANNEL_SQL.format(date_filter=date_filter), threshold_clauses
+            ),
+            question,
+        ), "按渠道聚合，" + reason
+    return _apply_ranking(
+        _with_having(_PLAN_SQL.format(date_filter=date_filter), threshold_clauses),
+        question,
+    ), reason
 
 
 def gen_sql_node(state: AgentState) -> dict:
     started = time.perf_counter()
     question = state.get("question", "")
+    original = _current_question(state)
     validate_msg = state.get("validate_msg", "")
+    start, end, time_matched = _resolve_range_detail(original)
+    user_thresholds = _extract_user_thresholds(original)
 
     if llm_client.available:
         metrics_yaml = yaml.safe_dump(
             meta_store.load_metrics_config(), allow_unicode=True, sort_keys=False
         )
-        start, end = _resolve_range(question)
         date_range = f"{start.isoformat()} 至 {end.isoformat()}（{to_sql_filter(start, end)}）"
         try:
             raw = llm_client.chat(
@@ -414,6 +614,8 @@ def gen_sql_node(state: AgentState) -> dict:
                     "sql": sql,
                     "validate_msg": "",
                     "exec_error": False,
+                    "time_matched": time_matched,
+                    "user_thresholds": user_thresholds,
                     "trace": _append_trace(
                         state,
                         "gen_sql",
@@ -421,6 +623,7 @@ def gen_sql_node(state: AgentState) -> dict:
                         str(payload.get("reason", ""))[:80],
                         source="llm",
                         tokens=_usage(),
+                        time_matched=time_matched,
                     ),
                 }
         except Exception as exc:
@@ -428,12 +631,31 @@ def gen_sql_node(state: AgentState) -> dict:
     else:
         fallback_reason = "未配置 LLM，使用模板"
 
-    sql, reason = _fallback_sql(question)
+    sql, reason = _fallback_sql(question, original)
+    if not sql:
+        return {
+            "sql": "",
+            "boundary_message": reason,
+            "time_matched": time_matched,
+            "trace": _append_trace(
+                state, "gen_sql", started, "能力边界：" + reason, source="template"
+            ),
+        }
     return {
         "sql": sql,
         "validate_msg": "",
         "exec_error": False,
-        "trace": _append_trace(state, "gen_sql", started, reason, source="template", note=fallback_reason),
+        "time_matched": time_matched,
+        "user_thresholds": user_thresholds,
+        "trace": _append_trace(
+            state,
+            "gen_sql",
+            started,
+            reason,
+            source="template",
+            note=fallback_reason,
+            time_matched=time_matched,
+        ),
     }
 
 
@@ -442,6 +664,13 @@ def validate_sql_node(state: AgentState) -> dict:
     started = time.perf_counter()
     sql = state.get("sql", "")
     mode = _eval_mode()
+
+    if state.get("boundary_message"):
+        return {
+            "sql_valid": False,
+            "validate_msg": state["boundary_message"],
+            "trace": _append_trace(state, "validate_sql", started, "boundary"),
+        }
 
     if mode in {"bare", "meta"}:
         # 对比实验中的“无校验”配置：仅靠只读账号与执行层行数限制
@@ -481,16 +710,21 @@ def validate_sql_node(state: AgentState) -> dict:
 def execute_sql_node(state: AgentState) -> dict:
     started = time.perf_counter()
     try:
-        columns, rows = db.execute_select(state.get("sql", ""), get_settings().sql_max_rows)
+        max_rows = get_settings().sql_max_rows
+        columns, rows = db.execute_select(state.get("sql", ""), max_rows)
         normalized_columns = [_canonical_column(column) for column in columns]
         normalized_rows = [
             {_canonical_column(key): value for key, value in row.items()} for row in rows
         ]
+        truncated = len(rows) >= max_rows
         return {
             "columns": normalized_columns,
             "rows": normalized_rows,
+            "truncated": truncated,
             "exec_error": False,
-            "trace": _append_trace(state, "execute_sql", started, f"{len(rows)} rows"),
+            "trace": _append_trace(
+                state, "execute_sql", started, f"{len(rows)} rows", truncated=truncated
+            ),
         }
     except Exception as exc:
         retry_count = int(state.get("retry_count", 0)) + 1
@@ -566,8 +800,14 @@ _ANOMALY_OBJECT_COLUMNS = {
 }
 
 
+# “高于/低于/超过 + 数字”是过滤条件，不是异常诊断意图
+_THRESHOLD_COMPARE = re.compile(r"(高于|低于|超过|大于|小于|不少于|不超过)\s*[¥￥]?\s*\d")
+
+
 def _anomaly_requirements(question: str) -> set[str] | None:
     text = question.lower()
+    if _THRESHOLD_COMPARE.search(text):
+        return None
     if not any(word in text for word in _ANOMALY_WORDS):
         return None
     metrics = {
@@ -591,7 +831,7 @@ def _period_changes(state: AgentState) -> list[dict[str, Any]]:
     if not key:
         return []
 
-    start, end = _resolve_range(state.get("question", ""))
+    start, end = _resolve_range(_current_question(state))
     if start.isoformat() not in sql or end.isoformat() not in sql:
         return []
 
@@ -673,7 +913,9 @@ def _required_dimension_groups(question: str) -> list[set[str]]:
     return groups
 
 
-def _anomaly_probe(question: str) -> tuple[list[str], list[dict], list[dict]] | None:
+def _anomaly_probe(
+    question: str, thresholds: dict[str, dict[str, Any]] | None = None
+) -> tuple[list[str], list[dict], list[dict]] | None:
     """完整链路兜底：用确定性模板重查一次，避免模型漏指标列导致异常漏报。"""
     try:
         sql, _ = _fallback_sql(question)
@@ -682,16 +924,24 @@ def _anomaly_probe(question: str) -> tuple[list[str], list[dict], list[dict]] | 
         return None
     if not rows:
         return None
-    anomalies = detect_anomalies(rows)
+    anomalies = detect_anomalies(rows, thresholds=thresholds or {})
     anomalies.extend(check_metric_consistency(rows))
     return columns, rows, anomalies
+
+
+def _row_object(row: dict[str, Any]) -> str:
+    for key in ("plan_name", "creative_title", "title", "plan_id", "channel"):
+        value = row.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return "整体"
 
 
 def check_result_node(state: AgentState) -> dict:
     started = time.perf_counter()
     rows = state.get("rows", [])
     columns = {_canonical_column(column) for column in state.get("columns", [])}
-    question = state.get("question", "")
+    question = _current_question(state)
 
     missing_dimensions = [
         group
@@ -715,31 +965,49 @@ def check_result_node(state: AgentState) -> dict:
             ),
         }
 
-    anomalies = detect_anomalies(rows)
+    thresholds = state.get("user_thresholds") or {}
+    anomalies = detect_anomalies(rows, thresholds=thresholds)
     anomalies.extend(check_metric_consistency(rows))
     requirements = _anomaly_requirements(question)
+    probe_note = ""
+    replace_result = False
+    replace_columns: list[str] = []
 
     if requirements and effective_max_retry() > 0:
         missing = requirements - columns
         hit_metric = any(item.get("metric") in requirements for item in anomalies)
         if missing or not hit_metric:
-            probe = _anomaly_probe(question)
+            probe = _anomaly_probe(question, thresholds)
             if probe:
                 probe_columns, probe_rows, probe_anomalies = probe
-                return {
-                    "columns": probe_columns,
-                    "rows": probe_rows,
-                    "anomalies": probe_anomalies,
-                    "period_changes": [],
-                    "result_ok": True,
-                    "trace": _append_trace(
-                        state,
-                        "check_result",
-                        started,
+                if not rows:
+                    # 用户结果为空时，补查结果可以直接作为结果主体
+                    rows = probe_rows
+                    columns = {_canonical_column(column) for column in probe_columns}
+                    anomalies = list(probe_anomalies)
+                    replace_result = True
+                    replace_columns = probe_columns
+                    probe_note = (
                         f"确定性补查：{len(probe_rows)} rows, "
-                        f"{len(probe_anomalies)} anomalies",
-                    ),
-                }
+                        f"{len(probe_anomalies)} anomalies"
+                    )
+                else:
+                    # 已有结果只增补异常，绝不替换用户的 rows/columns
+                    user_objects = {_row_object(row) for row in rows}
+                    existing = {
+                        (item.get("metric"), item.get("object")) for item in anomalies
+                    }
+                    added = 0
+                    for item in probe_anomalies:
+                        if item.get("object") not in user_objects:
+                            continue
+                        key = (item.get("metric"), item.get("object"))
+                        if key in existing:
+                            continue
+                        anomalies.append(item)
+                        existing.add(key)
+                        added += 1
+                    probe_note = f"确定性补查：补充异常 {added} 条（未替换用户结果）"
 
     if rows and requirements and not anomalies:
         missing = sorted(requirements - columns)
@@ -766,12 +1034,18 @@ def check_result_node(state: AgentState) -> dict:
         f"{len(rows)} rows, {len(anomalies)} anomalies, "
         f"{len(period_changes)} period changes"
     )
-    return {
+    if probe_note:
+        summary = f"{probe_note}；{summary}"
+    result = {
         "anomalies": anomalies,
         "period_changes": period_changes,
         "result_ok": True,
         "trace": _append_trace(state, "check_result", started, summary),
     }
+    if replace_result:
+        result["rows"] = rows
+        result["columns"] = replace_columns
+    return result
 
 
 # ---------------------------------------------------------------- gen_report
@@ -861,7 +1135,11 @@ def _suggestions(anomalies: list[dict]) -> list[str]:
     return suggestions
 
 
-def _template_conclusion(rows: list[dict], anomalies: list[dict]) -> str:
+def _template_conclusion(
+    rows: list[dict], anomalies: list[dict], truncated: bool = False
+) -> str:
+    # 截断时只能表述“所列 N 项合计”，不能冒充本次查询全量合计
+    scope = f"所列 {len(rows)} 项" if truncated else "本次查询"
     total_cost = sum(float(row["cost"]) for row in rows if row.get("cost") is not None)
     has_leads = any(row.get("leads") is not None for row in rows)
     total_leads = (
@@ -872,23 +1150,29 @@ def _template_conclusion(rows: list[dict], anomalies: list[dict]) -> str:
     if anomalies:
         if total_cost and total_leads is not None:
             return (
-                f"本次查询合计消耗 {total_cost:.2f} 元，获取 {total_leads:.0f} 条线索，"
+                f"{scope}合计消耗 {total_cost:.2f} 元，获取 {total_leads:.0f} 条线索，"
                 f"发现 {len(anomalies)} 项指标异常。"
             )
         if total_cost:
-            return f"本次查询合计消耗 {total_cost:.2f} 元，发现 {len(anomalies)} 项指标异常。"
+            return f"{scope}合计消耗 {total_cost:.2f} 元，发现 {len(anomalies)} 项指标异常。"
         return f"共发现 {len(anomalies)} 项指标异常，需要优先处理。"
     if total_cost:
         if total_leads is None:
-            return f"本次查询合计消耗 {total_cost:.2f} 元。"
+            return f"{scope}合计消耗 {total_cost:.2f} 元。"
         if total_leads:
             cpl = total_cost / total_leads
             return (
-                f"本次查询合计消耗 {total_cost:.2f} 元，获取 {total_leads:.0f} 条线索，"
+                f"{scope}合计消耗 {total_cost:.2f} 元，获取 {total_leads:.0f} 条线索，"
                 f"整体线索成本 {cpl:.2f} 元。"
             )
-        return f"本次查询合计消耗 {total_cost:.2f} 元，未获取线索。"
+        return f"{scope}合计消耗 {total_cost:.2f} 元，未获取线索。"
     return f"本次查询返回 {len(rows)} 行结果。"
+
+
+def _time_note(state: AgentState) -> str:
+    if state.get("time_matched", True):
+        return ""
+    return "> 未识别到明确时间范围，默认按最近 7 天统计。\n\n"
 
 
 def _period_markdown(changes: list[dict]) -> str:
@@ -930,7 +1214,7 @@ def _fallback_report(state: AgentState) -> str:
     anomalies = state.get("anomalies", [])
 
     if not rows:
-        return (
+        return _time_note(state) + _threshold_note(state) + (
             "## 结论\n未查询到符合条件的数据。\n\n"
             "## 核心数据\n_无数据_\n\n"
             "## 异常提醒\n无\n\n"
@@ -939,8 +1223,8 @@ def _fallback_report(state: AgentState) -> str:
             "- 检查计划状态是否为 running。\n"
         )
 
-    return _compose_report(
-        _template_conclusion(rows, anomalies),
+    return _time_note(state) + _threshold_note(state) + _compose_report(
+        _template_conclusion(rows, anomalies, bool(state.get("truncated", False))),
         rows,
         columns,
         anomalies,
@@ -981,7 +1265,9 @@ def gen_report_node(state: AgentState) -> dict:
             ][:3]
             if conclusion and suggestions:
                 return {
-                    "report": _compose_report(
+                    "report": _time_note(state)
+                    + _threshold_note(state)
+                    + _compose_report(
                         conclusion,
                         rows,
                         columns,
@@ -1016,6 +1302,7 @@ def trace_log_node(state: AgentState) -> dict:
     record = {
         "request_id": state.get("request_id", ""),
         "question": state.get("question", ""),
+        "original_question": state.get("original_question", ""),
         "intent": state.get("intent", ""),
         "sql": state.get("sql", ""),
         "sql_valid": state.get("sql_valid", False),
@@ -1026,6 +1313,8 @@ def trace_log_node(state: AgentState) -> dict:
         "retry_count": state.get("retry_count", 0),
         "row_count": len(state.get("rows", [])),
         "anomaly_count": len(state.get("anomalies", [])),
+        "truncated": bool(state.get("truncated", False)),
+        "time_matched": bool(state.get("time_matched", True)),
         "model": settings.llm_model,
         "latency_ms": round((time.time() - state.get("started_at", time.time())) * 1000, 2),
         "report": state.get("report", ""),

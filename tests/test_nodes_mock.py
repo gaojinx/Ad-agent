@@ -1,6 +1,6 @@
 import json
 import time
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -325,3 +325,163 @@ def test_multiturn_followup(monkeypatch):
     assert first["intent"] == "in_scope"
     assert second["intent"] == "in_scope"
     assert "kuaishou" in second["sql"]
+
+
+def test_followup_uses_current_turn_time(monkeypatch):
+    from app.core import session
+
+    session.clear()
+    monkeypatch.setattr(
+        nodes.db, "execute_select", lambda sql, max_rows=None: ([], [])
+    )
+
+    run_agent("最近7天抖音的消耗", session_id="mt-2")
+    second = run_agent("那最近30天呢", session_id="mt-2")
+
+    expected_start = (date.today() - timedelta(days=29)).isoformat()
+    assert expected_start in second["sql"]
+    # 追问未带渠道，沿用上一轮宾语
+    assert "douyin" in second["sql"]
+
+
+def test_threshold_filter_not_treated_as_anomaly():
+    assert nodes._anomaly_requirements("上周消耗高于 5000 的计划") is None
+    assert nodes._anomaly_requirements("上周消耗低于 100 的计划") is None
+    assert nodes._anomaly_requirements("上周有没有消耗异常的计划") is not None
+
+    state = {
+        "question": "上周消耗高于 5000 的计划",
+        "original_question": "上周消耗高于 5000 的计划",
+        "rows": [{"plan_name": "抖音-01", "cost": 6000.0}],
+        "columns": ["plan_name", "cost"],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    assert result["result_ok"] is True
+    assert "rows" not in result
+
+
+def test_anomaly_probe_merges_anomalies_only(monkeypatch):
+    monkeypatch.setattr(
+        nodes, "_period_changes", lambda state: [{"metric": "cost"}]
+    )
+    monkeypatch.setattr(
+        nodes.db,
+        "execute_select",
+        lambda sql, max_rows=None: (
+            ["plan_id", "plan_name", "cost", "leads", "cpl"],
+            [
+                {
+                    "plan_id": 1003,
+                    "plan_name": "抖音-线索-03",
+                    "cost": 150.0,
+                    "leads": 1,
+                    "cpl": 150.0,
+                }
+            ],
+        ),
+    )
+    user_rows = [{"plan_name": "抖音-线索-03", "cost": 150.0}]
+    state = {
+        "question": "昨天有没有线索成本异常的计划",
+        "original_question": "昨天有没有线索成本异常的计划",
+        "rows": user_rows,
+        "columns": ["plan_name", "cost"],
+        "anomalies": [],
+        "retry_count": 0,
+        "trace": [],
+    }
+    result = nodes.check_result_node(state)
+    # 不返回 rows/columns，保留用户结果
+    assert "rows" not in result
+    assert any(item["metric"] == "cpl" for item in result["anomalies"])
+    assert result["period_changes"] == [{"metric": "cost"}]
+
+
+def test_process_description_is_in_scope():
+    questions = (
+        "素材更新后点击率有变化吗",
+        "预算修改后消耗有没有下降",
+        "每个 token 的成本是多少",
+        "上周删掉低效素材之后转化率有没有提升",
+    )
+    for question in questions:
+        assert nodes.intent_node({"question": question, "trace": []})["intent"] == (
+            "in_scope"
+        ), question
+
+
+def test_extract_user_thresholds_prefers_longest_alias():
+    assert nodes._extract_user_thresholds("CPL 超过 200 的计划")["cpl"] == {
+        "op": "gt",
+        "value": 200.0,
+    }
+    thresholds = nodes._extract_user_thresholds("线索成本超过 200 的计划")
+    assert thresholds == {"cpl": {"op": "gt", "value": 200.0}}
+    assert nodes._extract_user_thresholds("CTR 低于 2% 的计划")["ctr"] == {
+        "op": "lt",
+        "value": 0.02,
+    }
+
+
+def test_fallback_applies_user_threshold_having():
+    sql, _ = nodes._fallback_sql("线索成本超过 200 的计划", "线索成本超过 200 的计划")
+    assert "HAVING" in sql
+    assert "200.0" in sql
+    assert "SUM(s.cost) / NULLIF(SUM(s.leads), 0) > 200.0" in sql
+
+
+def test_fallback_ranking_limits_one_row():
+    sql, _ = nodes._fallback_sql("哪个计划昨天消耗最高", "哪个计划昨天消耗最高")
+    assert "ORDER BY cost DESC" in sql
+    assert "LIMIT 1" in sql
+
+
+def test_fallback_comparison_returns_guidance():
+    sql, reason = nodes._fallback_sql(
+        "抖音和快手哪个渠道的线索成本更低", "抖音和快手哪个渠道的线索成本更低"
+    )
+    assert sql == ""
+    assert "对比" in reason
+
+
+def test_public_response_contract(monkeypatch):
+    from app.core.graph import _public_anomalies, public_response
+
+    rows = [
+        {
+            "plan_name": "抖音-线索-01",
+            "channel": "douyin",
+            "cost": 1500.0,
+            "leads": 10,
+            "cpl": 150.0,
+        }
+    ]
+    columns = list(rows[0])
+    monkeypatch.setattr(
+        nodes.db, "execute_select", lambda sql, max_rows=None: (columns, rows)
+    )
+
+    payload = public_response(run_agent("上周各计划消耗和线索成本"))
+
+    for key in (
+        "validate_msg",
+        "row_count",
+        "truncated",
+        "model",
+        "created_at",
+        "column_meta",
+        "trace",
+    ):
+        assert key in payload
+    assert payload["row_count"] == len(payload["rows"]) == 1
+    assert payload["column_meta"]
+    assert all(item["label"] for item in payload["column_meta"])
+    assert all("status" in item and "duration_ms" in item for item in payload["trace"])
+    aliased = _public_anomalies(
+        [{"metric": "cpl", "metric_name": "线索成本", "deviation": 2.5}]
+    )[0]
+    assert aliased["metric_label"] == "线索成本"
+    assert aliased["ratio"] == 2.5

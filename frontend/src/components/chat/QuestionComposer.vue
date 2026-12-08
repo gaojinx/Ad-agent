@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-import { Close, Document, Paperclip, Picture, Top } from '@element-plus/icons-vue'
+import { Close, Document, Loading, Paperclip, Picture, Top } from '@element-plus/icons-vue'
 
 import { ElMessage } from 'element-plus'
 
@@ -69,6 +69,7 @@ function addFiles(files: Iterable<File>): void {
       mime: file.type || `application/${extOf(file.name)}`,
       kind,
       preview_url: kind === 'image' ? URL.createObjectURL(file) : undefined,
+      file,
     })
   }
 }
@@ -154,20 +155,29 @@ function onKeydown(event: KeyboardEvent): void {
     />
 
     <div class="composer-toolbar">
-      <el-button text class="attach-btn" title="添加图片或文档" @click="pickFiles">
-        <el-icon :size="16"><Paperclip /></el-icon>
-      </el-button>
-      <span class="composer-hint">图片 / PDF / Word / Excel / CSV 等 · Enter 发送，Ctrl + Enter 换行</span>
-      <el-button
-        type="primary"
-        class="composer-send"
-        :disabled="!canSubmit"
-        :loading="loading"
-        title="发送"
-        @click="submit"
+      <el-tooltip
+        content="支持图片 / PDF / Word / Excel / CSV / TXT / MD / JSON，单个 10MB 内"
+        placement="top"
+        :show-after="150"
+        :hide-after="0"
       >
-        <el-icon v-if="!loading" :size="18"><Top /></el-icon>
-      </el-button>
+        <el-button text class="attach-btn" aria-label="添加图片或文档" @click="pickFiles">
+          <el-icon :size="16"><Paperclip /></el-icon>
+        </el-button>
+      </el-tooltip>
+      <span class="composer-hint">Enter 发送 · Ctrl + Enter 换行</span>
+      <el-tooltip content="发送" placement="top" :show-after="150" :hide-after="0">
+        <button
+          class="send-btn"
+          :class="{ busy: loading }"
+          :disabled="!canSubmit"
+          aria-label="发送"
+          @click="submit"
+        >
+          <el-icon v-if="loading" :size="17" class="is-loading"><Loading /></el-icon>
+          <el-icon v-else :size="18"><Top /></el-icon>
+        </button>
+      </el-tooltip>
     </div>
 
     <input

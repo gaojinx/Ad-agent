@@ -4,21 +4,14 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import {
-  createTask,
-  deleteTask,
   getSettings,
-  getTasks,
-  runTask,
   testSettings,
   updateSettings,
-  updateTask,
   usingMock,
 } from '@/api'
 import { ApiError, setSettingsToken } from '@/api/http'
 import type {
   ModelProfile,
-  ScheduledTask,
-  ScheduledTaskPayload,
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
@@ -39,22 +32,6 @@ const form = reactive({
   mysql_host: '',
   mysql_port: 3306,
   mysql_db: '',
-})
-
-const tasks = ref<ScheduledTask[]>([])
-const tasksLoading = ref(false)
-const taskSaving = ref(false)
-const runningTaskId = ref('')
-const reportVisible = ref(false)
-const reportTitle = ref('')
-const reportText = ref('')
-
-const taskDraft = reactive<ScheduledTaskPayload>({
-  name: '每日投放日报',
-  question: '生成昨日投放日报',
-  frequency: 'daily',
-  time: '09:00',
-  enabled: true,
 })
 
 const sourceLabel = computed(() =>
@@ -88,7 +65,6 @@ async function load(): Promise<void> {
   loading.value = true
   try {
     applySettings(await getSettings())
-    await loadTasks()
   } catch (error) {
     if (await handleAuthError(error)) {
       loading.value = false
@@ -98,18 +74,6 @@ async function load(): Promise<void> {
     ElMessage.error(error instanceof Error ? error.message : '设置加载失败')
   } finally {
     loading.value = false
-  }
-}
-
-async function loadTasks(): Promise<void> {
-  tasksLoading.value = true
-  try {
-    const result = await getTasks()
-    tasks.value = result.items
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '定时任务加载失败')
-  } finally {
-    tasksLoading.value = false
   }
 }
 
@@ -251,117 +215,6 @@ async function removeModel(index: number): Promise<void> {
   if (activeModel.value === removed?.name) activeModel.value = models.value[0]?.name || ''
 }
 
-function validateTask(payload: ScheduledTaskPayload): string | null {
-  if (!payload.name.trim()) return '任务名称不能为空'
-  if (!payload.question.trim()) return '任务问题不能为空'
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(payload.time)) return '执行时间格式应为 HH:MM'
-  return null
-}
-
-function taskPayload(payload: ScheduledTask): ScheduledTaskPayload {
-  return {
-    name: payload.name,
-    question: payload.question,
-    frequency: payload.frequency,
-    time: payload.time,
-    enabled: payload.enabled,
-  }
-}
-
-async function addTask(): Promise<void> {
-  const message = validateTask(taskDraft)
-  if (message) {
-    ElMessage.warning(message)
-    return
-  }
-  taskSaving.value = true
-  try {
-    const created = await createTask({ ...taskDraft })
-    tasks.value = [created, ...tasks.value]
-    taskDraft.name = '每日投放日报'
-    taskDraft.question = '生成昨日投放日报'
-    taskDraft.frequency = 'daily'
-    taskDraft.time = '09:00'
-    taskDraft.enabled = true
-    ElMessage.success('定时任务已创建')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '创建任务失败')
-  } finally {
-    taskSaving.value = false
-  }
-}
-
-function replaceTask(task: ScheduledTask): void {
-  const index = tasks.value.findIndex((item) => item.id === task.id)
-  if (index >= 0) tasks.value[index] = task
-}
-
-async function saveTask(task: ScheduledTask): Promise<void> {
-  const message = validateTask(taskPayload(task))
-  if (message) {
-    ElMessage.warning(message)
-    return
-  }
-  try {
-    replaceTask(await updateTask(task.id, taskPayload(task)))
-    ElMessage.success('任务已保存')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '保存任务失败')
-  }
-}
-
-async function toggleTask(task: ScheduledTask): Promise<void> {
-  try {
-    replaceTask(await updateTask(task.id, { ...taskPayload(task), enabled: !task.enabled }))
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '切换任务状态失败')
-  }
-}
-
-async function removeTask(task: ScheduledTask): Promise<void> {
-  try {
-    await ElMessageBox.confirm(`确定删除定时任务「${task.name}」吗？`, '删除任务', {
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-  } catch {
-    return
-  }
-  try {
-    await deleteTask(task.id)
-    tasks.value = tasks.value.filter((item) => item.id !== task.id)
-    ElMessage.success('任务已删除')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '删除任务失败')
-  }
-}
-
-async function runTaskNow(task: ScheduledTask): Promise<void> {
-  runningTaskId.value = task.id
-  try {
-    const updated = await runTask(task.id)
-    replaceTask(updated)
-    if (updated.last_status === 'success') {
-      reportTitle.value = task.name
-      reportText.value = updated.last_report || '任务已完成，但未返回报告内容。'
-      reportVisible.value = true
-      ElMessage.success('任务执行完成')
-    } else {
-      ElMessage.error(updated.last_error || '任务执行失败')
-    }
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '执行任务失败')
-  } finally {
-    runningTaskId.value = ''
-  }
-}
-
-function formatTime(value: string): string {
-  if (!value) return '-'
-  return value.replace('T', ' ').slice(0, 16)
-}
-
 onMounted(() => {
   void load()
 })
@@ -373,7 +226,7 @@ onMounted(() => {
       <header class="settings-head">
         <div>
           <h1>设置</h1>
-          <p>配置多个模型、查询约束与定时任务，保存后对新请求生效。</p>
+          <p>配置模型接入与查询约束，保存后对新请求生效。</p>
         </div>
         <el-tag size="small" effect="plain">{{ sourceLabel }}</el-tag>
       </header>
@@ -512,87 +365,7 @@ onMounted(() => {
           <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
         </div>
       </el-form>
-
-      <section class="settings-card task-card" v-loading="tasksLoading">
-        <div class="settings-card-head">
-          <h2>定时任务</h2>
-          <span class="muted">按天或工作日自动生成投放日报</span>
-          <el-button size="small" class="head-action" :loading="tasksLoading" @click="loadTasks">
-            刷新
-          </el-button>
-        </div>
-
-        <div class="task-create">
-          <el-input v-model="taskDraft.name" placeholder="任务名称" class="task-name" />
-          <el-input v-model="taskDraft.question" placeholder="执行的问题，如：生成昨日投放日报" />
-          <el-select v-model="taskDraft.frequency" class="task-frequency">
-            <el-option label="每天" value="daily" />
-            <el-option label="工作日" value="weekdays" />
-          </el-select>
-          <el-time-picker
-            v-model="taskDraft.time"
-            format="HH:mm"
-            value-format="HH:mm"
-            placeholder="09:00"
-            class="task-time"
-          />
-          <el-switch v-model="taskDraft.enabled" active-text="启用" />
-          <el-button type="primary" :loading="taskSaving" @click="addTask">新增任务</el-button>
-        </div>
-
-        <ul v-if="tasks.length" class="task-list">
-          <li v-for="task in tasks" :key="task.id" class="task-item">
-            <div class="task-item-head">
-              <el-input v-model="task.name" class="task-name" />
-              <el-switch
-                :model-value="task.enabled"
-                active-text="启用"
-                @change="toggleTask(task)"
-              />
-              <el-button text type="primary" :loading="runningTaskId === task.id" @click="runTaskNow(task)">
-                立即执行
-              </el-button>
-              <el-button text @click="saveTask(task)">保存</el-button>
-              <el-button text type="danger" @click="removeTask(task)">删除</el-button>
-            </div>
-            <div class="task-item-body">
-              <el-input v-model="task.question" placeholder="执行的问题" />
-              <el-select v-model="task.frequency" class="task-frequency">
-                <el-option label="每天" value="daily" />
-                <el-option label="工作日" value="weekdays" />
-              </el-select>
-              <el-time-picker
-                v-model="task.time"
-                format="HH:mm"
-                value-format="HH:mm"
-                class="task-time"
-              />
-            </div>
-            <div class="task-item-meta">
-              <span>下次执行：{{ formatTime(task.next_run_at) }}</span>
-              <span>上次执行：{{ formatTime(task.last_run_at) }}</span>
-              <span v-if="task.last_status" :class="['task-status', task.last_status]">
-                {{ task.last_status === 'success' ? '成功' : task.last_status === 'failed' ? '失败' : task.last_status }}
-              </span>
-              <el-link
-                v-if="task.last_report"
-                type="primary"
-                :underline="false"
-                @click="reportTitle = task.name; reportText = task.last_report; reportVisible = true"
-              >
-                查看上次报告
-              </el-link>
-            </div>
-            <p v-if="task.last_error" class="task-error">{{ task.last_error }}</p>
-          </li>
-        </ul>
-        <p v-else class="task-empty">暂无定时任务，可在上方创建。</p>
-      </section>
     </div>
-
-    <el-dialog v-model="reportVisible" :title="reportTitle" width="680px">
-      <pre class="report-pre">{{ reportText }}</pre>
-    </el-dialog>
   </div>
 </template>
 

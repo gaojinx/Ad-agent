@@ -1,9 +1,9 @@
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
 
 import * as realApi from './chat'
+import type { ChatStreamHandlers } from './chat'
 import { ApiError } from './http'
 import type {
-  AttachmentMeta,
   ChannelStat,
   ChatRequest,
   ChatResponse,
@@ -13,12 +13,14 @@ import type {
   HealthResponse,
   KpiItem,
   ModelProfile,
+  ParsedAttachment,
   PlanStat,
   ScheduledTask,
   ScheduledTaskPayload,
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
+  StreamNodeEvent,
   TaskListResponse,
   TrendPoint,
 } from './types'
@@ -147,33 +149,33 @@ const PLAN_COLUMN_META = [
 ]
 
 const PLAN_ROWS: Record<string, unknown>[] = [
-  { plan_name: '抖音-品牌A', channel: 'douyin', cost: 38620.5, leads: 312, cpl: 123.78, ctr: 0.0212, roi: 1.86 },
-  { plan_name: '抖音-本地生活', channel: 'douyin', cost: 24510.0, leads: 40, cpl: 612.3, ctr: 0.0098, roi: 0.72 },
-  { plan_name: '快手-招商加盟', channel: 'kuaishou', cost: 22180.4, leads: 268, cpl: 82.76, ctr: 0.0186, roi: 2.14 },
-  { plan_name: '小红书-美妆种草', channel: 'xiaohongshu', cost: 19860.0, leads: 154, cpl: 128.96, ctr: 0.0245, roi: 1.65 },
-  { plan_name: '快手-电商引流', channel: 'kuaishou', cost: 15840.2, leads: 96, cpl: 165.0, ctr: 0.0121, roi: 0.94 },
+  { plan_name: '抖音-线索-03', channel: 'douyin', cost: 1816651.03, leads: 4699, cpl: 386.6, ctr: 0.0246, roi: 0.42 },
+  { plan_name: '抖音-线索-01', channel: 'douyin', cost: 465788.67, leads: 5891, cpl: 79.07, ctr: 0.025, roi: 2.05 },
+  { plan_name: '小红书-线索-11', channel: 'xiaohongshu', cost: 465009.97, leads: 4868, cpl: 95.52, ctr: 0.0223, roi: 0.53 },
+  { plan_name: '抖音-线索-04', channel: 'douyin', cost: 456148.42, leads: 5855, cpl: 77.91, ctr: 0.0248, roi: 1.97 },
+  { plan_name: '小红书-线索-10', channel: 'xiaohongshu', cost: 448214.61, leads: 4590, cpl: 97.65, ctr: 0.0227, roi: 1.62 },
 ]
 
 const REPORT_MARKDOWN = `## 结论
-上周总消耗 **12.10 万元**，整体线索成本 142.6 元；「抖音-本地生活」CPL 高达 612.3 元，偏离阈值 5.1 倍，需要优先处理。
+上周总消耗 **500.81 万元**，整体线索成本 118.86 元；「抖音-线索-03」CPL 高达 386.6 元，偏离阈值 3.2 倍，需要优先处理。
 
 ## 核心数据
 | 计划 | 渠道 | 消耗（元） | 线索 | CPL（元） |
 | --- | --- | ---: | ---: | ---: |
-| 抖音-品牌A | douyin | 38,620.50 | 312 | 123.78 |
-| 抖音-本地生活 | douyin | 24,510.00 | 40 | 612.30 |
-| 快手-招商加盟 | kuaishou | 22,180.40 | 268 | 82.76 |
-| 小红书-美妆种草 | xiaohongshu | 19,860.00 | 154 | 128.96 |
-| 快手-电商引流 | kuaishou | 15,840.20 | 96 | 165.00 |
+| 抖音-线索-03 | douyin | 1,816,651.03 | 4,699 | 386.60 |
+| 抖音-线索-01 | douyin | 465,788.67 | 5,891 | 79.07 |
+| 小红书-线索-11 | xiaohongshu | 465,009.97 | 4,868 | 95.52 |
+| 抖音-线索-04 | douyin | 456,148.42 | 5,855 | 77.91 |
+| 小红书-线索-10 | xiaohongshu | 448,214.61 | 4,590 | 97.65 |
 
 ## 异常提醒
 | 指标 | 对象 | 当前值 | 阈值 | 偏离倍数 |
 | --- | --- | ---: | ---: | ---: |
-| 线索成本 | 抖音-本地生活 | 612.30 | 120 | 5.1x |
+| 线索成本 | 抖音-线索-03 | 386.60 | 120 | 3.2x |
 
 ## 建议
-1. 暂停「抖音-本地生活」中 CPL 超过 300 元的创意，保留 1~2 条继续观察 24 小时。
-2. 将该计划预算的 30% 迁移到 CPL 更低的「快手-招商加盟」。
+1. 暂停「抖音-线索-03」中 CPL 超过 300 元的创意，保留 1~2 条继续观察 24 小时。
+2. 将该计划预算的 30% 迁移到 CPL 更低的「抖音-线索-01」。
 3. 复核落地页与线索表单，确认是否存在无效线索导致 CPL 被动抬高。
 `
 
@@ -201,13 +203,12 @@ function baseResponse(question: string): ChatResponse {
   }
 }
 
-function attachmentNote(attachments?: AttachmentMeta[]): string {
-  if (!attachments?.length) return ''
-  const names = attachments.map((item) => item.name).join('、')
-  return `> 已收到附件：${names}（当前为演示模式，不会解析附件内容；接入后端后可提取文档数据或识别图片）\n\n`
+function attachmentNote(count: number): string {
+  if (!count) return ''
+  return `> 已收到 ${count} 个附件（当前为演示模式，不会解析附件内容；接入后端后可提取文档数据或识别图片）\n\n`
 }
 
-function mockInScope(question: string, attachments?: AttachmentMeta[]): ChatResponse {
+function mockInScope(question: string, attachmentCount = 0): ChatResponse {
   const response = baseResponse(question)
   return {
     ...response,
@@ -234,15 +235,15 @@ LIMIT 500`,
       {
         metric: 'cpl',
         metric_label: '线索成本',
-        object: '抖音-本地生活',
-        value: 612.3,
+        object: '抖音-线索-03',
+        value: 386.6,
         threshold: 120,
         level: 'high',
-        ratio: 5.1,
+        ratio: 3.2,
         date: '2026-12-03',
       },
     ],
-    report: attachmentNote(attachments) + REPORT_MARKDOWN,
+    report: attachmentNote(attachmentCount) + REPORT_MARKDOWN,
     trace: [
       { node: 'intent', status: 'success', duration_ms: 320, summary: '判定为投放数据查询' },
       { node: 'retrieve_meta', status: 'success', duration_ms: 180, summary: '命中 ad_stat / ad_plan / cpl 口径' },
@@ -323,7 +324,7 @@ async function mockPostChat(payload: ChatRequest): Promise<ChatResponse> {
   // 模拟真实 Agent 的多步执行耗时，也让"消息列队"可被真实触发
   await delay(2600)
   const question = payload.question
-  const attachments = payload.attachments
+  const attachmentIds = payload.attachment_ids ?? []
   if (/error|500|报错|错误/i.test(question)) {
     throw new ApiError('模型服务暂时不可用，请稍后重试', 'INTERNAL_ERROR', 500)
   }
@@ -333,10 +334,52 @@ async function mockPostChat(payload: ChatRequest): Promise<ChatResponse> {
   if (/天气|股票|写诗|翻译|新闻/i.test(question)) {
     return mockOutOfScope(question)
   }
-  if (/没有数据|空结果|不存在/.test(question) && !attachments?.length) {
+  if (/没有数据|空结果|不存在/.test(question) && !attachmentIds.length) {
     return mockEmpty(question)
   }
-  return mockInScope(question, attachments)
+  return mockInScope(question, attachmentIds.length)
+}
+
+const MOCK_NODES = [
+  'intent',
+  'retrieve_meta',
+  'gen_sql',
+  'validate_sql',
+  'execute_sql',
+  'check_result',
+  'gen_report',
+  'trace_log',
+]
+
+async function mockPostChatStream(
+  payload: ChatRequest,
+  handlers: ChatStreamHandlers = {},
+): Promise<ChatResponse> {
+  for (const node of MOCK_NODES) {
+    await delay(140)
+    const event: StreamNodeEvent = {
+      type: 'node',
+      node,
+      status: 'success',
+      duration_ms: 140,
+      summary: 'mock',
+      sql: '',
+      row_count: 0,
+      anomaly_count: 0,
+    }
+    handlers.onNode?.(event)
+  }
+  return mockPostChat(payload)
+}
+
+async function mockParseFile(file: File): Promise<ParsedAttachment> {
+  await delay(300)
+  return {
+    file_id: `mock_${file.name}_${file.size}`,
+    filename: file.name,
+    kind: file.type.startsWith('image/') ? 'image' : 'table',
+    row_count: 0,
+  }
 }
 
 async function mockGetHealth(): Promise<HealthResponse> {
@@ -745,6 +788,8 @@ async function mockRunTask(id: string): Promise<ScheduledTask> {
 }
 
 export const postChat = useMock ? mockPostChat : realApi.postChat
+export const postChatStream = useMock ? mockPostChatStream : realApi.postChatStream
+export const parseFile = useMock ? mockParseFile : realApi.parseFile
 export const getHealth = useMock ? mockGetHealth : realApi.getHealth
 export const getExamples = useMock ? mockGetExamples : realApi.getExamples
 export const getSettings = useMock ? mockGetSettings : realApi.getSettings

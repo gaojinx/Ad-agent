@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 _TTL_SECONDS = 3600
 _MAX_TURNS = 5
@@ -20,7 +21,7 @@ _METRIC_HINTS = (
     "roi", "cpl", "ctr", "cvr", "cpm", "日报", "异常", "预算", "素材", "创意",
 )
 
-_store: dict[str, tuple[float, list[dict[str, str]]]] = {}
+_store: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _lock = threading.Lock()
 
 
@@ -32,7 +33,7 @@ def _cleanup(now: float) -> None:
         _store.pop(next(iter(_store)))
 
 
-def get_history(session_id: str | None) -> list[dict[str, str]]:
+def get_history(session_id: str | None) -> list[dict[str, Any]]:
     if not session_id:
         return []
     with _lock:
@@ -47,13 +48,24 @@ def get_history(session_id: str | None) -> list[dict[str, str]]:
         return list(turns)
 
 
-def append_turn(session_id: str | None, question: str, sql: str = "") -> None:
+def append_turn(
+    session_id: str | None,
+    question: str,
+    sql: str = "",
+    columns: list[str] | None = None,
+) -> None:
     if not session_id:
         return
     with _lock:
         now = time.time()
         _, turns = _store.get(session_id, (now, []))
-        turns = [*turns, {"question": question, "sql": sql}][-_MAX_TURNS:]
+        # 记录上一轮 SQL 与结果维度列，供追问改写参考
+        turn = {
+            "question": question,
+            "sql": sql,
+            "columns": [str(column) for column in (columns or [])][:20],
+        }
+        turns = [*turns, turn][-_MAX_TURNS:]
         _store[session_id] = (now, turns)
         _cleanup(now)
 

@@ -93,3 +93,48 @@ def test_alias_is_allowed():
 def test_replace_function_not_blocked():
     result = validate_sql("SELECT REPLACE(plan_name, 'a', 'b') AS x FROM ad_plan", known_columns=KNOWN)
     assert result.ok, result.message
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM ad_metric_meta",
+        "SELECT @@version, USER() FROM ad_plan",
+        "SELECT SLEEP(1) FROM ad_plan",
+        "SELECT BENCHMARK(1000000, MD5('x')) FROM ad_plan",
+        "SELECT GET_LOCK('x', 60) FROM ad_plan",
+        "SELECT * FROM information_schema.columns",
+        "SELECT * FROM other_db.ad_stat",
+        "SELECT plan_id FROM ad_stat LIMIT 500 OFFSET 999999999999",
+    ],
+)
+def test_guard_bypasses_blocked(sql):
+    result = validate_sql(sql, known_columns=KNOWN)
+    assert not result.ok, f"应当拦截：{sql}"
+
+
+def test_literal_dangerous_words_allowed():
+    for sql in (
+        "SELECT plan_name FROM ad_plan WHERE plan_name LIKE '%delete from%'",
+        "SELECT plan_name FROM ad_plan WHERE plan_name LIKE '%create table%'",
+    ):
+        result = validate_sql(sql, known_columns=KNOWN)
+        assert result.ok, result.message
+
+
+def test_literal_comment_chars_preserved():
+    result = validate_sql(
+        "SELECT plan_name FROM ad_plan WHERE plan_name = 'a#b'", known_columns=KNOWN
+    )
+    assert result.ok, result.message
+    assert "'a#b'" in result.sql
+    result = validate_sql(
+        "SELECT plan_name FROM ad_plan WHERE plan_name = 'x--y'", known_columns=KNOWN
+    )
+    assert result.ok, result.message
+    assert "'x--y'" in result.sql
+
+
+def test_count_star_on_sensitive_table_allowed():
+    result = validate_sql("SELECT COUNT(*) FROM ad_metric_meta", known_columns=KNOWN)
+    assert result.ok, result.message

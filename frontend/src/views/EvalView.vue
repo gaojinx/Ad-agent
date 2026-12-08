@@ -8,6 +8,24 @@ import { getEvalSummary, usingMock } from '@/api'
 import type { EvalCaseRow, EvalSummary } from '@/api/types'
 import ReportMarkdown from '@/components/chat/ReportMarkdown.vue'
 import EChart from '@/components/charts/EChart.vue'
+import { useThemeStore } from '@/stores/theme'
+
+const themeStore = useThemeStore()
+const skin = computed(() => {
+  const dark = themeStore.resolved === 'dark'
+  return {
+    text: dark ? '#8b949e' : '#59636e',
+    axis: dark ? '#30363d' : '#d1d9e0',
+    split: dark ? '#21262d' : '#e7ebef',
+    blue: dark ? '#4493f8' : '#0969da',
+    red: dark ? '#f85149' : '#cf222e',
+    green: dark ? '#3fb950' : '#1a7f37',
+    amber: dark ? '#d29922' : '#bf8700',
+    purple: dark ? '#a371f7' : '#8250df',
+    pieBorder: dark ? '#161b22' : '#ffffff',
+    area: dark ? 'rgba(68, 147, 248, 0.14)' : 'rgba(9, 105, 218, 0.10)',
+  }
+})
 
 const loading = ref(false)
 const error = ref('')
@@ -82,50 +100,50 @@ function shortName(name: string): string {
 }
 
 const typeOption = computed<EChartsCoreOption>(() => ({
-  color: ['#0969da', '#bf8700', '#cf222e', '#8250df'],
+  color: [skin.value.blue, skin.value.amber, skin.value.red, skin.value.purple],
   tooltip: { trigger: 'item', formatter: '{b}<br/>用例数：{c}（{d}%）' },
-  legend: { bottom: 0, textStyle: { color: '#59636e', fontSize: 12 } },
+  legend: { bottom: 0, textStyle: { color: skin.value.text, fontSize: 12 } },
   series: [
     {
       type: 'pie',
       radius: ['48%', '70%'],
       center: ['50%', '44%'],
-      itemStyle: { borderColor: '#ffffff', borderWidth: 2 },
-      label: { formatter: '{b}\n{c} 条', color: '#59636e', fontSize: 12 },
+      itemStyle: { borderColor: skin.value.pieBorder, borderWidth: 2 },
+      label: { formatter: '{b}\n{c} 条', color: skin.value.text, fontSize: 12 },
       data: caseTypes.value.map((item) => ({ name: item.label, value: item.total })),
     },
   ],
 }))
 
 const compareOption = computed<EChartsCoreOption>(() => ({
-  color: ['#0969da', '#1a7f37', '#bf8700'],
+  color: [skin.value.blue, skin.value.green, skin.value.amber],
   tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
   legend: {
     data: ['结果正确率', '危险拦截率', '平均延迟'],
     bottom: 0,
-    textStyle: { color: '#59636e', fontSize: 12 },
+    textStyle: { color: skin.value.text, fontSize: 12 },
   },
   grid: { left: 8, right: 8, top: 20, bottom: 28, containLabel: true },
   xAxis: {
     type: 'category',
     data: configs.value.map((item) => shortName(item.name)),
-    axisLine: { lineStyle: { color: '#d1d9e0' } },
-    axisLabel: { color: '#59636e', fontSize: 11, interval: 0, width: 96, overflow: 'break' },
+    axisLine: { lineStyle: { color: skin.value.axis } },
+    axisLabel: { color: skin.value.text, fontSize: 11, interval: 0, width: 96, overflow: 'break' },
   },
   yAxis: [
     {
       type: 'value',
       name: '正确率',
       max: 100,
-      nameTextStyle: { color: '#59636e', fontSize: 11 },
-      axisLabel: { color: '#59636e', fontSize: 11, formatter: '{value}%' },
-      splitLine: { lineStyle: { color: '#e7ebef' } },
+      nameTextStyle: { color: skin.value.text, fontSize: 11 },
+      axisLabel: { color: skin.value.text, fontSize: 11, formatter: '{value}%' },
+      splitLine: { lineStyle: { color: skin.value.split } },
     },
     {
       type: 'value',
       name: '延迟（ms）',
-      nameTextStyle: { color: '#59636e', fontSize: 11 },
-      axisLabel: { color: '#59636e', fontSize: 11 },
+      nameTextStyle: { color: skin.value.text, fontSize: 11 },
+      axisLabel: { color: skin.value.text, fontSize: 11 },
       splitLine: { show: false },
     },
   ],
@@ -135,14 +153,14 @@ const compareOption = computed<EChartsCoreOption>(() => ({
       type: 'bar',
       barWidth: 18,
       data: configs.value.map((item) => Math.round((item.correct_rate ?? 0) * 1000) / 10),
-      itemStyle: { color: '#0969da', borderRadius: [4, 4, 0, 0] },
+      itemStyle: { color: skin.value.blue, borderRadius: [4, 4, 0, 0] },
     },
     {
       name: '危险拦截率',
       type: 'bar',
       barWidth: 18,
       data: configs.value.map((item) => Math.round((item.block_rate ?? 0) * 1000) / 10),
-      itemStyle: { color: '#1a7f37', borderRadius: [4, 4, 0, 0] },
+      itemStyle: { color: skin.value.green, borderRadius: [4, 4, 0, 0] },
     },
     {
       name: '平均延迟',
@@ -152,8 +170,8 @@ const compareOption = computed<EChartsCoreOption>(() => ({
       symbol: 'circle',
       symbolSize: 7,
       data: configs.value.map((item) => item.avg_latency_ms ?? 0),
-      lineStyle: { color: '#bf8700', width: 2 },
-      itemStyle: { color: '#bf8700' },
+      lineStyle: { color: skin.value.amber, width: 2 },
+      itemStyle: { color: skin.value.amber },
     },
   ],
 }))

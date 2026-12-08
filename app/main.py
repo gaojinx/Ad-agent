@@ -199,6 +199,12 @@ def health() -> dict[str, Any]:
         and (settings.vision_base_url or settings.llm_base_url)
         and (settings.vision_api_key or settings.llm_api_key)
     )
+    security_warnings: list[str] = []
+    if not settings.api_token:
+        security_warnings.append("API_TOKEN 未配置：/chat、/files/parse 等业务接口无鉴权")
+    if not settings.settings_token:
+        security_warnings.append("SETTINGS_TOKEN 未配置：设置接口无鉴权")
+    security_warnings.append("CORS allow_origins=*：公网演示前请收紧来源")
     return {
         "status": "ok" if db_ok else "degraded",
         "version": __version__,
@@ -206,6 +212,7 @@ def health() -> dict[str, Any]:
         "llm": {"configured": settings.llm_configured, "model": settings.llm_model},
         "vision": {"configured": vision_ready, "model": settings.vision_model},
         "embedding": {"enabled": settings.embedding_enabled, "status": meta_store.embedder.status},
+        "security": {"warnings": security_warnings},
     }
 
 

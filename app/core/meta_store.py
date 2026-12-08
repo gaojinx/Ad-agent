@@ -261,8 +261,14 @@ def _keyword_score(question: str, doc: MetaDoc) -> float:
     return score
 
 
-def search_meta(question: str, top_k: int | None = None, engine=None) -> list[str]:
-    """返回格式化后的元信息上下文；DB 与 embedding 任一不可用都能工作。"""
+def search_meta(
+    question: str, top_k: int | None = None, engine=None
+) -> tuple[list[str], str]:
+    """返回 (格式化后的元信息上下文, 实际检索模式)。
+
+    表结构无条件全量注入（语料很小，Top-K 截断会让 NL2SQL 缺事实表），
+    指标文档按分数补足 top_k；DB 与 embedding 任一不可用都能工作。
+    """
     settings = get_settings()
     top_k = top_k or settings.meta_top_k
 
@@ -317,23 +323,30 @@ def search_meta(question: str, top_k: int | None = None, engine=None) -> list[st
     scores = [_keyword_score(question, doc) for doc in docs]
 
     query_vector = embedder.encode([question])
-    if query_vector and any(vector is not None for vector in vectors):
+    used_vector = bool(query_vector) and any(vector is not None for vector in vectors)
+    if used_vector:
         query = query_vector[0]
         for index, vector in enumerate(vectors):
             if vector is not None:
                 scores[index] += _cosine(query, vector) * 6.0
 
     ranked = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
-    selected = [i for i in ranked if scores[i] > 0][:top_k]
+    table_indices = [index for index, doc in enumerate(docs) if doc.meta_type == "table"]
+    metric_ranked = [
+        index for index in ranked if docs[index].meta_type == "metric" and scores[index] > 0
+    ]
+    budget = max(0, top_k - len(table_indices))
+    selected = [*table_indices, *metric_ranked[:budget]]
 
-    # 命中不足时补表结构和核心指标，避免上下文为空
+    # 指标命中不足时补核心指标，避免上下文缺少口径
     if len(selected) < top_k:
-        for index, doc in enumerate(docs):
+        for index in ranked:
             if index in selected:
                 continue
-            if doc.meta_type == "table" or doc.meta_key in CORE_METRIC_KEYS:
+            if docs[index].meta_type == "metric" and docs[index].meta_key in CORE_METRIC_KEYS:
                 selected.append(index)
             if len(selected) >= top_k:
                 break
 
-    return [docs[index].to_context() for index in selected]
+    mode = "vector+keyword" if used_vector else "keyword"
+    return [docs[index].to_context() for index in selected], mode

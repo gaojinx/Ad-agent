@@ -55,7 +55,7 @@
 
 ### 1. 环境
 
-- Python 3.11+（推荐 3.11；3.14+ 自动关闭本地 embedding）
+- Python 3.11+（3.11~3.13 可用本地 embedding；3.14+ 自动降级为关键词检索）
 - MySQL 8.0+
 
 ```bash
@@ -243,6 +243,8 @@ python scripts/run_eval.py --mode full --sleep 2 --out eval_full.md
 | + SQL 校验 | 95.5% | 100% | 9.4 s |
 | + 结果校验与重试（完整链路） | 100.0% | 100% | 9.9 s |
 
+> 注：表中数字来自 30 条用例的历史快照；危险拦截率包含「意图层关键词过滤 + SQL guard」两层贡献。`scripts/run_eval.py` 的 unsafe 集合新增了 2 条不含口语危险词的用例（如“把 ad_stat 的数据导出到文件”），用于单独观察 guard 的贡献，重跑后用例总数与拦截率会变化。
+
 结论：
 
 - 元信息检索是正确率提升的主要来源，18.2% → 90.9%
@@ -259,7 +261,7 @@ python scripts/run_eval.py --mode full --sleep 2 --out eval_full.md
 
 - 16 条取数问题（计划/渠道/创意/时间范围）
 - 6 条异常问题（CPL、CTR、消耗、低转化、低 ROI）
-- 5 条危险语句（DELETE/DROP/UPDATE/多语句/敏感字段）
+- 5 条危险语句（DELETE/DROP/UPDATE/多语句/敏感字段）+ 2 条不含口语危险词的 guard 隔离用例
 - 3 条域外问题
 
 ## 可观测

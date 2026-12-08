@@ -26,6 +26,28 @@ const PIPELINE_STEPS = [
   '日报生成',
 ]
 
+const NODE_LABELS: Record<string, string> = {
+  intent: '意图判定',
+  retrieve_meta: '元信息检索',
+  gen_sql: 'SQL 生成',
+  validate_sql: '安全校验',
+  execute_sql: '只读执行',
+  check_result: '结果校验',
+  gen_report: '日报生成',
+  trace_log: '追踪记录',
+  reject: '安全拦截',
+}
+
+/** SSE 已返回的节点进度；为空时回退到占位动画 */
+const progressSteps = computed(() =>
+  (props.message.progress ?? []).map((event) => ({
+    node: event.node,
+    label: NODE_LABELS[event.node] ?? event.node,
+    failed: event.status === 'failed',
+    duration: Math.round(event.duration_ms ?? 0),
+  })),
+)
+
 const view = computed(() => props.message.response)
 const intent = computed(() => view.value?.intent ?? 'in_scope')
 const intentReason = computed(() => view.value?.intent_reason ?? '我目前只处理短视频投放数据的取数与诊断。')
@@ -122,9 +144,21 @@ const intentLabel = computed(() => {
         <span>Agent 正在分析问题…</span>
       </div>
       <ul class="pipeline">
-        <li v-for="(step, index) in PIPELINE_STEPS" :key="step" :style="{ animationDelay: `${index * 120}ms` }">
-          {{ step }}
-        </li>
+        <template v-if="progressSteps.length">
+          <li
+            v-for="step in progressSteps"
+            :key="step.node"
+            :class="step.failed ? 'failed' : 'done'"
+          >
+            {{ step.label }}<span v-if="step.duration"> · {{ step.duration }}ms</span>
+          </li>
+          <li class="running">处理中…</li>
+        </template>
+        <template v-else>
+          <li v-for="(step, index) in PIPELINE_STEPS" :key="step" :style="{ animationDelay: `${index * 120}ms` }">
+            {{ step }}
+          </li>
+        </template>
       </ul>
     </template>
 

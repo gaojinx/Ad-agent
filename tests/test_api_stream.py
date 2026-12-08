@@ -14,3 +14,9 @@ def test_chat_stream_emits_progress_and_done():
     assert '"type": "node"' in body
     assert '"type": "done"' in body
     assert "拦截" in body
+
+
+def test_health_reports_security_warnings():
+    with TestClient(app) as client:
+        data = client.get("/health").json()
+    assert isinstance(data["security"]["warnings"], list)

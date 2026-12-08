@@ -8,6 +8,24 @@ import { getDashboardSummary, usingMock } from '@/api'
 import type { Anomaly, DashboardSummary, KpiItem } from '@/api/types'
 import AnomalyList from '@/components/chat/AnomalyList.vue'
 import EChart from '@/components/charts/EChart.vue'
+import { useThemeStore } from '@/stores/theme'
+
+const themeStore = useThemeStore()
+const skin = computed(() => {
+  const dark = themeStore.resolved === 'dark'
+  return {
+    text: dark ? '#8b949e' : '#59636e',
+    axis: dark ? '#30363d' : '#d1d9e0',
+    split: dark ? '#21262d' : '#e7ebef',
+    blue: dark ? '#4493f8' : '#0969da',
+    red: dark ? '#f85149' : '#cf222e',
+    green: dark ? '#3fb950' : '#1a7f37',
+    amber: dark ? '#d29922' : '#bf8700',
+    purple: dark ? '#a371f7' : '#8250df',
+    pieBorder: dark ? '#161b22' : '#ffffff',
+    area: dark ? 'rgba(68, 147, 248, 0.14)' : 'rgba(9, 105, 218, 0.10)',
+  }
+})
 
 const days = ref(7)
 const loading = ref(false)
@@ -72,35 +90,35 @@ function deltaClass(kpi: KpiItem): string {
 }
 
 const trendOption = computed<EChartsCoreOption>(() => ({
-  color: ['#0969da', '#cf222e'],
+  color: [skin.value.blue, skin.value.red],
   tooltip: { trigger: 'axis' },
   legend: {
     data: ['消耗', '线索成本'],
     top: 0,
     right: 0,
-    textStyle: { color: '#59636e', fontSize: 12 },
+    textStyle: { color: skin.value.text, fontSize: 12 },
   },
   grid: { left: 8, right: 8, top: 36, bottom: 4, containLabel: true },
   xAxis: {
     type: 'category',
     boundaryGap: false,
     data: trend.value.map((item) => item.date.slice(5)),
-    axisLine: { lineStyle: { color: '#d1d9e0' } },
-    axisLabel: { color: '#59636e', fontSize: 11 },
+    axisLine: { lineStyle: { color: skin.value.axis } },
+    axisLabel: { color: skin.value.text, fontSize: 11 },
   },
   yAxis: [
     {
       type: 'value',
       name: '消耗（元）',
-      nameTextStyle: { color: '#59636e', fontSize: 11 },
-      axisLabel: { color: '#59636e', fontSize: 11, formatter: (value: number) => `${Math.round(value / 10000)}万` },
-      splitLine: { lineStyle: { color: '#e7ebef' } },
+      nameTextStyle: { color: skin.value.text, fontSize: 11 },
+      axisLabel: { color: skin.value.text, fontSize: 11, formatter: (value: number) => `${Math.round(value / 10000)}万` },
+      splitLine: { lineStyle: { color: skin.value.split } },
     },
     {
       type: 'value',
       name: 'CPL（元）',
-      nameTextStyle: { color: '#59636e', fontSize: 11 },
-      axisLabel: { color: '#59636e', fontSize: 11 },
+      nameTextStyle: { color: skin.value.text, fontSize: 11 },
+      axisLabel: { color: skin.value.text, fontSize: 11 },
       splitLine: { show: false },
     },
   ],
@@ -111,9 +129,9 @@ const trendOption = computed<EChartsCoreOption>(() => ({
       smooth: true,
       symbol: 'none',
       data: trend.value.map((item) => Math.round(item.cost)),
-      lineStyle: { width: 2, color: '#0969da' },
-      itemStyle: { color: '#0969da' },
-      areaStyle: { color: 'rgba(9, 105, 218, 0.10)' },
+      lineStyle: { width: 2, color: skin.value.blue },
+      itemStyle: { color: skin.value.blue },
+      areaStyle: { color: 'skin.value.area' },
     },
     {
       name: '线索成本',
@@ -122,27 +140,27 @@ const trendOption = computed<EChartsCoreOption>(() => ({
       smooth: true,
       symbol: 'none',
       data: trend.value.map((item) => item.cpl ?? 0),
-      lineStyle: { width: 2, type: 'dashed', color: '#cf222e' },
-      itemStyle: { color: '#cf222e' },
+      lineStyle: { width: 2, type: 'dashed', color: skin.value.red },
+      itemStyle: { color: skin.value.red },
     },
   ],
 }))
 
 const channelOption = computed<EChartsCoreOption>(() => ({
-  color: ['#0969da', '#1a7f37', '#bf8700', '#8250df'],
+  color: [skin.value.blue, skin.value.green, skin.value.amber, skin.value.purple],
   tooltip: {
     trigger: 'item',
     formatter: '{b}<br/>消耗：{c} 元（{d}%）',
   },
-  legend: { bottom: 0, textStyle: { color: '#59636e', fontSize: 12 } },
+  legend: { bottom: 0, textStyle: { color: skin.value.text, fontSize: 12 } },
   series: [
     {
       type: 'pie',
       radius: ['50%', '72%'],
       center: ['50%', '44%'],
       avoidLabelOverlap: true,
-      itemStyle: { borderColor: '#ffffff', borderWidth: 2 },
-      label: { formatter: '{b}\n{d}%', color: '#59636e', fontSize: 12 },
+      itemStyle: { borderColor: skin.value.pieBorder, borderWidth: 2 },
+      label: { formatter: '{b}\n{d}%', color: skin.value.text, fontSize: 12 },
       data: channels.value.map((item) => ({ name: item.label, value: Math.round(item.cost) })),
     },
   ],
@@ -165,29 +183,29 @@ const planOption = computed<EChartsCoreOption>(() => ({
   xAxis: {
     type: 'value',
     axisLabel: {
-      color: '#59636e',
+      color: skin.value.text,
       fontSize: 11,
       formatter: (value: number) => `${Math.round(value / 10000)}万`,
     },
-    splitLine: { lineStyle: { color: '#e7ebef' } },
+    splitLine: { lineStyle: { color: skin.value.split } },
   },
   yAxis: {
     type: 'category',
     inverse: true,
     data: plans.value.map((item) => item.plan_name),
-    axisLine: { lineStyle: { color: '#d1d9e0' } },
-    axisLabel: { color: '#59636e', fontSize: 11, width: 108, overflow: 'truncate' },
+    axisLine: { lineStyle: { color: skin.value.axis } },
+    axisLabel: { color: skin.value.text, fontSize: 11, width: 108, overflow: 'truncate' },
   },
   series: [
     {
       type: 'bar',
       barWidth: 14,
       data: plans.value.map((item) => Math.round(item.cost)),
-      itemStyle: { color: '#0969da', borderRadius: [0, 7, 7, 0] },
+      itemStyle: { color: skin.value.blue, borderRadius: [0, 7, 7, 0] },
       label: {
         show: true,
         position: 'right',
-        color: '#59636e',
+        color: skin.value.text,
         fontSize: 11,
         formatter: (params: unknown) => {
           const value = Number((params as { value: number }).value)

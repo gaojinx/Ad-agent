@@ -52,7 +52,7 @@ const results = computed(() => {
   if (!kw) return []
   const out: { id: string; role: 'user' | 'assistant'; snippet: string }[] = []
   for (const message of store.messages) {
-    if (message.status === 'queued' || message.status === 'pending') continue
+    if (message.status === 'pending') continue
     const parts: string[] = []
     if (message.role === 'user') parts.push(message.text)
     else parts.push(message.response?.report || message.error || '')
@@ -82,14 +82,13 @@ const summary = computed(() => {
   let questions = 0
   let answered = 0
   let failed = 0
-  let queued = 0
+  let queued = store.queue.length
   let anomalies = 0
   let latencySum = 0
   let latencyCount = 0
   for (const message of store.messages) {
     if (message.role === 'user') {
-      if (message.status === 'queued') queued += 1
-      else questions += 1
+      questions += 1
       continue
     }
     if (message.status === 'success') {

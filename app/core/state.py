@@ -10,6 +10,8 @@ class AgentState(TypedDict, total=False):
     request_id: str
     session_id: str | None
     question: str
+    # 本轮用户原句；多轮补全只用于提示词，时间/维度/异常解析一律看原句
+    original_question: str
     started_at: float
     attachment_context: str
     attachment_names: list[str]
@@ -25,6 +27,11 @@ class AgentState(TypedDict, total=False):
     rows: list[dict[str, Any]]
     columns: list[str]
     anomalies: list[dict[str, Any]]
+    # 用户本轮显式指定的阈值：{metric: {"op": "gt"/"lt", "value": float}}
+    user_thresholds: dict[str, dict[str, Any]]
     period_changes: list[dict[str, Any]]
+    time_matched: bool  # 时间表达是否被明确识别
+    truncated: bool  # 结果是否因 LIMIT/fetchmany 截断
+    boundary_message: str  # 模板能力边界文案（对比类问题）
     report: str
     trace: list[dict[str, Any]]

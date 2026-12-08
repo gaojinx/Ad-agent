@@ -1,16 +1,24 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { Bell, Plus, WarningFilled } from '@element-plus/icons-vue'
+import { Bell, Monitor, Moon, Plus, Sunny, WarningFilled } from '@element-plus/icons-vue'
 
 import { getHealth } from '@/api'
 import type { HealthResponse } from '@/api/types'
 import { useChatStore } from '@/stores/chat'
+import { useThemeStore, type ThemeMode } from '@/stores/theme'
 
 const health = ref<HealthResponse | null>(null)
 const healthError = ref(false)
 const chatStore = useChatStore()
+const themeStore = useThemeStore()
 let timer: number | undefined
+
+const themeOptions: { value: ThemeMode; label: string; icon: typeof Sunny }[] = [
+  { value: 'dark', label: '暗色', icon: Moon },
+  { value: 'light', label: '亮色', icon: Sunny },
+  { value: 'system', label: '跟随系统', icon: Monitor },
+]
 
 function formatTime(ts: number): string {
   const date = new Date(ts)
@@ -83,6 +91,24 @@ const statusTooltip = computed(() => {
       <el-button size="small" :icon="Plus" class="new-conversation" @click="startNewConversation">
         新对话
       </el-button>
+      <el-dropdown trigger="click" @command="(value: ThemeMode) => themeStore.setMode(value)">
+        <span class="theme-toggle" title="主题外观">
+          <el-icon :size="17"><Moon v-if="themeStore.resolved === 'dark'" /><Sunny v-else /></el-icon>
+        </span>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item
+              v-for="option in themeOptions"
+              :key="option.value"
+              :command="option.value"
+              :class="{ active: themeStore.mode === option.value }"
+            >
+              <el-icon><component :is="option.icon" /></el-icon>
+              {{ option.label }}
+            </el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
       <el-popover placement="bottom-end" :width="320" trigger="click">
         <template #reference>
           <span class="notice-bell" title="通知">

@@ -37,11 +37,6 @@ export interface TraceStep {
   tokens?: TraceTokens
 }
 
-export interface ChatHistoryItem {
-  role: 'user' | 'assistant'
-  content: string
-}
-
 export type AttachmentKind = 'image' | 'document'
 
 export interface AttachmentMeta {
@@ -52,13 +47,34 @@ export interface AttachmentMeta {
   kind: AttachmentKind
   /** 图片会话内预览地址（blob URL），仅内存中存在，不落盘 */
   preview_url?: string
+  /** 待上传的原始文件，仅内存中存在；刷新后不可恢复 */
+  file?: File
+}
+
+/** /files/parse 的返回：file_id 用于 /chat 的 attachment_ids */
+export interface ParsedAttachment {
+  file_id: string
+  filename: string
+  kind: string
+  row_count: number
 }
 
 export interface ChatRequest {
   question: string
-  history?: ChatHistoryItem[]
-  attachments?: AttachmentMeta[]
   session_id?: string
+  attachment_ids?: string[]
+}
+
+/** /chat/stream 的节点事件 */
+export interface StreamNodeEvent {
+  type?: 'node'
+  node: string
+  status: string
+  duration_ms: number
+  summary: string
+  sql?: string
+  row_count?: number
+  anomaly_count?: number
 }
 
 export interface ChatResponse {

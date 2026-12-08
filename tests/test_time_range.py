@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from app.core.time_range import resolve_date_range, to_sql_filter
+from app.core.time_range import resolve_date_range, resolve_date_range_detail, to_sql_filter
 
 
 def test_default_last_7_days():
@@ -54,3 +54,54 @@ def test_sql_filter():
         to_sql_filter(date(2026, 12, 1), date(2026, 12, 7))
         == "s.stat_date BETWEEN '2026-12-01' AND '2026-12-07'"
     )
+
+
+def test_week_before_last():
+    assert resolve_date_range("上上周各计划消耗", date(2026, 12, 9)) == (
+        date(2026, 11, 23),
+        date(2026, 11, 29),
+    )
+
+
+def test_last_two_weeks():
+    assert resolve_date_range("近两周各渠道消耗", date(2026, 12, 9)) == (
+        date(2026, 11, 26),
+        date(2026, 12, 9),
+    )
+
+
+def test_last_n_months_with_chinese_number():
+    assert resolve_date_range("最近三个月各计划消耗", date(2026, 12, 9)) == (
+        date(2026, 10, 1),
+        date(2026, 12, 9),
+    )
+
+
+def test_bare_month_and_cross_year():
+    assert resolve_date_range("11月各计划消耗", date(2026, 12, 9)) == (
+        date(2026, 11, 1),
+        date(2026, 11, 30),
+    )
+    # 1 月问 11 月，应回到上一年
+    assert resolve_date_range("11月各计划消耗", date(2026, 1, 9)) == (
+        date(2025, 11, 1),
+        date(2025, 11, 30),
+    )
+
+
+def test_absolute_date_and_month():
+    assert resolve_date_range("2026-11-20 当天消耗", date(2026, 12, 9)) == (
+        date(2026, 11, 20),
+        date(2026, 11, 20),
+    )
+    assert resolve_date_range("2026-11 的消耗", date(2026, 12, 9)) == (
+        date(2026, 11, 1),
+        date(2026, 11, 30),
+    )
+
+
+def test_unmatched_expression_is_marked():
+    start, end, matched = resolve_date_range_detail("双十一各计划消耗", date(2026, 12, 9))
+    assert matched is False
+    assert (start, end) == (date(2026, 12, 3), date(2026, 12, 9))
+    assert resolve_date_range_detail("最近7天消耗", date(2026, 12, 9))[2] is True

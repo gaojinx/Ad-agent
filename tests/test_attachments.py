@@ -27,6 +27,13 @@ def test_parse_csv_table():
     assert "总行数：2" in record["text"]
 
 
+def test_table_preview_marks_truncation():
+    lines = ["plan,cost"] + [f"P{i},100" for i in range(60)]
+    record = parse_upload("big.csv", "\n".join(lines).encode("utf-8"), "text/csv")
+    assert record["row_count"] == 60
+    assert "仅包含前 50 行预览，共 60 行" in record["text"]
+
+
 def test_parse_text_and_cache():
     record = parse_upload("notes.md", "# 投放备注\n测试内容".encode("utf-8"), "text/markdown")
     assert record["kind"] == "text"

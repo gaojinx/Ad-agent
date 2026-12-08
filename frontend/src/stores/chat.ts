@@ -2,8 +2,14 @@ import { computed, ref, watch } from 'vue'
 
 import { defineStore } from 'pinia'
 
-import { getExamples, postChat } from '@/api'
-import type { AttachmentMeta, ChatHistoryItem, ChatRequest, ChatResponse, ExampleItem } from '@/api/types'
+import { getExamples, parseFile, postChatStream } from '@/api'
+import type {
+  AttachmentMeta,
+  ChatRequest,
+  ChatResponse,
+  ExampleItem,
+  StreamNodeEvent,
+} from '@/api/types'
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
 
 export interface ChatMessage {
@@ -11,9 +17,19 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   text: string
   question?: string
-  status: 'queued' | 'pending' | 'success' | 'error'
+  status: 'pending' | 'success' | 'error'
   response?: ChatResponse
   error?: string
+  attachments?: AttachmentMeta[]
+  ts?: number
+  /** SSE 实时节点进度，仅 pending 期间存在，不落盘 */
+  progress?: StreamNodeEvent[]
+}
+
+/** 排队中的问题草稿：停留在输入框上方，可编辑 / 直接发送 / 删除 */
+export interface QueuedItem {
+  id: string
+  text: string
   attachments?: AttachmentMeta[]
 }
 
@@ -71,11 +87,13 @@ function loadPersistedMessages(): ChatMessage[] {
 }
 
 function serializeMessage(message: ChatMessage): ChatMessage {
+  const copy: ChatMessage = { ...message }
+  delete copy.progress
   // 附件只保留元数据，preview_url 是 blob URL，刷新后失效也不应落盘
-  if (!message.attachments?.length) return message
+  if (!copy.attachments?.length) return copy
   return {
-    ...message,
-    attachments: message.attachments.map(({ id, name, size, mime, kind }) => ({ id, name, size, mime, kind })),
+    ...copy,
+    attachments: copy.attachments.map(({ id, name, size, mime, kind }) => ({ id, name, size, mime, kind })),
   }
 }
 
@@ -127,7 +145,8 @@ export const useChatStore = defineStore('chat', () => {
 
   const loading = computed(() => messages.value.some((message) => message.status === 'pending'))
   const hasMessages = computed(() => messages.value.length > 0)
-  const queueCount = computed(() => messages.value.filter((message) => message.status === 'queued').length)
+  const queue = ref<QueuedItem[]>([])
+  const queueCount = computed(() => queue.value.length)
 
   /** 右侧面板定位消息用：id + 时间戳保证重复点击同一结果也能再次触发滚动 */
   const highlight = ref<{ id: string; ts: number } | null>(null)
@@ -147,23 +166,42 @@ export const useChatStore = defineStore('chat', () => {
     for (const item of notices.value) item.read = true
   }
 
-  function buildHistory(): ChatHistoryItem[] {
-    const history: ChatHistoryItem[] = []
-    for (const message of messages.value) {
-      if (message.role === 'user' && message.status === 'success') {
-        history.push({ role: 'user', content: message.text })
-      } else if (message.role === 'assistant' && message.status === 'success' && message.response?.report) {
-        history.push({ role: 'assistant', content: message.response.report })
-      }
+  /** 发送前把本地文件逐个换成后端 file_id；多轮上下文由后端 session_id 维护。 */
+  async function uploadAttachments(attachments?: AttachmentMeta[]): Promise<string[]> {
+    if (!attachments?.length) return []
+    const missing = attachments.find((item) => !item.file)
+    if (missing) {
+      throw new Error(`附件「${missing.name}」已失效，请重新上传后再发送`)
     }
-    return history.slice(-6)
+    const ids: string[] = []
+    for (const item of attachments) {
+      const parsed = await parseFile(item.file as File)
+      if (!parsed.file_id) {
+        throw new Error(`附件「${item.name}」上传失败，请重试`)
+      }
+      ids.push(parsed.file_id)
+    }
+    return ids
   }
 
-  async function run(id: string, payload: ChatRequest): Promise<void> {
+  async function run(
+    id: string,
+    payload: ChatRequest,
+    attachments?: AttachmentMeta[],
+  ): Promise<void> {
     const target = messages.value.find((message) => message.id === id)
     if (!target) return
     try {
-      target.response = await postChat(payload)
+      const attachmentIds = await uploadAttachments(attachments)
+      target.response = await postChatStream(
+        { ...payload, attachment_ids: attachmentIds },
+        {
+          onNode: (event) => {
+            target.progress = [...(target.progress ?? []), event]
+          },
+        },
+      )
+      target.progress = undefined
       target.status = 'success'
       const anomalies = target.response.anomalies ?? []
       if (anomalies.length) {
@@ -186,45 +224,68 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function startAsk(text: string, attachments?: AttachmentMeta[]): Promise<void> {
-    const history = buildHistory()
-    messages.value.push({ id: newId(), role: 'user', text, status: 'success', attachments })
+    const ts = Date.now()
+    // 仅附件消息给一个默认问题，后端 ChatRequest.question 要求非空
+    const question = text || (attachments?.length ? '请分析附件内容' : '')
+    messages.value.push({ id: newId(), role: 'user', text: question, status: 'success', attachments, ts })
     const assistantId = newId()
     messages.value.push({
       id: assistantId,
       role: 'assistant',
       text: '',
-      question: text,
+      question,
       status: 'pending',
       attachments,
+      ts,
     })
-    await run(assistantId, { question: text, history, attachments, session_id: sessionId.value })
+    await run(assistantId, { question, session_id: sessionId.value }, attachments)
   }
 
   /** 当前请求结束后按顺序出队下一个排队问题。 */
   function processQueue(): void {
-    const index = messages.value.findIndex(
-      (message) => message.role === 'user' && message.status === 'queued',
-    )
-    if (index < 0) return
-    const [queued] = messages.value.splice(index, 1)
-    void startAsk(queued.text, queued.attachments)
+    const [next] = queue.value
+    if (!next) return
+    queue.value = queue.value.slice(1)
+    void startAsk(next.text, next.attachments)
   }
 
   async function ask(question: string, attachments?: AttachmentMeta[]): Promise<void> {
     const text = question.trim()
     if (!text && !attachments?.length) return
     if (loading.value) {
-      // 处理中收到的新问题进入队列，等待依次发送
-      messages.value.push({ id: newId(), role: 'user', text, status: 'queued', attachments })
+      // 处理中收到的新问题进入输入框上方的队列，等待依次发送
+      queue.value = [...queue.value, { id: newId(), text, attachments }]
       return
     }
     await startAsk(text, attachments)
   }
 
-  function cancelQueued(id: string): void {
-    const index = messages.value.findIndex((message) => message.id === id)
+  /** 直接发送：空闲则立即执行；忙则插队到队首，当前请求结束后最先执行。 */
+  function sendQueuedNow(id: string): void {
+    const index = queue.value.findIndex((item) => item.id === id)
     if (index < 0) return
-    if (messages.value[index].status === 'queued') messages.value.splice(index, 1)
+    const [item] = queue.value.splice(index, 1)
+    if (!loading.value) {
+      void startAsk(item.text, item.attachments)
+    } else {
+      queue.value = [item, ...queue.value]
+    }
+  }
+
+  /** 编辑排队内容；清空文字且有附件时视为仅发送附件。 */
+  function updateQueued(id: string, text: string): void {
+    const target = queue.value.find((item) => item.id === id)
+    if (!target) return
+    const clean = text.trim()
+    if (!clean && !target.attachments?.length) {
+      removeQueued(id)
+      return
+    }
+    target.text = clean
+  }
+
+  function removeQueued(id: string): void {
+    queue.value = queue.value.filter((item) => item.id !== id)
   }
 
   async function resend(id: string): Promise<void> {
@@ -244,7 +305,7 @@ export const useChatStore = defineStore('chat', () => {
       status: 'pending',
       attachments,
     })
-    await run(assistantId, { question, attachments, session_id: sessionId.value })
+    await run(assistantId, { question, session_id: sessionId.value }, attachments)
   }
 
   async function loadExamples(): Promise<void> {
@@ -262,6 +323,7 @@ export const useChatStore = defineStore('chat', () => {
     sessionId,
     loading,
     hasMessages,
+    queue,
     queueCount,
     highlight,
     highlightMessage,
@@ -271,7 +333,9 @@ export const useChatStore = defineStore('chat', () => {
     newConversation,
     ask,
     resend,
-    cancelQueued,
+    sendQueuedNow,
+    updateQueued,
+    removeQueued,
     loadExamples,
   }
 })

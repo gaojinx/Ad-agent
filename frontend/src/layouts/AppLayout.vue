@@ -10,7 +10,7 @@ import AppSider from '@/components/layout/AppSider.vue'
 import ConversationPanel from '@/components/layout/ConversationPanel.vue'
 
 const collapsed = ref(false)
-const panelCollapsed = ref(false)
+const panelCollapsed = ref(true)
 const focusSection = ref<'search' | 'files' | 'summary' | null>(null)
 const route = useRoute()
 // 对话面板只与聊天页相关，其他路由不渲染

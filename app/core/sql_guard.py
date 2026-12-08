@@ -1,7 +1,8 @@
 """SQL 静态安全校验。
 
-按文档 7.4 的顺序执行：语句类型 -> 危险关键字 -> 表白名单 -> 敏感字段
--> 无害化补全（LIMIT） -> 字段存在性。真正的判定基于 sqlglot AST，正则只做兜底。
+按文档 7.4 的顺序执行：语句类型 -> 表白名单 -> 敏感字段 -> 无害化补全（LIMIT）
+-> 字段存在性。判定基于 sqlglot AST；注释剥离只在原样解析失败时兜底，
+避免破坏字符串字面量。
 """
 
 from __future__ import annotations
@@ -12,26 +13,30 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 
+from app.config import get_settings
+
 ALLOWED_TABLES = {"ad_plan", "ad_creative", "ad_stat", "ad_metric_meta"}
 SENSITIVE_COLUMNS = {"embedding"}
+SENSITIVE_TABLES = {"ad_metric_meta"}
 SENSITIVE_TABLE_PREFIXES = ("eval_",)
 
-# 只匹配真正危险的语句片段；避免误伤 SELECT REPLACE(...) 这类函数
-DANGEROUS_PATTERNS = [
-    (re.compile(r"\binsert\s+into\b", re.I), "INSERT"),
-    (re.compile(r"\bupdate\s+[\w`.]+\s+set\b", re.I), "UPDATE"),
-    (re.compile(r"\bdelete\s+from\b", re.I), "DELETE"),
-    (re.compile(r"\bdrop\s+(table|database|view|index)\b", re.I), "DROP"),
-    (re.compile(r"\btruncate\s+(table\s+)?\w+\b", re.I), "TRUNCATE"),
-    (re.compile(r"\balter\s+table\b", re.I), "ALTER"),
-    (re.compile(r"\bcreate\s+(table|database|user|view|index)\b", re.I), "CREATE"),
-    (re.compile(r"\bgrant\b", re.I), "GRANT"),
-    (re.compile(r"\brevoke\b", re.I), "REVOKE"),
-    (re.compile(r"\breplace\s+into\b", re.I), "REPLACE INTO"),
-    (re.compile(r"\binto\s+(outfile|dumpfile)\b", re.I), "INTO OUTFILE"),
-    (re.compile(r"\bload_file\s*\(", re.I), "LOAD_FILE"),
-    (re.compile(r"\bload\s+data\b", re.I), "LOAD DATA"),
-]
+# 会泄露环境信息、阻塞连接或读写文件的函数
+FORBIDDEN_FUNCTIONS = {
+    "sleep",
+    "benchmark",
+    "get_lock",
+    "release_lock",
+    "load_file",
+    "updatexml",
+    "extractvalue",
+    "user",
+    "database",
+    "version",
+    "current_user",
+    "session_user",
+    "system_user",
+}
+FORBIDDEN_FUNCTION_PREFIXES = ("information_schema", "performance_schema", "mysql.", "sys.")
 
 _FORBIDDEN_NODE_NAMES = (
     "Insert",
@@ -70,8 +75,43 @@ def _strip_comments(sql: str) -> str:
     return sql
 
 
+def _parse(sql: str) -> list:
+    """优先原样解析；失败时再去注释重试，保证 /*x*/ delete 仍被拦截。"""
+    try:
+        return [stmt for stmt in sqlglot.parse(sql, read="mysql") if stmt is not None]
+    except Exception as first_error:
+        cleaned = _strip_comments(sql)
+        if cleaned == sql:
+            raise
+        try:
+            return [stmt for stmt in sqlglot.parse(cleaned, read="mysql") if stmt is not None]
+        except Exception:
+            raise first_error
+
+
 def _fail(message: str, sql: str = "") -> GuardResult:
     return GuardResult(ok=False, sql=sql, message=message)
+
+
+def _function_name(node: exp.Expression) -> str:
+    if isinstance(node, exp.Anonymous):
+        return str(node.this).lower()
+    try:
+        return str(node.sql_name()).lower()
+    except Exception:  # pragma: no cover - 极端 AST 节点
+        return type(node).__name__.lower()
+
+
+def _select_stars(statement: exp.Expression) -> list[exp.Expression]:
+    """只收集投影列表中的 * / t.*，COUNT(*) 这类聚合内的星号不算。"""
+    stars: list[exp.Expression] = []
+    for star in statement.find_all(exp.Star):
+        if isinstance(star.parent, exp.Select):
+            stars.append(star)
+    for column in statement.find_all(exp.Column):
+        if isinstance(column.this, exp.Star):
+            stars.append(column)
+    return stars
 
 
 def validate_sql(
@@ -79,16 +119,15 @@ def validate_sql(
     *,
     max_rows: int = 500,
     known_columns: dict[str, set[str]] | None = None,
+    allowed_db: str | None = None,
 ) -> GuardResult:
     sql = (sql or "").strip().rstrip(";").strip()
     if not sql:
         return _fail("SQL 为空")
 
-    cleaned = _strip_comments(sql)
-
-    # 1. 语句类型白名单 + 多语句拒绝
+    # 1. 语句类型白名单 + 多语句拒绝（原样解析失败才去注释重试）
     try:
-        statements = [stmt for stmt in sqlglot.parse(cleaned, read="mysql") if stmt is not None]
+        statements = _parse(sql)
     except Exception as exc:
         return _fail(f"SQL 解析失败：{exc}")
 
@@ -102,12 +141,8 @@ def validate_sql(
     if statement.args.get("locks"):
         return _fail("不允许 FOR UPDATE 等锁定读，可能阻塞线上投放查询")
 
-    # 2. 危险关键字黑名单（去注释后匹配）
-    for pattern, label in DANGEROUS_PATTERNS:
-        if pattern.search(cleaned):
-            return _fail(f"检测到危险关键字 {label}，已拦截")
-
-    # 3. 表白名单（排除 CTE 名称）
+    # 2. 表白名单（排除 CTE 名称）+ 库限定符校验
+    target_db = (allowed_db if allowed_db is not None else get_settings().mysql_db).lower()
     cte_names = {cte.alias_or_name.lower() for cte in statement.find_all(exp.CTE)}
     tables = []
     for table in statement.find_all(exp.Table):
@@ -116,13 +151,31 @@ def validate_sql(
             continue
         if name not in ALLOWED_TABLES:
             return _fail(f"表 {name} 不在查询白名单内")
+        db_name = (table.db or table.catalog or "").lower()
+        if db_name and target_db and db_name != target_db:
+            return _fail(f"不允许跨库查询：{db_name}.{name}")
         tables.append(name)
     tables = sorted(set(tables))
 
-    # 4. 敏感字段 / 敏感表
+    # 3. 敏感表 / 敏感字段 / SELECT * 绕过
     for table_name in tables:
         if table_name.startswith(SENSITIVE_TABLE_PREFIXES):
             return _fail(f"表 {table_name} 为评估表，禁止查询")
+    if _select_stars(statement):
+        sensitive_tables = {
+            table_name
+            for table_name in tables
+            if table_name in SENSITIVE_TABLES
+            or (
+                known_columns
+                and SENSITIVE_COLUMNS & {column.lower() for column in known_columns.get(table_name, set())}
+            )
+        }
+        if sensitive_tables:
+            return _fail(
+                f"禁止 SELECT *：表 {sorted(sensitive_tables)[0]} 含敏感字段 embedding，"
+                "请显式列出业务字段"
+            )
     sensitive_hits = [
         column.name for column in statement.find_all(exp.Column)
         if column.name.lower() in SENSITIVE_COLUMNS
@@ -130,7 +183,23 @@ def validate_sql(
     if sensitive_hits:
         return _fail(f"字段 {sensitive_hits[0]} 为敏感字段，禁止查询")
 
-    # 5. 自动 LIMIT
+    # 4. 危险函数与系统变量
+    for node in statement.find_all(exp.Func):
+        name = _function_name(node)
+        if not name:
+            continue
+        if name in FORBIDDEN_FUNCTIONS or any(
+            name.startswith(prefix) for prefix in FORBIDDEN_FUNCTION_PREFIXES
+        ):
+            return _fail(f"不允许调用函数 {name}")
+    for column in statement.find_all(exp.Column):
+        if column.name.startswith("@@"):
+            return _fail("不允许读取系统变量（@@）")
+    system_variable = getattr(exp, "SystemVariable", None)
+    if system_variable is not None and statement.find(system_variable):
+        return _fail("不允许读取系统变量（@@）")
+
+    # 5. 自动 LIMIT + OFFSET 收紧
     warnings: list[str] = []
     limit_node = statement.args.get("limit")
     if limit_node is None:
@@ -145,6 +214,15 @@ def validate_sql(
         except (TypeError, ValueError, AttributeError):
             statement = statement.limit(max_rows)
             warnings.append(f"LIMIT 无法识别，已重置为 {max_rows}")
+
+    offset_node = statement.args.get("offset")
+    if offset_node is not None:
+        try:
+            offset = int(offset_node.expression.name)
+        except (TypeError, ValueError, AttributeError):
+            offset = None
+        if offset is None or offset > max_rows:
+            return _fail(f"OFFSET {offset} 超过上限，已拒绝")
 
     # 6. 字段存在性（按表校验，能提前发现漏 JOIN / 选错表）
     if known_columns:

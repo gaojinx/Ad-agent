@@ -6,14 +6,16 @@ import type {
   ExampleResponse,
   HealthResponse,
   ModelProfile,
+  ParsedAttachment,
   ScheduledTask,
   ScheduledTaskPayload,
   SettingsResponse,
   SettingsTestResult,
   SettingsUpdate,
+  StreamNodeEvent,
   TaskListResponse,
 } from './types'
-import { http } from './http'
+import { ApiError, getSettingsToken, http } from './http'
 
 type RawObject = Record<string, unknown>
 
@@ -60,6 +62,87 @@ export async function postChat(payload: ChatRequest): Promise<ChatResponse> {
   // LLM 全链路含重试可能超过默认 30s，单独放宽
   const { data } = await http.post<RawObject>('/chat', payload, { timeout: 180_000 })
   return normalizeChat(data)
+}
+
+export interface ChatStreamHandlers {
+  onNode?: (event: StreamNodeEvent) => void
+}
+
+/** 消费 /chat/stream 的 SSE：逐节点回调进度，最终返回与 /chat 一致的响应。 */
+export async function postChatStream(
+  payload: ChatRequest,
+  handlers: ChatStreamHandlers = {},
+): Promise<ChatResponse> {
+  const base = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '')
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  }
+  const token = getSettingsToken()
+  if (token) headers['X-Settings-Token'] = token
+
+  const response = await fetch(`${base}/chat/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok || !response.body) {
+    let detail = `请求失败（HTTP ${response.status}）`
+    try {
+      const data = (await response.json()) as { detail?: string }
+      if (data?.detail) detail = String(data.detail)
+    } catch {
+      /* 非 JSON 错误体忽略 */
+    }
+    throw new ApiError(detail, `HTTP_${response.status}`, response.status)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let result: ChatResponse | null = null
+
+  const consume = (chunk: string) => {
+    const line = chunk.split('\n').find((item) => item.startsWith('data:'))
+    if (!line) return
+    const event = JSON.parse(line.slice(5).trim()) as
+      | (StreamNodeEvent & { type: 'node' })
+      | { type: 'done'; response: RawObject }
+      | { type: 'error'; message?: string }
+    if (event.type === 'node') handlers.onNode?.(event)
+    else if (event.type === 'done') result = normalizeChat(event.response)
+    else if (event.type === 'error') {
+      throw new ApiError(String(event.message ?? 'Agent 执行失败'), 'STREAM_ERROR')
+    }
+  }
+
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let index = buffer.indexOf('\n\n')
+    while (index >= 0) {
+      consume(buffer.slice(0, index))
+      buffer = buffer.slice(index + 2)
+      index = buffer.indexOf('\n\n')
+    }
+  }
+  if (buffer.trim()) consume(buffer)
+  if (!result) throw new ApiError('流式响应未返回最终结果', 'STREAM_EMPTY')
+  return result
+}
+
+export async function parseFile(file: File): Promise<ParsedAttachment> {
+  const form = new FormData()
+  form.append('file', file)
+  // 不手动设置 Content-Type，交给 axios/浏览器补齐 multipart boundary
+  const { data } = await http.post<RawObject>('/files/parse', form, { timeout: 60_000 })
+  return {
+    file_id: String(data.file_id ?? ''),
+    filename: String(data.filename ?? file.name),
+    kind: String(data.kind ?? ''),
+    row_count: Number(data.row_count ?? 0),
+  }
 }
 
 export async function getHealth(): Promise<HealthResponse> {

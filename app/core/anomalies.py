@@ -18,6 +18,15 @@ METRIC_FORMULAS: dict[str, tuple[tuple[str, ...], str]] = {
     "roi": (("revenue",), "cost"),
 }
 
+# SQL 已按固定小数位 ROUND，比对时需要容纳末位舍入误差（绝对量）
+_ABS_TOLERANCE = {
+    "ctr": 1e-4,  # 4 位小数
+    "cvr": 1e-4,
+    "cpl": 1e-2,  # 2 位小数
+    "cpm": 1e-2,
+    "roi": 1e-2,
+}
+
 
 def _to_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
@@ -78,6 +87,9 @@ def check_metric_consistency(
             deviation = abs(actual - expected) / abs(expected)
             if deviation <= tolerance:
                 continue
+            # 原始分子/分母齐全时现场重算，末位舍入误差不应误报
+            if abs(actual - expected) <= _ABS_TOLERANCE.get(metric_key, 0):
+                continue
 
             metric = metrics.get(metric_key, {})
             issues.append(
@@ -123,24 +135,32 @@ def detect_anomalies(
     rows: list[dict[str, Any]],
     metrics: dict[str, dict[str, Any]] | None = None,
     *,
+    thresholds: dict[str, dict[str, Any]] | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
+    """按 yaml 阈值判定异常；用户显式指定的阈值优先。"""
     if not rows:
         return []
 
     metrics = metrics or load_metrics_config()
+    thresholds = thresholds or {}
     anomalies: list[dict[str, Any]] = []
 
     for row in rows:
         for metric_key, metric in metrics.items():
             threshold = _to_float(metric.get("threshold"))
+            # 只覆盖本身有异常阈值的指标（cost/leads 等过滤型指标不参与异常判定）
             if threshold is None:
                 continue
+            op = metric.get("threshold_op") or "gt"
+            user = thresholds.get(metric_key)
+            if user and _to_float(user.get("value")) is not None:
+                threshold = float(user["value"])
+                op = str(user.get("op") or op)
             value = _metric_value(metric_key, row)
             if value is None:
                 continue
 
-            op = metric.get("threshold_op") or "gt"
             breached = value > threshold if op == "gt" else value < threshold
             if not breached:
                 continue

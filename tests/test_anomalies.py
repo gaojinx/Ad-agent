@@ -36,3 +36,18 @@ def test_healthy_rows_have_no_anomalies():
 
 def test_empty_rows_return_empty():
     assert detect_anomalies([]) == []
+
+
+def test_user_threshold_overrides_yaml():
+    rows = [
+        {"plan_name": "抖音-01", "cost": 1500, "leads": 10, "click": 1000, "impression": 50000}
+    ]
+    # 默认阈值 120：cpl=150 判异常
+    assert any(item["metric"] == "cpl" for item in detect_anomalies(rows))
+    # 用户指定 200：150 不满足，不告警
+    assert detect_anomalies(rows, thresholds={"cpl": {"op": "gt", "value": 200}}) == []
+    # 用户指定 100：150 满足，仍告警
+    assert any(
+        item["metric"] == "cpl"
+        for item in detect_anomalies(rows, thresholds={"cpl": {"op": "gt", "value": 100}})
+    )

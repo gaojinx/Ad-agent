@@ -1,6 +1,7 @@
 """自然语言时间范围解析。
 
 相对时间必须以数据表最大日期为基准，避免模型自行猜日期。
+未命中任何规则时返回 matched=False，由调用方标注“默认最近 7 天”。
 """
 
 from __future__ import annotations
@@ -8,43 +9,127 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 
+DEFAULT_DAYS = 7
+_CN_DIGITS = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_NUM_PATTERN = r"(\d+|[一二两三四五六七八九十]+)"
+_MONTH_NUM = r"(\d{1,2}|[一二三四五六七八九十]{1,3})"
 
-def resolve_date_range(question: str, base_date: date | None = None) -> tuple[date, date]:
+
+def _to_int(value: str) -> int | None:
+    if value.isdigit():
+        return int(value)
+    if value == "十":
+        return 10
+    if "十" in value:
+        tens, _, ones = value.partition("十")
+        tens_value = _CN_DIGITS.get(tens, 1) if tens else 1
+        ones_value = _CN_DIGITS.get(ones, 0) if ones else 0
+        return tens_value * 10 + ones_value
+    return _CN_DIGITS.get(value)
+
+
+def _month_range(year: int, month: int) -> tuple[date, date]:
+    first = date(year, month, 1)
+    next_month = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    return first, next_month - timedelta(days=1)
+
+
+def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    index = year * 12 + (month - 1) + delta
+    return index // 12, index % 12 + 1
+
+
+def resolve_date_range_detail(
+    question: str, base_date: date | None = None
+) -> tuple[date, date, bool]:
+    """返回 (start, end, matched)；matched=False 表示按默认最近 7 天兜底。"""
     base = base_date or date.today()
     text = question or ""
 
+    # 绝对日期优先：2026-11-20 / 2026年11月20日
+    match = re.search(r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})", text)
+    if match:
+        try:
+            value = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            return value, value, True
+        except ValueError:
+            pass
+
+    # 绝对月份：2026-11 / 2026年11月
+    match = re.search(r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*月?(?!\s*[-/]?\s*\d)", text)
+    if match:
+        try:
+            start, end = _month_range(int(match.group(1)), int(match.group(2)))
+            return start, end, True
+        except ValueError:
+            pass
+
     if "今天" in text:
-        return base, base
+        return base, base, True
 
     if "昨天" in text or "昨日" in text:
         # 数据最新一天是今天时，“昨天”= 今天-1；数据本身只到昨天时直接用最新一天
         end = base - timedelta(days=1) if base == date.today() else base
-        return end, end
+        return end, end, True
+
+    # “上上周”必须先于“上周”判断
+    if "上上周" in text:
+        monday = base - timedelta(days=base.weekday())
+        return monday - timedelta(days=14), monday - timedelta(days=8), True
 
     if "上周" in text:
         monday = base - timedelta(days=base.weekday())
-        return monday - timedelta(days=7), monday - timedelta(days=1)
+        return monday - timedelta(days=7), monday - timedelta(days=1), True
 
     if "本周" in text:
-        return base - timedelta(days=base.weekday()), base
+        return base - timedelta(days=base.weekday()), base, True
 
     if "上月" in text or "上个月" in text:
         first_this_month = base.replace(day=1)
         last_prev_month = first_this_month - timedelta(days=1)
-        return last_prev_month.replace(day=1), last_prev_month
+        return last_prev_month.replace(day=1), last_prev_month, True
 
     if "本月" in text or "这个月" in text:
-        return base.replace(day=1), base
+        return base.replace(day=1), base, True
+
+    if any(word in text for word in ("近两周", "最近两周", "过去两周")):
+        return base - timedelta(days=13), base, True
 
     if "最近一个月" in text or "近一个月" in text:
-        return base - timedelta(days=29), base
+        return base - timedelta(days=29), base, True
 
-    match = re.search(r"(?:最近|近|过去)\s*(\d+)\s*天", text)
+    # 最近 N 个月 / 近 N 个月（支持“最近三个月”）
+    match = re.search(rf"(?:最近|近|过去)\s*{_NUM_PATTERN}\s*个?月", text)
     if match:
-        days = max(1, int(match.group(1)))
-        return base - timedelta(days=days - 1), base
+        months = _to_int(match.group(1)) or 1
+        year, month = _shift_month(base.year, base.month, -(max(1, months) - 1))
+        return date(year, month, 1), base, True
 
-    return base - timedelta(days=6), base
+    match = re.search(rf"(?:最近|近|过去)\s*{_NUM_PATTERN}\s*天", text)
+    if match:
+        days = _to_int(match.group(1)) or 1
+        return base - timedelta(days=max(1, days) - 1), base, True
+
+    # 裸月份：11月（含跨年，取下一年才有意义的年份）
+    match = re.search(
+        rf"(?<![0-9一二三四五六七八九十]){_MONTH_NUM}\s*月(?!\s*[-/]?\s*\d)", text
+    )
+    if match:
+        month = _to_int(match.group(1))
+        if month and 1 <= month <= 12:
+            year = base.year if month <= base.month else base.year - 1
+            start, end = _month_range(year, month)
+            return start, end, True
+
+    return base - timedelta(days=DEFAULT_DAYS - 1), base, False
+
+
+def resolve_date_range(question: str, base_date: date | None = None) -> tuple[date, date]:
+    start, end, _ = resolve_date_range_detail(question, base_date)
+    return start, end
 
 
 def to_sql_filter(start: date, end: date, alias: str = "s") -> str:
