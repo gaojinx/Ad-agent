@@ -1,4 +1,5 @@
 from datetime import datetime
+from types import SimpleNamespace
 
 from app.config import Settings, active_model_profile, sync_active_profile
 from app.core import scheduler
@@ -8,6 +9,61 @@ def test_compute_next_run_daily_rolls_to_tomorrow():
     now = datetime(2026, 12, 8, 10, 0, 0)
     task = {"enabled": True, "time": "09:00", "frequency": "daily"}
     assert scheduler.compute_next_run(task, now) == "2026-12-09T09:00:00"
+
+
+def test_instance_lock_prefers_mysql_distributed_lock(monkeypatch):
+    class FakeConn:
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(scalar=lambda: 1)
+
+        def close(self):
+            pass
+
+    class FakeEngine:
+        def connect(self):
+            return FakeConn()
+
+    monkeypatch.setattr(scheduler.db, "get_rw_engine", lambda: FakeEngine())
+    assert scheduler._acquire_instance_lock() is True
+    assert scheduler._DB_LOCK_CONN is not None
+    # 已持锁时重复获取直接成功
+    assert scheduler._acquire_instance_lock() is True
+    scheduler._release_instance_lock()
+    assert scheduler._DB_LOCK_CONN is None
+
+
+def test_instance_lock_falls_back_to_file_lock(monkeypatch, tmp_path):
+    def _no_db():
+        raise RuntimeError("database disabled")
+
+    monkeypatch.setattr(scheduler.db, "get_rw_engine", _no_db)
+    monkeypatch.setattr(scheduler, "BASE_DIR", tmp_path)
+    assert scheduler._acquire_instance_lock() is True
+    assert scheduler._INSTANCE_LOCK is not None
+    assert scheduler._DB_LOCK_CONN is None
+    scheduler._release_instance_lock()
+    assert scheduler._INSTANCE_LOCK is None
+
+
+def test_instance_lock_busy_mysql_falls_back_to_file(monkeypatch, tmp_path):
+    class BusyConn:
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(scalar=lambda: 0)  # GET_LOCK=0：别的实例持锁
+
+        def close(self):
+            pass
+
+    class BusyEngine:
+        def connect(self):
+            return BusyConn()
+
+    monkeypatch.setattr(scheduler.db, "get_rw_engine", lambda: BusyEngine())
+    monkeypatch.setattr(scheduler, "BASE_DIR", tmp_path)
+    # 分布式锁被占 → 退回单机文件锁（本机无竞争时仍可启动）
+    assert scheduler._acquire_instance_lock() is True
+    assert scheduler._DB_LOCK_CONN is None
+    assert scheduler._INSTANCE_LOCK is not None
+    scheduler._release_instance_lock()
 
 
 def test_compute_next_run_weekdays_skips_weekend():
@@ -36,6 +92,53 @@ def test_task_crud(tmp_path, monkeypatch):
 
     assert scheduler.delete_task(task["id"]) is True
     assert scheduler.list_tasks() == []
+
+
+def test_execute_task_retries_then_records_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(scheduler, "RUNS_FILE", tmp_path / "runs.json")
+    monkeypatch.setattr(scheduler, "_notify", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda _seconds: None)
+    task = scheduler.upsert_task({"name": "日报", "question": "生成昨日投放日报"})
+
+    calls = {"count": 0}
+
+    def fake_run_agent(_question):
+        calls["count"] += 1
+        if calls["count"] < 3:
+            raise RuntimeError("temporary")
+        return {"report": "ok report", "exec_error": False}
+
+    monkeypatch.setattr("app.core.graph.run_agent", fake_run_agent)
+    updated = scheduler.execute_task(task["id"])
+    assert updated["last_status"] == "success"
+    assert updated["last_report"] == "ok report"
+
+    runs = scheduler.list_runs(task["id"])
+    assert len(runs) == 1
+    assert runs[0]["attempts"] == 3
+    assert runs[0]["status"] == "success"
+
+
+def test_execute_task_failure_is_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(scheduler, "RUNS_FILE", tmp_path / "runs.json")
+    monkeypatch.setattr(scheduler, "_notify", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda _seconds: None)
+    task = scheduler.upsert_task({"name": "日报", "question": "生成昨日投放日报"})
+
+    def fake_run_agent(_question):
+        return {"report": "", "exec_error": True, "validate_msg": "数据库超时"}
+
+    monkeypatch.setattr("app.core.graph.run_agent", fake_run_agent)
+    updated = scheduler.execute_task(task["id"], "schedule")
+    assert updated["last_status"] == "failed"
+    assert "数据库超时" in updated["last_error"]
+
+    runs = scheduler.list_runs(task["id"])
+    assert runs[0]["status"] == "failed"
+    assert runs[0]["trigger"] == "schedule"
+    assert runs[0]["attempts"] == scheduler.MAX_ATTEMPTS
 
 
 def test_active_model_profile_switch():

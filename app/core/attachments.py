@@ -1,12 +1,14 @@
 """附件解析：文本、表格、PDF、Word 与图片。
 
-图片通过 OpenAI 兼容的视觉模型解析；文件只在内存中短暂缓存，不落盘。
+图片通过 OpenAI 兼容的视觉模型解析；解析结果（不含原始文件字节）内存缓存
++ 落盘到 config/attachments/，进程重启后按 file_id 仍可读取，TTL 到期清理。
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import json
 import mimetypes
 import threading
 import time
@@ -21,7 +23,7 @@ from docx import Document
 from openai import OpenAI
 from pypdf import PdfReader
 
-from app.config import get_settings
+from app.config import BASE_DIR, get_settings
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_CHARS = 20000
@@ -37,9 +39,62 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 _cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 _lock = threading.Lock()
 
+# 解析结果的落盘目录：位于 agent_config 卷内，容器重建后附件仍可用
+STORE_DIR = BASE_DIR / "config" / "attachments"
+
 
 class AttachmentError(ValueError):
     pass
+
+
+def _store_path(file_id: str) -> Path:
+    return STORE_DIR / f"{file_id}.json"
+
+
+def _record_age_sec(record: dict[str, Any], now: float) -> float:
+    try:
+        created = datetime.fromisoformat(str(record.get("created_at", "")))
+        return max(now - created.timestamp(), 0.0)
+    except ValueError:
+        return float("inf")
+
+
+def _write_store(record: dict[str, Any]) -> None:
+    """落盘失败不影响本次会话，仅损失重启后的可恢复性。"""
+    try:
+        STORE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_path = _store_path(record["file_id"]).with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(_store_path(record["file_id"]))
+    except OSError:
+        pass
+
+
+def _read_store(file_id: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(_store_path(file_id).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) and payload.get("file_id") == file_id else None
+
+
+def _purge_store_locked(now: float) -> None:
+    """清掉过期与超额的落盘附件；目录不可访问时静默跳过。"""
+    if not STORE_DIR.exists():
+        return
+    kept: list[tuple[float, Path]] = []
+    for path in STORE_DIR.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            path.unlink(missing_ok=True)
+            continue
+        if not isinstance(record, dict) or _record_age_sec(record, now) > ATTACHMENT_TTL_SEC:
+            path.unlink(missing_ok=True)
+            continue
+        kept.append((now - _record_age_sec(record, now), path))
+    for _, path in sorted(kept, reverse=True)[MAX_ATTACHMENTS:]:
+        path.unlink(missing_ok=True)
 
 
 def _cleanup(now: float) -> None:
@@ -48,6 +103,7 @@ def _cleanup(now: float) -> None:
             _cache.pop(file_id, None)
     while len(_cache) > MAX_ATTACHMENTS:
         _cache.popitem(last=False)
+    _purge_store_locked(now)
 
 
 def put_attachment(record: dict[str, Any]) -> None:
@@ -55,23 +111,37 @@ def put_attachment(record: dict[str, Any]) -> None:
         now = time.time()
         _cache[record["file_id"]] = (now, record)
         _cleanup(now)
+    _write_store(record)
 
 
 def get_attachment(file_id: str) -> dict[str, Any] | None:
     with _lock:
         item = _cache.get(file_id)
-        if not item:
-            return None
-        created_at, record = item
-        if time.time() - created_at > ATTACHMENT_TTL_SEC:
-            _cache.pop(file_id, None)
-            return None
-        return record
+        if item:
+            created_at, record = item
+            if time.time() - created_at > ATTACHMENT_TTL_SEC:
+                _cache.pop(file_id, None)
+                _store_path(file_id).unlink(missing_ok=True)
+                return None
+            return record
+    # 内存未命中（如进程重启）：从落盘记录恢复，同样受 TTL 约束
+    record = _read_store(file_id)
+    if not record:
+        return None
+    if _record_age_sec(record, time.time()) > ATTACHMENT_TTL_SEC:
+        _store_path(file_id).unlink(missing_ok=True)
+        return None
+    with _lock:
+        _cache[file_id] = (time.time(), record)
+        _cleanup(time.time())
+    return record
 
 
 def clear() -> None:
     with _lock:
         _cache.clear()
+    for path in STORE_DIR.glob("*.json"):
+        path.unlink(missing_ok=True)
 
 
 def _truncate(text: str, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:

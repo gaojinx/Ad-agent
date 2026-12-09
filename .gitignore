@@ -20,6 +20,7 @@ config/task_runs.tmp
 config/scheduler.lock
 config/skill_trash/
 config/skill_trash_index.json
+config/attachments/
 
 # Frontend
 frontend/node_modules/

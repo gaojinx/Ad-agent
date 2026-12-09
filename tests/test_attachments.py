@@ -42,6 +42,40 @@ def test_parse_text_and_cache():
     assert "测试内容" in cached["text"]
 
 
+def test_attachment_survives_process_restart():
+    # 模拟重启：内存清空后仍能按 file_id 从落盘记录恢复
+    record = parse_upload("notes.md", "重启后仍可读".encode("utf-8"), "text/markdown")
+    file_id = record["file_id"]
+    assert attachments._store_path(file_id).exists()
+    with attachments._lock:
+        attachments._cache.clear()
+    restored = attachments.get_attachment(file_id)
+    assert restored is not None
+    assert "重启后仍可读" in restored["text"]
+
+
+def test_expired_disk_attachment_is_purged():
+    import json
+    from datetime import datetime, timedelta
+
+    record = parse_upload("old.txt", "过期内容".encode("utf-8"), "text/plain")
+    file_id = record["file_id"]
+    path = attachments._store_path(file_id)
+    assert path.exists()
+    # 把落盘记录改成已过期，再清空内存模拟重启后读取
+    stale = {
+        **record,
+        "created_at": (
+            datetime.now() - timedelta(seconds=attachments.ATTACHMENT_TTL_SEC + 5)
+        ).isoformat(timespec="seconds"),
+    }
+    path.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+    with attachments._lock:
+        attachments._cache.clear()
+    assert attachments.get_attachment(file_id) is None
+    assert not path.exists()
+
+
 def test_parse_unsupported_type():
     with pytest.raises(AttachmentError):
         parse_upload("virus.exe", b"not a file")
@@ -109,3 +143,15 @@ def test_chat_with_attachment_skips_sql(monkeypatch):
     executed_nodes = [item["node"] for item in result["trace"]]
     assert "answer_attachment" in executed_nodes
     assert "execute_sql" not in executed_nodes
+
+
+def test_chat_with_attachment_marks_sql_valid(monkeypatch):
+    """文件问答不执行 SQL，但响应必须标记 sql_valid=True，避免前端误报“校验未通过”。"""
+    record = parse_upload("cost.csv", b"plan,cost\nA,100\n", "text/csv")
+    monkeypatch.setattr(nodes, "llm_client", FakeAttachmentLLM())
+    monkeypatch.setattr(nodes.db, "execute_select", lambda *a, **k: (_ for _ in ()).throw(AssertionError("附件问答不应执行 SQL")))
+
+    result = run_agent("这个文件里有什么", attachment_ids=[record["file_id"]])
+    assert result["intent"] == "in_scope"
+    assert result["sql"] == ""
+    assert result["sql_valid"] is True

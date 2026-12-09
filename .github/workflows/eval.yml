@@ -1,0 +1,82 @@
+name: eval
+
+# 评估门禁：手动触发（消耗真实 LLM 额度）。
+# 依赖：仓库 secrets.LLM_API_KEY（OpenAI 兼容网关凭据）。
+# 数据用固定种子生成（scripts/gen_data.py 内置 SEED）；Faker 锁 40.69.0
+# 与本地基线一致——Faker 版本变化会改变种子数据，导致 Golden Set 期望漂移。
+on:
+  workflow_dispatch:
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ad_agent
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ad_agent
+      MYSQL_USER_RO: ad_ro
+      MYSQL_PASSWORD_RO: ro_pass_123
+      MYSQL_USER_RW: root
+      MYSQL_PASSWORD_RW: root
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api.longcat.chat/openai/v1' }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || 'LongCat-2.5' }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      # 思考模型的 reasoning token 计入 max_tokens，CI 里显式关闭思考保证延迟与稳定
+      LLM_MODELS: >-
+        [{"name":"longcat","base_url":"${{ vars.LLM_BASE_URL || 'https://api.longcat.chat/openai/v1' }}","model":"${{ vars.LLM_MODEL || 'LongCat-2.5' }}","api_key":"${{ secrets.LLM_API_KEY }}","timeout_sec":60,"thinking":"disabled"}]
+      EMBEDDING_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            "langgraph>=0.2.60" "langchain-core>=0.3.15" "openai>=1.50.0" \
+            "pydantic>=2.8" "pydantic-settings>=2.5" "sqlalchemy>=2.0" \
+            "pymysql>=1.1" "sqlglot>=25.0" "pandas>=2.2" "numpy>=1.26" \
+            "openpyxl>=3.1" "pypdf>=5.0" "python-docx>=1.1" "python-multipart>=0.0.9" \
+            "fastapi>=0.115" "uvicorn[standard]>=0.30" "python-dotenv>=1.0" \
+            "pyyaml>=6.0" "httpx>=0.27" "faker==40.69.0"
+
+      - name: Init database and seed data
+        run: |
+          python scripts/init_db.py
+          python scripts/gen_data.py
+          python scripts/build_meta.py
+
+      - name: Run evaluation
+        run: |
+          python scripts/run_eval.py --mode full --sleep 1 \
+            --json-out eval_latest.json --out eval_report.md
+
+      - name: Gate
+        run: python scripts/eval_gate.py --report eval_latest.json
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: |
+            eval_report.md
+            eval_latest.json

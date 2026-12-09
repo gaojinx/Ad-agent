@@ -1,6 +1,7 @@
 import pytest
 
 from app.config import get_settings
+from app.core import attachments
 from app.core import context as context_store
 from app.skills.registry import reload_skills
 
@@ -13,6 +14,9 @@ def isolate_log_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("SKILL_AUTOLEARN", "0")
     # 不加载运行期自动学习的技能，保证路由测试与真实技能库无关
     monkeypatch.setenv("SKILL_LOAD_AUTO", "0")
+
+    # 附件落盘目录指到临时目录，避免测试写进 config/attachments/
+    monkeypatch.setattr(attachments, "STORE_DIR", tmp_path / "attachments")
 
     # 会话上下文：隔离内存并切断数据库访问（DAO 单测自行注入假引擎）
     context_store.clear_memory()

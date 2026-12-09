@@ -18,7 +18,10 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import text
+
 from app.config import BASE_DIR, get_settings
+from app.core import db
 
 logger = logging.getLogger("ad_agent.scheduler")
 
@@ -36,6 +39,9 @@ _LOCK = threading.Lock()
 _LOOP_TASK: asyncio.Task | None = None
 _RUNNING: set[str] = set()
 _INSTANCE_LOCK: Any = None
+# 多主机互斥：MySQL GET_LOCK 绑定在专用连接上，连接断开锁自动释放
+_SCHED_LOCK_NAME = "ad_agent_scheduler"
+_DB_LOCK_CONN: Any = None
 
 
 def _now() -> datetime:
@@ -454,10 +460,35 @@ def _roll_forward() -> None:
         save_tasks(tasks)
 
 
+def _acquire_db_lock() -> bool:
+    """MySQL GET_LOCK 分布式锁：多主机部署时只有一个实例能启动调度。
+
+    锁绑定在专用连接的会话上，连接断开（进程退出/崩溃）即自动释放；
+    数据库不可用时返回 False，由调用方降级为单机文件锁。
+    """
+    global _DB_LOCK_CONN
+    try:
+        conn = db.get_rw_engine().connect()
+        got = conn.execute(
+            text("SELECT GET_LOCK(:name, 0)"), {"name": _SCHED_LOCK_NAME}
+        ).scalar()
+    except Exception as exc:
+        logger.info("调度分布式锁不可用，降级单机文件锁：%s", exc)
+        return False
+    if got != 1:
+        conn.close()
+        return False
+    _DB_LOCK_CONN = conn
+    logger.info("调度分布式锁已获取（MySQL GET_LOCK %s）", _SCHED_LOCK_NAME)
+    return True
+
+
 def _acquire_instance_lock() -> bool:
     """多副本部署时只允许一个实例跑调度，避免重复推送。"""
     global _INSTANCE_LOCK
-    if _INSTANCE_LOCK is not None:
+    if _INSTANCE_LOCK is not None or _DB_LOCK_CONN is not None:
+        return True
+    if _acquire_db_lock():
         return True
     lock_path = BASE_DIR / "config" / "scheduler.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -480,9 +511,24 @@ def _acquire_instance_lock() -> bool:
 
 
 def _release_instance_lock() -> None:
-    global _INSTANCE_LOCK
+    global _INSTANCE_LOCK, _DB_LOCK_CONN
     handle = _INSTANCE_LOCK
     _INSTANCE_LOCK = None
+    conn = _DB_LOCK_CONN
+    _DB_LOCK_CONN = None
+    if conn is not None:
+        try:
+            conn.execute(
+                text("SELECT RELEASE_LOCK(:name)"), {"name": _SCHED_LOCK_NAME}
+            )
+        except Exception:
+            pass  # 连接已断开时，锁已被服务端随会话释放
+        try:
+            # 不归还连接池：close 才真正断开会话，避免锁被池化连接继续持有
+            conn.detach()
+            conn.close()
+        except Exception:
+            pass
     if handle is None:
         return
     try:
