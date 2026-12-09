@@ -80,6 +80,12 @@ class Settings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
     log_dir: str = "logs"
 
+    # 交付保障
+    cors_origins: str = "*"  # 逗号分隔；生产环境请收紧
+    rate_limit_per_min: int = 30  # 每客户端每分钟请求上限，0 表示关闭
+    data_max_lag_days: int = 2  # 数据截止日落后自然日超过该值即告警
+    task_webhook_url: str = ""  # 定时任务结果推送地址（飞书群机器人或通用 webhook）
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_api_key)

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import __version__
@@ -20,10 +22,11 @@ from app.config import (
     update_runtime_settings,
 )
 from app.core import context as context_store
-from app.core import dashboard, db, eval_report, meta_store, scheduler
+from app.core import dashboard, db, eval_report, freshness, meta_store, scheduler
 from app.core.attachments import MAX_FILE_BYTES, AttachmentError, parse_upload
 from app.core.graph import public_response, run_agent, stream_agent
 from app.core.llm import llm_client
+from app.core.ratelimit import rate_limiter
 from app.skills import (
     empty_skill_trash,
     list_skills,
@@ -51,9 +54,45 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+logger = logging.getLogger("ad_agent.http")
+
+
+def _cors_origins() -> list[str]:
+    origins = [item.strip() for item in get_settings().cors_origins.split(",") if item.strip()]
+    return ["*"] if not origins or "*" in origins else origins
+
+
+_RATE_LIMIT_PATHS = {"/chat", "/chat/stream", "/files/parse", "/report"}
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    settings = get_settings()
+    limit = int(settings.rate_limit_per_min)
+    if limit > 0 and request.method == "POST" and request.url.path in _RATE_LIMIT_PATHS:
+        forwarded = request.headers.get("x-real-ip") or (
+            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        )
+        client = forwarded or (request.client.host if request.client else "-")
+        allowed, retry_after = rate_limiter.hit(f"ip:{client}", limit)
+        if not allowed:
+            logger.warning("rate limited path=%s client=%s", request.url.path, client)
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": f"请求过于频繁，请 {retry_after} 秒后再试",
+                    "code": "rate_limited",
+                    "retry_after": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+    return await call_next(request)
+
+
+# CORS 最后注册（Starlette 后注册的中间件在外层），保证 429 也带跨域头
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -125,7 +164,7 @@ def require_settings_token(
 ) -> None:
     """SETTINGS_TOKEN 非空时校验 X-Settings-Token 请求头；留空表示关闭鉴权。"""
     expected = get_settings().settings_token
-    if expected and x_settings_token != expected:
+    if expected and not secrets.compare_digest(x_settings_token or "", expected):
         raise HTTPException(status_code=401, detail="设置访问令牌缺失或不正确")
 
 
@@ -134,7 +173,10 @@ def require_api_token(
 ) -> None:
     """API_TOKEN 非空时校验 Bearer Token；留空表示关闭鉴权。"""
     expected = get_settings().api_token
-    if expected and authorization != f"Bearer {expected}":
+    if not expected:
+        return
+    scheme, _, provided = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not secrets.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="访问令牌缺失或不正确")
 
 
@@ -229,7 +271,14 @@ def health() -> dict[str, Any]:
         security_warnings.append("API_TOKEN 未配置：/chat、/files/parse 等业务接口无鉴权")
     if not settings.settings_token:
         security_warnings.append("SETTINGS_TOKEN 未配置：设置接口无鉴权")
-    security_warnings.append("CORS allow_origins=*：公网演示前请收紧来源")
+    if "*" in [item.strip() for item in settings.cors_origins.split(",")]:
+        security_warnings.append("CORS allow_origins=*：公网演示前请收紧来源")
+    if settings.rate_limit_per_min <= 0:
+        security_warnings.append("RATE_LIMIT_PER_MIN=0：接口未限流")
+    try:
+        data_health = freshness.check()
+    except Exception as exc:  # noqa: BLE001 - 健康检查不应因新鲜度查询失败而 500
+        data_health = {"ok": False, "latest": "", "lag_days": None, "message": str(exc)}
     return {
         "status": "ok" if db_ok else "degraded",
         "version": __version__,
@@ -237,6 +286,7 @@ def health() -> dict[str, Any]:
         "llm": {"configured": settings.llm_configured, "model": settings.llm_model},
         "vision": {"configured": vision_ready, "model": settings.vision_model},
         "embedding": {"enabled": settings.embedding_enabled, "status": meta_store.embedder.status},
+        "data": data_health,
         "security": {"warnings": security_warnings},
     }
 
@@ -585,3 +635,13 @@ def run_task_now(task_id: str) -> dict[str, Any]:
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     return _task_payload(task)
+
+
+@app.get("/tasks/{task_id}/runs", dependencies=[Depends(require_settings_token)])
+def task_runs(
+    task_id: str, limit: int = Query(20, ge=1, le=100)
+) -> dict[str, Any]:
+    """任务执行历史（最近 N 次，含重试次数与错误）。"""
+    if scheduler.get_task(task_id) is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"items": scheduler.list_runs(task_id, limit)}

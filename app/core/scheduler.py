@@ -8,23 +8,34 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.config import BASE_DIR
+from app.config import BASE_DIR, get_settings
+
+logger = logging.getLogger("ad_agent.scheduler")
 
 TASKS_FILE = BASE_DIR / "config" / "scheduled_tasks.json"
-FREQUENCIES = {"daily", "weekdays"}
+RUNS_FILE = BASE_DIR / "config" / "task_runs.json"
+FREQUENCIES = {"daily", "weekdays", "weekly"}
 DEFAULT_QUESTION = "生成昨日投放日报"
 # 删除的任务在回收站保留天数，到期自动清理
 TRASH_RETENTION_DAYS = 30
+# 单次执行最多尝试次数与执行历史保留条数
+MAX_ATTEMPTS = 3
+MAX_RUNS = 200
 
 _LOCK = threading.Lock()
 _LOOP_TASK: asyncio.Task | None = None
 _RUNNING: set[str] = set()
+_INSTANCE_LOCK: Any = None
 
 
 def _now() -> datetime:
@@ -83,7 +94,14 @@ def compute_next_run(task: dict[str, Any], now: datetime | None = None) -> str:
     candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if candidate <= now:
         candidate += timedelta(days=1)
-    if task.get("frequency") == "weekdays":
+    if task.get("frequency") == "weekly":
+        try:
+            weekday = int(task.get("weekday", 0))
+        except (TypeError, ValueError):
+            weekday = 0
+        while candidate.weekday() != weekday:
+            candidate += timedelta(days=1)
+    elif task.get("frequency") == "weekdays":
         while candidate.weekday() >= 5:
             candidate += timedelta(days=1)
     return candidate.isoformat(timespec="seconds")
@@ -101,11 +119,16 @@ def normalize_task(
         _parse_hhmm(time_text)
     except (ValueError, TypeError):
         time_text = "09:00"
+    try:
+        weekday = int(payload.get("weekday", base.get("weekday", 0)))
+    except (TypeError, ValueError):
+        weekday = 0
     task = {
         "id": base.get("id") or uuid.uuid4().hex[:12],
         "name": str(payload.get("name") or base.get("name") or "未命名任务").strip()[:64],
         "question": str(payload.get("question") or base.get("question") or DEFAULT_QUESTION).strip()[:500],
         "frequency": frequency,
+        "weekday": weekday if 0 <= weekday <= 6 else 0,
         "time": time_text,
         "enabled": bool(payload.get("enabled", base.get("enabled", True))),
         "last_run_at": base.get("last_run_at", ""),
@@ -113,6 +136,8 @@ def normalize_task(
         "last_error": base.get("last_error", ""),
         "last_report": base.get("last_report", ""),
         "last_latency_ms": base.get("last_latency_ms", 0),
+        # 单任务 webhook 优先于全局 TASK_WEBHOOK_URL
+        "webhook": str(payload.get("webhook") or base.get("webhook") or "").strip()[:500],
     }
     task["next_run_at"] = compute_next_run(task)
     return task
@@ -248,7 +273,7 @@ def _update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:
     return updated
 
 
-def _execute_locked(task_id: str) -> dict[str, Any] | None:
+def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | None:
     from app.core.graph import run_agent  # 延迟导入，避免循环依赖
 
     task = get_task(task_id)
@@ -256,34 +281,138 @@ def _execute_locked(task_id: str) -> dict[str, Any] | None:
         return None
     _update_task(task_id, last_status="running", last_error="")
     started = time.perf_counter()
+    last_error = ""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            result = run_agent(str(task.get("question") or DEFAULT_QUESTION))
+            report = str(result.get("report") or "")
+            if result.get("exec_error"):
+                last_error = str(result.get("validate_msg") or "查询执行失败")
+                raise RuntimeError(last_error)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = _update_task(
+                task_id,
+                last_status="success",
+                last_report=report[:8000],
+                last_error="",
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+            )
+            _record_run(task, trigger, "success", latency_ms, attempt, report, "")
+            _notify(updated or task, "success", report, "")
+            return updated
+        except Exception as exc:  # noqa: BLE001 - 执行失败需要落历史并通知
+            last_error = str(exc)[:300]
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(min(2**attempt, 8))
+                continue
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = _update_task(
+                task_id,
+                last_status="failed",
+                last_error=last_error,
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+            )
+            _record_run(task, trigger, "failed", latency_ms, attempt, "", last_error)
+            _notify(updated or task, "failed", "", last_error)
+            return updated
+    return None
+
+
+def _record_run(
+    task: dict[str, Any],
+    trigger: str,
+    status: str,
+    latency_ms: int,
+    attempts: int,
+    report: str,
+    error: str,
+) -> None:
+    record = {
+        "id": uuid.uuid4().hex[:12],
+        "task_id": task.get("id", ""),
+        "task_name": task.get("name", ""),
+        "trigger": trigger,
+        "status": status,
+        "attempts": attempts,
+        "latency_ms": latency_ms,
+        "report_preview": report[:500],
+        "error": error[:300],
+        "finished_at": _now().isoformat(timespec="seconds"),
+    }
+    with _LOCK:
+        try:
+            data = json.loads(RUNS_FILE.read_text(encoding="utf-8"))
+            runs = data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            runs = []
+        runs.append(record)
+        RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = RUNS_FILE.with_suffix(".tmp")
+        temp_path.write_text(
+            json.dumps(runs[-MAX_RUNS:], ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        temp_path.replace(RUNS_FILE)
+
+
+def list_runs(task_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
     try:
-        result = run_agent(str(task.get("question") or DEFAULT_QUESTION))
-        report = str(result.get("report") or "")
-        return _update_task(
-            task_id,
-            last_status="success",
-            last_report=report[:8000],
-            last_error="",
-            last_latency_ms=int((time.perf_counter() - started) * 1000),
-            last_run_at=_now().isoformat(timespec="seconds"),
-        )
-    except Exception as exc:
-        return _update_task(
-            task_id,
-            last_status="failed",
-            last_error=str(exc)[:300],
-            last_latency_ms=int((time.perf_counter() - started) * 1000),
-            last_run_at=_now().isoformat(timespec="seconds"),
-        )
+        data = json.loads(RUNS_FILE.read_text(encoding="utf-8"))
+        runs = data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = [item for item in runs if isinstance(item, dict)]
+    if task_id:
+        items = [item for item in items if item.get("task_id") == task_id]
+    return items[-max(1, min(limit, 100)) :][::-1]
 
 
-def execute_task(task_id: str) -> dict[str, Any] | None:
+def _notify(task: dict[str, Any], status: str, report: str, error: str) -> None:
+    """把执行结果推到 webhook；失败只记日志，不影响任务状态。"""
+    url = str(task.get("webhook") or get_settings().task_webhook_url or "").strip()
+    if not url:
+        return
+    label = "执行成功" if status == "success" else "执行失败"
+    text = (
+        f"【投放分析任务】{task.get('name', '未命名任务')} {label}\n"
+        f"时间：{_now().isoformat(timespec='seconds')}\n"
+    )
+    text += report[:800] if status == "success" else f"错误：{error}"
+    lowered = url.lower()
+    if "feishu" in lowered or "larksuite" in lowered or "/open-apis/bot" in lowered:
+        payload: dict[str, Any] = {"msg_type": "text", "content": {"text": text}}
+    else:
+        payload = {
+            "event": "scheduled_task",
+            "status": status,
+            "task_id": task.get("id", ""),
+            "task_name": task.get("name", ""),
+            "text": text,
+            "report": report[:4000],
+            "error": error,
+        }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:  # noqa: S310 - 地址由运维配置
+            if response.status >= 400:
+                logger.warning("task webhook http %s", response.status)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        logger.warning("task webhook failed: %s", exc)
+
+
+def execute_task(task_id: str, trigger: str = "manual") -> dict[str, Any] | None:
     """同步执行一次任务，供 API 立即执行与调度线程复用。"""
     if task_id in _RUNNING:
         return get_task(task_id)
     _RUNNING.add(task_id)
     try:
-        return _execute_locked(task_id)
+        return _execute_locked(task_id, trigger)
     finally:
         _RUNNING.discard(task_id)
 
@@ -300,7 +429,7 @@ async def _loop() -> None:
                 except ValueError:
                     due = True
                 if due and task["id"] not in _RUNNING:
-                    asyncio.create_task(asyncio.to_thread(execute_task, task["id"]))
+                    asyncio.create_task(asyncio.to_thread(execute_task, task["id"], "schedule"))
         except Exception:  # pragma: no cover - 调度循环不应中断
             pass
         await asyncio.sleep(20)
@@ -325,9 +454,58 @@ def _roll_forward() -> None:
         save_tasks(tasks)
 
 
+def _acquire_instance_lock() -> bool:
+    """多副本部署时只允许一个实例跑调度，避免重复推送。"""
+    global _INSTANCE_LOCK
+    if _INSTANCE_LOCK is not None:
+        return True
+    lock_path = BASE_DIR / "config" / "scheduler.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = open(lock_path, "a+b")  # noqa: SIM115 - 句柄需跨调用持有
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logger.warning("scheduler lock is held by another instance, skip start")
+        return False
+    _INSTANCE_LOCK = handle
+    return True
+
+
+def _release_instance_lock() -> None:
+    global _INSTANCE_LOCK
+    handle = _INSTANCE_LOCK
+    _INSTANCE_LOCK = None
+    if handle is None:
+        return
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
+
+
 def start() -> None:
     global _LOOP_TASK
     if _LOOP_TASK is not None and not _LOOP_TASK.done():
+        return
+    if not _acquire_instance_lock():
         return
     _roll_forward()
     try:
@@ -340,6 +518,7 @@ def start() -> None:
 async def stop() -> None:
     global _LOOP_TASK
     if _LOOP_TASK is None:
+        _release_instance_lock()
         return
     _LOOP_TASK.cancel()
     try:
@@ -347,3 +526,4 @@ async def stop() -> None:
     except asyncio.CancelledError:
         pass
     _LOOP_TASK = None
+    _release_instance_lock()

@@ -19,7 +19,7 @@
 - 结构化日报 + 可执行建议
 - 多轮追问（如“那快手呢”），支持一键开启新对话
 - 多模型配置与切换（统一在设置页维护，主页面不展示模型信息）
-- 定时任务：按天/工作日自动生成投放日报，可立即执行并查看上次报告
+- 定时任务：按天/工作日/每周自动生成投放日报，可立即执行并查看上次报告；失败自动重试 3 次，执行历史落盘，可推送飞书/通用 webhook，多副本部署只允许一个实例调度
 - 上传 CSV/Excel/PDF/Word/图片，解析后参与问答
 - 技能库：内置异常诊断 / 渠道对比 / 日报模板，成功问答可自动沉淀新技能，页面支持启停、删除与恢复
 - 页面化操作：数据看板、评估报告、定时任务、技能与回收站，以及模型 / 数据源 / 外观 / 数据管理设置
@@ -145,6 +145,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ```bash
 cd deploy
+cp .env.example .env   # 必填 API_TOKEN / SETTINGS_TOKEN
 docker compose up -d --build
 ```
 
@@ -153,8 +154,16 @@ docker compose up -d --build
 - MySQL 8.0 首次启动自动建表，agent 使用只读账号查询
 - 前端由 nginx 托管，`/api` 反向代理到 agent；SSE 已关闭缓冲
 - Docker 环境下默认启用 embedding
+- `API_TOKEN` / `SETTINGS_TOKEN` 未配置时 compose 直接拒绝启动，避免无鉴权上线
+- `agent_config` 卷持久化定时任务、执行历史、运行时设置；`agent_skills` 卷持久化自动生成的技能，容器重建不丢
+- `ad-agent` 带 `/health` 健康检查，`frontend` 等后端健康后再启动；三者均 `restart: unless-stopped`
+- 定时任务结果推送：在 `.env` 配 `TASK_WEBHOOK_URL`（飞书群机器人或通用 webhook）
+- 数据滞后阈值：`DATA_MAX_LAG_DAYS`（默认 2 天）
+- 接口限流：`RATE_LIMIT_PER_MIN`（默认 30，0 关闭）；CORS 用 `CORS_ORIGINS` 收紧
 
 如需外部视觉/可观测服务，在 `deploy/.env` 或宿主机环境变量中配置 `VISION_*`、`LANGFUSE_*`。
+
+上线与验收清单见 [doc/P0交付与验收.md](doc/P0交付与验收.md)。
 
 ## ETL 去重演示
 
@@ -236,10 +245,12 @@ curl -X POST http://127.0.0.1:8000/chat \
 | `GET /tasks/trash`、`POST /tasks/trash/{id}/restore` | 任务回收站 / 恢复任务 |
 | `DELETE /tasks/trash/{id}`、`DELETE /tasks/trash` | 彻底删除 / 清空任务回收站 |
 | `POST /tasks/{id}/run` | 立即执行任务并返回最新报告 |
+| `GET /tasks/{id}/runs` | 任务执行历史（状态、重试次数、耗时、错误，需 `SETTINGS_TOKEN`） |
 | `GET /docs` | OpenAPI 文档 |
 
 `API_TOKEN` 非空时，`/chat`、`/chat/stream`、`/report` 需要携带 `Authorization: Bearer <token>`。
 前端可在浏览器 `localStorage` 写入 `ad-agent:api-token`，请求会自动带上该请求头（设置页暂不暴露输入框）。
+`RATE_LIMIT_PER_MIN` 对 `/chat`、`/chat/stream`、`/files/parse`、`/report` 按客户端 IP 限流（优先取 `X-Real-IP`/`X-Forwarded-For`），超限返回 429 与 `Retry-After`。
 
 ## 定时日报
 
@@ -296,12 +307,17 @@ CONTEXT_MEMORY_TURNS=12
 ## 评估
 
 ```bash
-# 完整四组对比
-python scripts/run_eval.py --compare --out eval_report.md
+# 完整四组对比，同时落一份机器可读指标
+python scripts/run_eval.py --compare --json-out eval_latest.json --out eval_report.md
 
 # 分批跑，规避限流
 python scripts/run_eval.py --modes bare,meta --sleep 2 --out eval_bare_meta.md
 python scripts/run_eval.py --mode full --sleep 2 --out eval_full.md
+
+# 发布门禁：正确率 < 90%、危险拦截 < 100%、P95 > 15s 或有失败用例即退出 1
+python scripts/eval_gate.py --report eval_latest.json
+# 或
+make eval-gate
 ```
 
 评估使用快速模式：关闭 LLM 意图识别与日报生成，只评估 SQL 生成、校验、执行和异常识别，以控制耗时与成本。

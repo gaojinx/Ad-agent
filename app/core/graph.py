@@ -17,8 +17,14 @@ from app.core.state import AgentState
 
 
 def route_intent(state: AgentState) -> str:
-    if state.get("intent") != "in_scope":
+    intent = state.get("intent")
+    if intent == "unsafe":
         return "reject"
+    if state.get("action_type"):
+        return "action"
+    if intent == "out_of_scope":
+        # 乱码/缺指标/模型不可用时节点内部会退回拒答
+        return "general_answer"
     if state.get("attachment_context"):
         return "answer_attachment"
     return "retrieve_meta"
@@ -36,7 +42,9 @@ def route_validate(state: AgentState) -> str:
 
 def route_gen_sql(state: AgentState) -> str:
     """合并意图与生成后，域外/危险问题不再进入 SQL 校验链。"""
-    if state.get("intent") in {"out_of_scope", "unsafe"} and not state.get("sql"):
+    if state.get("intent") == "out_of_scope" and not state.get("sql"):
+        return "general_answer"
+    if state.get("intent") == "unsafe" and not state.get("sql"):
         return "reject"
     return "validate_sql"
 
@@ -69,6 +77,8 @@ def build_graph():
     builder.add_node("check_result", nodes.check_result_node)
     builder.add_node("gen_report", nodes.gen_report_node)
     builder.add_node("reject", nodes.reject_node)
+    builder.add_node("general_answer", nodes.general_answer_node)
+    builder.add_node("action", nodes.action_node)
     builder.add_node("trace_log", nodes.trace_log_node)
 
     builder.set_entry_point("intent")
@@ -77,16 +87,20 @@ def build_graph():
         route_intent,
         {
             "reject": "reject",
+            "general_answer": "general_answer",
+            "action": "action",
             "answer_attachment": "answer_attachment",
             "retrieve_meta": "retrieve_meta",
         },
     )
     builder.add_edge("answer_attachment", "trace_log")
+    builder.add_edge("general_answer", "trace_log")
+    builder.add_edge("action", "trace_log")
     builder.add_edge("retrieve_meta", "gen_sql")
     builder.add_conditional_edges(
         "gen_sql",
         route_gen_sql,
-        {"validate_sql": "validate_sql", "reject": "reject"},
+        {"validate_sql": "validate_sql", "reject": "reject", "general_answer": "general_answer"},
     )
     builder.add_conditional_edges(
         "validate_sql",
@@ -152,6 +166,7 @@ def _initial_state(
         "date_start": "",
         "date_end": "",
         "truncated": False,
+        "data_warning": "",
         "boundary_message": "",
         "history": history or [],
         "context_summary": context_summary,
@@ -205,6 +220,18 @@ def _public_anomalies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _intent_title(result: dict[str, Any]) -> str:
+    """拒答场景的用户可见标题：由后端统一措辞，避免前端写死生硬文案。"""
+    if result.get("invalid_question"):
+        return "没太看懂这个问题"
+    intent = result.get("intent")
+    if intent == "out_of_scope":
+        return "这个问题不在投放分析范围内"
+    if intent == "unsafe":
+        return "该请求已被拦截"
+    return ""
+
+
 def public_response(result: dict[str, Any]) -> dict[str, Any]:
     rows = result.get("rows", [])
     columns = result.get("columns", [])
@@ -215,6 +242,12 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "attachments": result.get("attachment_names", []),
         "intent": result.get("intent"),
         "intent_reason": result.get("intent_reason", ""),
+        "intent_title": result.get("reply_title") or _intent_title(result),
+        "invalid_question": bool(result.get("invalid_question", False)),
+        "clarify_question": bool(result.get("clarify_question", False)),
+        "general_answer": bool(result.get("general_answer", False)),
+        "action_type": result.get("action_type", ""),
+        "action_name": result.get("action_name", ""),
         "skill": result.get("skill_name", ""),
         "sql": result.get("sql", ""),
         "sql_valid": result.get("sql_valid", False),
@@ -225,6 +258,8 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "rows": rows,
         "row_count": len(rows),
         "truncated": bool(result.get("truncated", False)),
+        "data_warning": result.get("data_warning", ""),
+        "exec_error": bool(result.get("exec_error", False)),
         "anomalies": _public_anomalies(result.get("anomalies", [])),
         "period_changes": result.get("period_changes", []),
         "time_matched": bool(result.get("time_matched", True)),

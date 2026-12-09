@@ -1,4 +1,4 @@
-.PHONY: help install init gen meta etl up down logs demo api eval eval-batch test lint daily daily-push
+.PHONY: help install init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push
 
 help:
 	@echo "make install  安装依赖"
@@ -11,6 +11,7 @@ help:
 	@echo "make up       Docker Compose 一键启动"
 	@echo "make eval     运行完整四组评估"
 	@echo "make eval-batch 分两批运行评估，规避限流"
+	@echo "make eval-gate 用最近一次指标做发布门禁"
 	@echo "make daily    生成当日投放日报到 reports/"
 	@echo "make daily-push 生成日报并推送企业微信"
 
@@ -45,7 +46,10 @@ logs:
 	docker compose -f deploy/docker-compose.yml logs -f ad-agent
 
 eval:
-	python scripts/run_eval.py --compare --out eval_report.md
+	python scripts/run_eval.py --compare --json-out eval_latest.json --out eval_report.md
+
+eval-gate:
+	python scripts/eval_gate.py --report eval_latest.json
 
 eval-batch:
 	python scripts/run_eval.py --modes bare,meta --sleep 2 --out eval_bare_meta.md

@@ -2,6 +2,7 @@ services:
   mysql:
     image: mysql:8.0
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD_RW:-root_pass_123}
       MYSQL_DATABASE: ${MYSQL_DB:-ad_agent}
@@ -46,6 +47,13 @@ services:
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
       LOG_DIR: /app/logs
+      # 交付必填：为空时 compose 直接拒绝启动，避免裸奔上线
+      API_TOKEN: ${API_TOKEN:?请先在 deploy/.env 配置 API_TOKEN}
+      SETTINGS_TOKEN: ${SETTINGS_TOKEN:?请先在 deploy/.env 配置 SETTINGS_TOKEN}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+      DATA_MAX_LAG_DAYS: ${DATA_MAX_LAG_DAYS:-2}
+      TASK_WEBHOOK_URL: ${TASK_WEBHOOK_URL:-}
     ports:
       - "8000:8000"
     depends_on:
@@ -53,6 +61,22 @@ services:
         condition: service_healthy
     volumes:
       - agent_logs:/app/logs
+      # 持久化运行时配置（技能、定时任务、任务执行历史）与用户技能库
+      - agent_config:/app/config
+      - agent_skills:/app/app/skills/library
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
 
   frontend:
     build:
@@ -61,9 +85,11 @@ services:
       - "8501:80"
     depends_on:
       ad-agent:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
   mysql_data:
   agent_logs:
+  agent_config:
+  agent_skills:

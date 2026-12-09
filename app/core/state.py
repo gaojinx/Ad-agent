@@ -19,6 +19,18 @@ class AgentState(TypedDict, total=False):
     attachment_names: list[str]
     intent: str  # in_scope / out_of_scope / unsafe
     intent_reason: str
+    invalid_question: bool  # 无意义输入（纯数字/符号/单字重复），用于给出“没看懂”而非“超出范围”
+    intent_uncertain: bool  # 未命中关键词但像正常提问：范围判定交给模型，模板兜底不得直接出 SQL
+    clarify_question: bool  # 只给了时间/数字、没给指标，需要反问澄清
+    clarify_message: str  # 反问澄清的完整文案（reject 直接使用）
+    reply_title: str  # 拒答/澄清场景的用户可见标题，优先于默认标题
+    general_answer: bool  # 域外问题已由模型正常回答（末尾附投放分析引导）
+    action_type: str  # 对话动作：create_skill / create_task
+    action_question: str  # 动作要求固化的数据问题（空表示沿用上一轮）
+    action_frequency: str
+    action_time: str
+    action_weekday: int
+    action_name: str  # 已创建的技能名/任务名，供前端标识
     meta_context: list[str]
     sql: str
     sql_valid: bool
@@ -38,6 +50,7 @@ class AgentState(TypedDict, total=False):
     # 追问可继承的上一轮时间范围 ["YYYY-MM-DD", "YYYY-MM-DD"]，本轮带时间时不生效
     inherited_date_range: list[str]
     truncated: bool  # 结果是否因 LIMIT/fetchmany 截断
+    data_warning: str  # 数据新鲜度提醒（滞后或区间超出截止日）
     boundary_message: str  # 模板能力边界文案（对比类问题）
     # 多轮上下文：最近几轮 user/assistant 消息与旧轮次摘要，由 app/core/context.py 注入
     history: list[dict[str, Any]]

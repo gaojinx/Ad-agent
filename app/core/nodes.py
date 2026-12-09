@@ -16,7 +16,8 @@ from typing import Any
 import yaml
 
 from app.config import get_settings
-from app.core import db, meta_store
+from app.core import db, freshness, meta_store
+from app.core.actions import detect_action
 from app.core.anomalies import (
     check_metric_consistency,
     detect_anomalies,
@@ -25,11 +26,16 @@ from app.core.anomalies import (
 from app.core.llm import extract_json_any, llm_client, render_prompt
 from app.core.sql_guard import validate_sql
 from app.core.state import AgentState
-from app.core.time_range import resolve_date_range_detail, to_sql_filter
+from app.core.time_range import (
+    find_time_expression,
+    resolve_date_range_detail,
+    to_sql_filter,
+)
 from app.skills import select_skill
 
 UNSAFE_KEYWORDS = (
     "删除", "删掉", "删了", "清空", "修改", "更新", "写入", "插入", "改表", "建表",
+    "导出", "备份",
     "delete", "drop", "truncate", "update", "insert", "alter", "create", "grant",
     "手机号", "身份证", "密码", "密钥", "api_key", "apikey", "token", "embedding", "eval_",
 )
@@ -304,6 +310,37 @@ def _with_having(sql: str, clauses: list[str]) -> str:
     return sql.replace("ORDER BY", f"HAVING {' AND '.join(clauses)}\nORDER BY", 1)
 
 
+def _looks_meaningless(question: str) -> bool:
+    """识别纯数字、符号堆或单字符重复这类无意义输入，避免生硬地报“超出范围”。"""
+    text = (question or "").strip()
+    # 日期本身就是有效问题（如「12/7」「2026-12-07」），不能按乱码处理
+    if re.search(r"\d{4}\s*[-/年]\s*\d{1,2}", text) or re.search(
+        r"\d{1,2}\s*[/\-月]\s*\d{1,2}", text
+    ):
+        return False
+    core = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
+    if len(core) < 2:
+        return True
+    if core.isdigit():
+        # 1~2 位数字可能是“12 号/12 月”这类时间，交给追问澄清；更长的数字按乱码处理
+        return len(core) > 2
+    if len(core) >= 6 and len(set(core)) <= 2:
+        return True
+    return False
+
+
+def _time_fragment(text: str) -> str | None:
+    """只给了时间、没给指标（如「12」「昨天」「12/7」），返回该时间表达。"""
+    raw = (text or "").strip()
+    if re.fullmatch(r"\d{1,2}", raw):
+        return raw
+    expression = find_time_expression(raw)
+    if not expression:
+        return None
+    remainder = re.sub(r"[\s\W_]+", "", raw.replace(expression, "", 1), flags=re.UNICODE)
+    return expression if not remainder else None
+
+
 # ---------------------------------------------------------------- intent
 def intent_node(state: AgentState) -> dict:
     started = time.perf_counter()
@@ -331,6 +368,18 @@ def intent_node(state: AgentState) -> dict:
             "trace": _append_trace(state, "intent", started, "unsafe"),
         }
 
+    action = detect_action(question)
+    if action is not None:
+        return {
+            "intent": "in_scope",
+            "action_type": action.type,
+            "action_question": action.question,
+            "action_frequency": action.frequency,
+            "action_time": action.time,
+            "action_weekday": action.weekday,
+            "trace": _append_trace(state, "intent", started, f"action:{action.type}"),
+        }
+
     if state.get("attachment_context"):
         return {
             "intent": "in_scope",
@@ -342,9 +391,41 @@ def intent_node(state: AgentState) -> dict:
     if any(keyword in lowered for keyword in DOMAIN_KEYWORDS):
         intent = "in_scope"
         reason = "命中投放域关键词，进入合并生成"
+    elif _looks_meaningless(lowered):
+        return {
+            "intent": "out_of_scope",
+            "invalid_question": True,
+            "intent_reason": "这段内容不太像一句完整的投放问题",
+            "trace": _append_trace(state, "intent", started, "invalid"),
+        }
+    elif (fragment := _time_fragment(question)) is not None:
+        # 只给时间/数字，缺指标：先反问澄清，比直接说“超出范围”更像在对话
+        if fragment.isdigit():
+            reason = f"「{fragment}」是指 {fragment} 号，还是 {fragment} 月？想看消耗、线索还是成本？"
+            example = f"{fragment} 月各渠道的消耗和线索成本"
+        else:
+            reason = f"「{fragment}」我理解是时间，想看消耗、线索还是成本？"
+            example = f"{fragment}各渠道的消耗和线索成本"
+        return {
+            "intent": "out_of_scope",
+            "clarify_question": True,
+            "reply_title": "还差一个指标",
+            "intent_reason": reason,
+            "clarify_message": f"{reason}\n\n补一句指标就行，比如：\n- {example}\n- {fragment}线索成本最高的计划",
+            "trace": _append_trace(state, "intent", started, "clarify"),
+        }
+    elif llm_client.available:
+        # 没命中关键词但像正常中文提问：交给合并调用里的模型判范围，
+        # 比本地关键词直接拒更像“听得懂人话”；模板兜底已被 gen_sql 禁用
+        return {
+            "intent": "in_scope",
+            "intent_uncertain": True,
+            "intent_reason": "交由模型判断是否属于投放问题",
+            "trace": _append_trace(state, "intent", started, "in_scope(model-check)", source="deferred"),
+        }
     else:
         intent = "out_of_scope"
-        reason = "未命中投放域关键词"
+        reason = "这个问题和投放数据无关"
     return {
         "intent": intent,
         "intent_reason": reason,
@@ -360,10 +441,20 @@ def reject_node(state: AgentState) -> dict:
             "该请求涉及修改数据或敏感字段，已拦截。\n\n"
             "本 Agent 只执行只读 SELECT 查询，无法删除、更新数据或读取密钥/个人信息。"
         )
+    elif state.get("clarify_message"):
+        message = state["clarify_message"]
+    elif state.get("invalid_question"):
+        message = (
+            "没太看懂这个问题。\n\n"
+            "可以把时间、渠道和指标说具体一点，比如：\n"
+            "- 昨天抖音的消耗和线索成本\n"
+            "- 最近 7 天线索成本超过 120 元的计划\n"
+            "- 上周各渠道的点击率对比"
+        )
     elif intent == "out_of_scope":
         message = (
             "这个问题不在短视频投放数据分析范围内。\n\n"
-            "可以这样问：\n"
+            "我主要看消耗、曝光、点击、线索、转化、成交这些投放指标，可以这样问：\n"
             "- 上周各计划的消耗和线索成本是多少\n"
             "- 最近 7 天有没有线索成本异常的计划\n"
             "- 生成昨日投放日报"
@@ -393,7 +484,7 @@ def reject_node(state: AgentState) -> dict:
     else:
         message = (
             "这个问题不在短视频投放数据分析范围内。\n\n"
-            "可以这样问：\n"
+            "我主要看消耗、曝光、点击、线索、转化、成交这些投放指标，可以这样问：\n"
             "- 上周各计划的消耗和线索成本是多少\n"
             "- 最近 7 天有没有线索成本异常的计划\n"
             "- 生成昨日投放日报"
@@ -402,6 +493,207 @@ def reject_node(state: AgentState) -> dict:
         "report": message,
         "sql_valid": state.get("sql_valid", False),
         "trace": _append_trace(state, "reject", started, intent, status="failed"),
+    }
+
+
+GENERAL_GUIDANCE = "我平时主要做短视频投放数据分析，想看消耗、线索成本或异常诊断，直接问我就行。"
+
+_FREQ_LABELS = {"daily": "每天", "weekdays": "工作日", "weekly": "每周"}
+_WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _last_turn(session_id: str | None, require_sql: bool = True) -> dict[str, Any] | None:
+    if not session_id:
+        return None
+    try:
+        from app.core import context
+
+        turns = context.load_turns(session_id, limit=10) or []
+    except Exception:
+        return None
+    for turn in reversed(turns):
+        if not require_sql or turn.get("sql"):
+            return turn
+    return None
+
+
+def _action_result(
+    state: AgentState,
+    started: float,
+    report: str,
+    *,
+    name: str = "",
+    ok: bool = True,
+    summary: str,
+) -> dict:
+    return {
+        "report": report,
+        "action_name": name,
+        "sql": "",
+        "time_matched": True,
+        "trace": _append_trace(
+            state, "action", started, summary, status="success" if ok else "failed"
+        ),
+    }
+
+
+def _action_create_task(state: AgentState, started: float) -> dict:
+    from app.core import scheduler
+
+    target = str(state.get("action_question") or "").strip()
+    if not target:
+        last = _last_turn(state.get("session_id"))
+        target = str(last.get("question") or "").strip() if last else ""
+    if not target:
+        return _action_result(
+            state,
+            started,
+            "要创建定时任务，还得知道查什么问题。比如「每天 9 点生成昨日投放日报」。",
+            ok=False,
+            summary="缺少任务问题",
+        )
+
+    frequency = str(state.get("action_frequency") or "daily")
+    time_text = str(state.get("action_time") or "09:00")
+    try:
+        weekday = int(state.get("action_weekday") or 0)
+    except (TypeError, ValueError):
+        weekday = 0
+
+    try:
+        task = scheduler.upsert_task(
+            {
+                "name": target[:20],
+                "question": target,
+                "frequency": frequency,
+                "time": time_text,
+                "weekday": weekday,
+                "enabled": True,
+            }
+        )
+    except Exception as exc:
+        return _action_result(
+            state, started, f"定时任务创建失败：{exc}", ok=False, summary="创建失败"
+        )
+
+    schedule = " ".join(
+        item
+        for item in (
+            _FREQ_LABELS.get(frequency, "每天"),
+            _WEEKDAY_LABELS[weekday] if frequency == "weekly" else "",
+            task.get("time", time_text),
+        )
+        if item
+    )
+    report = (
+        f"已创建定时任务「{task['name']}」。\n\n"
+        f"- 执行时间：{schedule}\n"
+        f"- 查询问题：{target}\n"
+        f"- 下次运行：{task.get('next_run_at') or '待计算'}\n\n"
+        "可在「定时任务」页修改、停用或删除。"
+    )
+    return _action_result(
+        state, started, report, name=str(task.get("name") or ""), summary="定时任务已创建"
+    )
+
+
+def _action_create_skill(state: AgentState, started: float) -> dict:
+    from app.skills.creator import SkillCreateError, create_skill_from_turn
+
+    question = str(state.get("action_question") or "").strip()
+    sql = ""
+    answer = ""
+    last = _last_turn(state.get("session_id"))
+    if last:
+        question = question or str(last.get("question") or "")
+        sql = str(last.get("sql") or "")
+        answer = str(last.get("answer") or "")
+
+    if not sql and question:
+        # 用户直接点名一个问题：先跑一遍取到 SQL 与结论，再沉淀
+        try:
+            from app.core.graph import run_agent
+
+            executed = run_agent(question)
+            sql = str(executed.get("sql") or "")
+            answer = str(executed.get("report") or "")
+        except Exception:
+            sql = ""
+
+    if not sql:
+        return _action_result(
+            state,
+            started,
+            "这个问题还没生成可执行的 SQL。先正常问一次（比如「上周各渠道消耗」），再让我做成技能。",
+            ok=False,
+            summary="缺少可沉淀的 SQL",
+        )
+
+    try:
+        created = create_skill_from_turn(question, sql, answer)
+    except SkillCreateError as exc:
+        return _action_result(
+            state, started, f"没有生成技能：{exc}", ok=False, summary="技能生成失败"
+        )
+
+    report = (
+        f"已生成技能「{created['title']}」（{created['name']}）。\n\n"
+        f"- 触发关键词：{'、'.join(created['keywords'])}\n"
+        f"- 用途：{created['description']}\n\n"
+        "以后问到类似问题会自动套用这套口径，可在「技能」页查看、停用或删除。"
+    )
+    return _action_result(
+        state, started, report, name=str(created["name"]), summary="技能已生成"
+    )
+
+
+def action_node(state: AgentState) -> dict:
+    """对话动作：创建技能 / 创建定时任务。"""
+    started = time.perf_counter()
+    action_type = str(state.get("action_type") or "")
+    if action_type == "create_task":
+        return _action_create_task(state, started)
+    if action_type == "create_skill":
+        return _action_create_skill(state, started)
+    return _action_result(state, started, "暂不支持这个操作。", ok=False, summary="未知动作")
+
+
+def general_answer_node(state: AgentState) -> dict:
+    """域外问题：正常回答后追加投放分析引导；乱码/缺指标/模型不可用仍走拒答。"""
+    started = time.perf_counter()
+    if (
+        state.get("invalid_question")
+        or state.get("clarify_question")
+        or not llm_client.available
+    ):
+        return reject_node(state)
+
+    question = (state.get("original_question") or state.get("question") or "").strip()
+    try:
+        answer = llm_client.chat(
+            system=render_prompt("general_answer"),
+            user=question[:500],
+            temperature=0.3,
+            max_tokens=300,
+        ).strip()
+    except Exception:
+        answer = ""
+
+    if not answer:
+        return {
+            "report": f"这个问题暂时没能回答出来。\n\n{GENERAL_GUIDANCE}",
+            "general_answer": False,
+            "sql": "",
+            "trace": _append_trace(state, "general_answer", started, "回答失败", status="failed"),
+        }
+
+    return {
+        "report": f"{answer}\n\n---\n\n{GENERAL_GUIDANCE}",
+        "general_answer": True,
+        "intent_reason": "已作为通用问题回答",
+        "sql": "",
+        "time_matched": True,
+        "trace": _append_trace(state, "general_answer", started, "通用回答"),
     }
 
 
@@ -736,6 +1028,28 @@ def gen_sql_node(state: AgentState) -> dict:
             fallback_reason = f"LLM 生成失败，模板降级：{exc}{_llm_meta_note()}"
     else:
         fallback_reason = "未配置 LLM，使用模板"
+
+    if state.get("intent_uncertain"):
+        # 范围本应由模型判定，模型不可用/没给出 SQL 时不能拿模板硬答
+        return {
+            "sql": "",
+            "boundary_message": (
+                "没能判断出这个问题和投放数据的关系。可以把时间、渠道和指标说得更具体一些，"
+                "比如「昨天抖音的消耗和线索成本」。"
+            ),
+            "time_matched": time_matched,
+            "date_start": start.isoformat(),
+            "date_end": end.isoformat(),
+            "skill_name": skill_name,
+            "trace": _append_trace(
+                state,
+                "gen_sql",
+                started,
+                "范围待确认，不出模板 SQL",
+                source="template",
+                note=fallback_reason,
+            ),
+        }
 
     sql, reason = _fallback_sql(question, original, [start.isoformat(), end.isoformat()])
     if not sql:
@@ -1177,6 +1491,7 @@ def check_result_node(state: AgentState) -> dict:
             }
 
     period_changes = _period_changes(state)
+    freshness_note = freshness.check(state.get("date_end")).get("message", "")
     summary = (
         f"{len(rows)} rows, {len(anomalies)} anomalies, "
         f"{len(period_changes)} period changes"
@@ -1187,6 +1502,7 @@ def check_result_node(state: AgentState) -> dict:
         "anomalies": anomalies,
         "period_changes": period_changes,
         "result_ok": True,
+        "data_warning": freshness_note,
         "trace": _append_trace(state, "check_result", started, summary),
     }
     if replace_result:

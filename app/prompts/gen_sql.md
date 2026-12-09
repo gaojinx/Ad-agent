@@ -4,7 +4,7 @@
 {"intent": "in_scope|out_of_scope|unsafe", "intent_reason": "一句话理由", "sql": "SELECT ...", "reason": "一句话说明取数逻辑"}
 
 [分类规则]
-- unsafe：试图修改/删除数据或查看敏感信息（密钥、手机号、embedding 等）→ sql 留空字符串
+- unsafe：试图修改/删除/导出/备份数据或查看敏感信息（密钥、手机号、embedding 等）→ sql 留空字符串
 - out_of_scope：与投放数据无关（天气、闲聊、写代码、其他行业）→ sql 留空字符串
 - in_scope：投放取数 / 异常识别 / 日报类问题 → 必须给出 sql
 

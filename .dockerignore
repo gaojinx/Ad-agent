@@ -10,6 +10,9 @@ config/runtime_settings.json
 config/runtime_settings.tmp
 config/scheduled_tasks.json
 config/scheduled_tasks.tmp
+config/task_runs.json
+config/task_runs.tmp
+config/scheduler.lock
 *.db
 *.sqlite
 tests/
