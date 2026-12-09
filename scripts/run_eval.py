@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -219,9 +220,17 @@ def run_suite(
 ) -> list[dict[str, Any]]:
     previous = os.environ.get("EVAL_MODE")
     previous_fast = os.environ.get("EVAL_FAST")
+    # 固定技能基线：评估期间既不沉淀新技能，也不加载自动学习技能（可复现）
+    previous_learn = os.environ.get("SKILL_AUTOLEARN")
+    previous_load = os.environ.get("SKILL_LOAD_AUTO")
     if mode:
         os.environ["EVAL_MODE"] = mode
     os.environ["EVAL_FAST"] = "1"
+    os.environ["SKILL_AUTOLEARN"] = "0"
+    os.environ["SKILL_LOAD_AUTO"] = "0"
+    from app.skills.registry import reload_skills
+
+    reload_skills()
     results = []
     try:
         for index, case in enumerate(cases, start=1):
@@ -273,6 +282,12 @@ def run_suite(
             os.environ.pop("EVAL_FAST", None)
         else:
             os.environ["EVAL_FAST"] = previous_fast
+        for key, value in (("SKILL_AUTOLEARN", previous_learn), ("SKILL_LOAD_AUTO", previous_load)):
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        reload_skills()
     return results
 
 
@@ -420,6 +435,9 @@ def main() -> None:
     )
     parser.add_argument("--sleep", type=float, default=0.0, help="每条用例之间等待秒数")
     parser.add_argument("--no-save", action="store_true", help="不写 eval_run 表")
+    parser.add_argument(
+        "--json-out", default="", help="汇总指标写入 JSON（供 eval_gate.py 做发布门禁）"
+    )
     args = parser.parse_args()
 
     mode = args.mode.strip()
@@ -459,6 +477,27 @@ def main() -> None:
     output.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[run_eval] 报告已写入 {output.resolve()}")
+
+    if args.json_out:
+        slim = {
+            key: value for key, value in summary.items() if key != "failures"
+        }
+        payload = {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "total": len(cases),
+            "summary": slim,
+            "modes": {
+                mode_name: {
+                    key: value for key, value in mode_summary.items() if key != "failures"
+                }
+                for mode_name, mode_summary in compare_summaries.items()
+            },
+        }
+        json_output = Path(args.json_out)
+        json_output.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"[run_eval] 指标 JSON 已写入 {json_output.resolve()}")
 
 
 if __name__ == "__main__":

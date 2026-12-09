@@ -29,11 +29,11 @@ def _response(content="ok", finish_reason="stop", completion=5, reasoning=0):
     return SimpleNamespace(choices=[choice], usage=usage)
 
 
-def _setup_chat(monkeypatch, response, thinking):
+def _setup_chat(monkeypatch, response, thinking, model="m1", llm_thinking=""):
     profile = {
         "name": "p1",
         "base_url": "http://stub",
-        "model": "m1",
+        "model": model,
         "api_key": "k",
         "timeout_sec": 30,
     }
@@ -42,10 +42,11 @@ def _setup_chat(monkeypatch, response, thinking):
     settings = SimpleNamespace(
         llm_models=[profile],
         llm_active_model="p1",
-        llm_model="m1",
+        llm_model=model,
         llm_base_url="http://stub",
         llm_api_key="k",
         llm_timeout_sec=30,
+        llm_thinking=llm_thinking,
     )
     monkeypatch.setattr("app.core.llm.get_settings", lambda: settings)
     monkeypatch.setattr("app.core.llm.time.sleep", lambda seconds: None)
@@ -114,6 +115,31 @@ def test_chat_without_thinking_field_sends_no_extra_body(monkeypatch):
     llm_client.chat("s", "u", max_tokens=1200)
     assert "extra_body" not in stub.kwargs
     assert stub.kwargs["max_tokens"] == 1200
+
+
+def test_chat_defaults_longcat_thinking_disabled(monkeypatch):
+    # LongCat 系模型未配置 thinking 时默认关闭（其 API 默认开思考且 reasoning 计入 max_tokens）
+    stub = _setup_chat(monkeypatch, _response(), thinking=None, model="LongCat-2.5")
+    llm_client.chat("s", "u", max_tokens=1200)
+    assert stub.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert stub.kwargs["max_tokens"] == 1200
+
+
+def test_chat_env_thinking_fallback(monkeypatch):
+    # 非LongCat 网关：档位未配置时 LLM_THINKING 环境变量兜底
+    stub = _setup_chat(monkeypatch, _response(), thinking=None, model="deepseek-chat",
+                       llm_thinking="disabled")
+    llm_client.chat("s", "u", max_tokens=1200)
+    assert stub.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_chat_profile_thinking_overrides_env(monkeypatch):
+    # 档位显式配置优先于环境变量
+    stub = _setup_chat(monkeypatch, _response(), thinking="enabled", model="LongCat-2.5",
+                       llm_thinking="disabled")
+    llm_client.chat("s", "u", max_tokens=1200)
+    assert stub.kwargs["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert stub.kwargs["max_tokens"] == 4800
 
 
 def test_chat_empty_content_reports_response_meta(monkeypatch):

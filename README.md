@@ -69,7 +69,7 @@
 
 ### 1. 环境
 
-- Python 3.11+（3.11~3.13 可选 sentence-transformers；3.14+ 使用内置哈希向量，无需额外依赖）
+- Python 3.11+（3.11~3.13 随 requirements 可选安装 sentence-transformers；3.14+ 默认内置哈希向量，3.15+ 也可手动 `pip install sentence-transformers` 启用本地 BGE 真向量——PyPI 已有 cp315 轮子。CI 为控制时长默认走哈希降级，部署要真向量可装依赖或配 `EMBEDDING_API_*` 远端）
 - MySQL 8.0+
 
 ```bash
@@ -101,6 +101,8 @@ LLM_MODEL=LongCat-2.5
 LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_MODEL=deepseek-chat
 ```
+
+**思考模型开关**：LongCat 系模型 API 默认开启思考，且 reasoning token 计入 `max_tokens`（延迟高、JSON 易被截断）。代码已内置默认：LongCat 系未显式配置时自动 `thinking: disabled`，其他网关不传该参数。优先级：模型档位 `thinking` 字段 > 环境变量 `LLM_THINKING`（`enabled`/`disabled`，留空走上述默认）。要开思考（如复杂归因问句）在「设置」页模型档位里配 `thinking: enabled`，代码会自动把 `max_tokens` 放大 4 倍留余量。
 
 图片解析使用 OpenAI 兼容视觉接口。`VISION_BASE_URL` / `VISION_API_KEY` 留空时复用 LLM 配置，只需填模型名：
 
@@ -355,9 +357,7 @@ make eval-gate
 - 异常识别召回从 66.7% 提升到 100%，case 18/22 由“确定性补查 + 数据异常窗口覆盖最新日”共同修复
 - case 11 的渠道列缺失由“维度列缺失重试”修复
 
-明细见 [eval_report.md](eval_report.md)。中间过程数据保留在 [eval_report_full_retry.md](eval_report_full_retry.md)。
-
-模板链路基线 30/30 保留在 [eval_report_template.md](eval_report_template.md)。
+明细见 [eval_report.md](eval_report.md)（历史中间过程报告已收敛删除，模板链路基线结论为 30/30）。
 
 评估集结构：
 

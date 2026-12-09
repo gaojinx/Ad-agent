@@ -1691,11 +1691,13 @@ def _time_note(state: AgentState) -> str:
     return "> 未识别到明确时间范围，默认按最近 7 天统计。\n\n"
 
 
-def _period_line(changes: list[dict]) -> str:
-    """只保留变化最大的一条环比，避免报告变成表格堆叠。"""
+def _period_line(changes: list[dict], question: str = "") -> str:
+    """优先展示用户所问指标的环比；未命中再取变化最大的一条。"""
     if not changes:
         return ""
-    top = max(changes, key=lambda item: abs(float(item.get("change", 0) or 0)))
+    asked = set(_asked_metrics(question))
+    pool = [item for item in changes if item.get("metric") in asked] or changes
+    top = max(pool, key=lambda item: abs(float(item.get("change", 0) or 0)))
     change = float(top.get("change", 0) or 0)
     direction = "上升" if change >= 0 else "下降"
     return (
@@ -1744,6 +1746,17 @@ def _fallback_report(state: AgentState) -> str:
     )
 
 
+def _data_scope_note(state: AgentState, visible_limit: int = 30) -> str:
+    """告知模型结果规模与截断情况，避免在局部数据上冒充全量结论。"""
+    total = len(state.get("rows", []))
+    parts = [f"共 {total} 行结果"]
+    if total > visible_limit:
+        parts.append(f"下面只展示前 {visible_limit} 行，结论必须注明仅基于所列行")
+    if state.get("truncated"):
+        parts.append("查询结果因行数上限被截断，合计只能表述为“所列 N 项”")
+    return "；".join(parts) + "。"
+
+
 def gen_report_node(state: AgentState) -> dict:
     started = time.perf_counter()
     rows = state.get("rows", [])
@@ -1751,15 +1764,20 @@ def gen_report_node(state: AgentState) -> dict:
 
     if llm_client.available and rows and not _eval_fast():
         try:
-            data = json.dumps(rows[:20], ensure_ascii=False, default=str)
+            data = json.dumps(rows[:30], ensure_ascii=False, default=str)
             anomaly_data = json.dumps(anomalies[:10], ensure_ascii=False, default=str)
+            period_data = json.dumps(
+                state.get("period_changes", [])[:5], ensure_ascii=False, default=str
+            )
             raw = llm_client.chat(
                 "你是短视频投放数据分析师，只输出 JSON。",
                 render_prompt(
                     "gen_report",
                     question=state.get("question", ""),
+                    data_scope=_data_scope_note(state),
                     data=data,
                     anomalies=anomaly_data,
+                    period_changes=period_data or "无",
                 ),
                 json_mode=True,
                 temperature=0.2,
@@ -1781,6 +1799,7 @@ def gen_report_node(state: AgentState) -> dict:
                         answer,
                         suggestions,
                         state.get("period_changes", []),
+                        _current_question(state),
                     ),
                     "trace": _append_trace(
                         state, "gen_report", started, "llm", source="llm", tokens=_usage()

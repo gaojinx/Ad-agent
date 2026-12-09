@@ -33,6 +33,12 @@ $date_range
 [技能指引]
 $skill_guidance
 
+[示例]（展示期望的 SQL 形态，时间范围以[已解析时间范围]为准）
+问题：最近7天各渠道的消耗和线索成本
+{"intent": "in_scope", "intent_reason": "渠道维度取数", "sql": "SELECT p.channel, ROUND(SUM(s.cost), 2) AS cost, ROUND(SUM(s.cost) / NULLIF(SUM(s.leads), 0), 2) AS cpl FROM ad_stat s JOIN ad_plan p ON p.plan_id = s.plan_id WHERE s.stat_date BETWEEN '...起' AND '...止' GROUP BY p.channel ORDER BY cost DESC LIMIT 500", "reason": "按渠道聚合消耗与CPL"}
+问题：最近7天有没有线索成本异常的计划
+{"intent": "in_scope", "intent_reason": "计划级异常识别", "sql": "SELECT p.plan_id, p.plan_name, ROUND(SUM(s.cost), 2) AS cost, SUM(s.leads) AS leads, ROUND(SUM(s.cost) / NULLIF(SUM(s.leads), 0), 2) AS cpl, ROUND(SUM(s.click) / NULLIF(SUM(s.impression), 0), 4) AS ctr, ROUND(SUM(s.revenue) / NULLIF(SUM(s.cost), 0), 2) AS roi FROM ad_stat s JOIN ad_plan p ON p.plan_id = s.plan_id WHERE s.stat_date BETWEEN '...起' AND '...止' GROUP BY p.plan_id, p.plan_name ORDER BY cost DESC LIMIT 500", "reason": "返回计划与全部指标列供异常判断，不在 SQL 里过滤异常"}
+
 [上一轮错误，若有]
 $validate_msg
 

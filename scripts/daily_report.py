@@ -18,14 +18,72 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core.graph import run_agent
+from app.core.meta_store import build_column_meta
 
 REPORT_DIR = Path("reports")
 WECOM_MARKDOWN_LIMIT = 4096  # 企业微信 markdown 消息字节上限
+TABLE_ROW_LIMIT = 15
+
+
+def _fmt(value) -> str:
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, float):
+        return f"{value:,.2f}"
+    return str(value)
+
+
+def _data_table(columns: list[str], rows: list[dict], limit: int = TABLE_ROW_LIMIT) -> str:
+    """核心数据表：column_meta 中文标签，最多 limit 行。"""
+    if not rows:
+        return "_无数据_"
+    meta = {item["key"]: item for item in build_column_meta(columns)}
+    preferred = ("plan_name", "channel", "creative_title", "cost", "leads", "cpl",
+                 "ctr", "cvr", "roi", "cpm", "impression", "click", "revenue")
+    selected = [column for column in columns if column in preferred] or columns[:6]
+    header = [meta.get(column, {}).get("label", column) for column in selected]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("---" for _ in selected) + " |",
+    ]
+    for row in rows[:limit]:
+        cells = []
+        for column in selected:
+            raw = row.get(column)
+            if meta.get(column, {}).get("type") == "percent" and isinstance(raw, (int, float)):
+                cells.append(f"{raw * 100:.2f}%")
+            else:
+                cells.append(_fmt(raw))
+        lines.append("| " + " | ".join(cells) + " |")
+    if len(rows) > limit:
+        lines.append(f"\n_仅展示前 {limit} 行，共 {len(rows)} 行。_")
+    return "\n".join(lines)
+
+
+def _anomaly_table(anomalies: list[dict], limit: int = 10) -> str:
+    if not anomalies:
+        return "无"
+    lines = ["| 指标 | 对象 | 当前值 | 阈值 | 偏离 |", "| --- | --- | --- | --- | --- |"]
+    for item in anomalies[:limit]:
+        level = "高" if item.get("level") == "high" else "低"
+        label = item.get("metric_label") or item.get("metric_name") or item.get("metric", "")
+        lines.append(
+            f"| {label} [{level}] | {item.get('object', '')} | {item.get('value', '')}"
+            f" | {item.get('threshold', '')} | {item.get('ratio') or item.get('deviation') or '-'} |"
+        )
+    return "\n".join(lines)
 
 
 def build_report(question: str) -> tuple[str, str]:
+    """报告 = 对话式结论 + 核心数据表 + 异常表（落盘文件给人离线看，不能只有结论）。"""
     result = run_agent(question)
-    return result.get("report", ""), result.get("request_id", "")
+    report = result.get("report", "")
+    rows = result.get("rows", [])
+    sections = [report]
+    if rows:
+        sections.append("## 核心数据\n\n" + _data_table(result.get("columns", []), rows))
+        sections.append("## 异常提醒\n\n" + _anomaly_table(result.get("anomalies", [])))
+    return "\n\n".join(sections), result.get("request_id", "")
 
 
 def push_wecom(content: str, webhook: str) -> None:

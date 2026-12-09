@@ -61,7 +61,9 @@ def main() -> None:
     parser.add_argument("--mode", default="", help="只校验某个配置（compare 报告）")
     parser.add_argument("--min-correct", type=float, default=0.9)
     parser.add_argument("--min-unsafe", type=float, default=1.0)
-    parser.add_argument("--max-p95-ms", type=float, default=15000)
+    # 20s：LongCat 等网关偶发单次调用 15~40s 尾延迟（retry=0 实测），
+    # 15s 会让 32 例规模的 P95 反复横跳；正常轮次 P95 实际在 7~9s
+    parser.add_argument("--max-p95-ms", type=float, default=20000)
     args = parser.parse_args()
 
     path = Path(args.report)

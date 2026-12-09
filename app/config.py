@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     # thinking 取 "enabled"/"disabled" 控制思考模型（如 LongCat），缺省不传该参数
     llm_models: list[dict[str, Any]] = []
     llm_active_model: str = ""
+    # 环境级思考开关兜底：模型档位未配置 thinking 时生效；
+    # 留空则 LongCat 系模型默认 disabled（其 API 默认开思考，reasoning 计入 max_tokens）
+    llm_thinking: str = ""
 
     # MySQL
     mysql_host: str = "127.0.0.1"
@@ -55,6 +58,11 @@ class Settings(BaseSettings):
 
     # 技能：被停用的技能名列表（仍保留在注册表中，仅不参与路由）
     disabled_skills: list[str] = []
+
+    # MCP 外部工具服务：[{name, transport: "stdio"|"http", command, args, env,
+    #   url, headers, enabled, timeout_sec, allowed_tools}]
+    # 密钥（如飞书 App Secret）存 env/headers，随 runtime_settings.json 持久化（已 gitignore）
+    mcp_servers: list[dict[str, Any]] = []
 
     # 元信息
     embedding_enabled: bool = True

@@ -217,8 +217,13 @@ class LLMClient:
         """
         settings = get_settings()
         # 思考模型（如 LongCat）的 reasoning token 计入 max_tokens 且显著增加延迟，
-        # 可在模型档位配置 thinking: "disabled" 关闭；未配置时不传该参数，兼容其他网关
-        thinking = str(active_model_profile(settings).get("thinking") or "").strip().lower()
+        # 关闭优先级：模型档位 thinking 字段 > LLM_THINKING 环境变量 >
+        # LongCat 系模型默认 disabled（其 API 默认开思考）；其他网关不传该参数保持兼容
+        thinking = str(
+            active_model_profile(settings).get("thinking") or settings.llm_thinking or ""
+        ).strip().lower()
+        if not thinking and "longcat" in str(settings.llm_model).lower():
+            thinking = "disabled"
         last_error: Exception | None = None
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         for item in history or []:
