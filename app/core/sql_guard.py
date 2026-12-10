@@ -3,11 +3,15 @@
 按文档 7.4 的顺序执行：语句类型 -> 表白名单 -> 敏感字段 -> 无害化补全（LIMIT）
 -> 字段存在性。判定基于 sqlglot AST；注释剥离只在原样解析失败时兜底，
 避免破坏字符串字面量。
+
+表白名单 = 静态核心表 ∪ imported_table 登记的导入表（强制 imp_ 前缀），
+详见 app/core/data_import.py；DB 不可用时回落静态集合（fail-closed）。
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 
 import sqlglot
@@ -15,7 +19,49 @@ from sqlglot import exp
 
 from app.config import get_settings
 
-ALLOWED_TABLES = {"ad_plan", "ad_creative", "ad_stat", "ad_metric_meta"}
+# 静态核心表：随代码库发布，不经导入流程
+BASE_ALLOWED_TABLES = {"ad_plan", "ad_creative", "ad_stat", "ad_metric_meta"}
+# 兼容旧引用（仅本模块内部使用）
+ALLOWED_TABLES = BASE_ALLOWED_TABLES
+
+_ALLOWED_CACHE: tuple[float, frozenset[str]] | None = None
+_ALLOWED_TTL_SEC = 60
+
+
+def allowed_tables() -> frozenset[str]:
+    """静态核心表 ∪ 导入登记表（带 60s 进程缓存）。
+
+    登记表不可达时回落静态集合——新导入表会暂时被拒（安全方向失败），
+    缓存过期或导入后主动失效即恢复。
+    """
+    global _ALLOWED_CACHE
+    now = time.time()
+    if _ALLOWED_CACHE and now - _ALLOWED_CACHE[0] < _ALLOWED_TTL_SEC:
+        return _ALLOWED_CACHE[1]
+    extra: set[str] = set()
+    try:
+        from sqlalchemy import text
+
+        from app.core import db
+
+        with db.get_read_engine().connect() as conn:
+            rows = conn.execute(text("SELECT table_name FROM imported_table")).scalars()
+            extra = {
+                str(row).lower()
+                for row in rows
+                if str(row).lower().startswith("imp_")
+            }
+    except Exception:
+        extra = set()
+    result = frozenset(BASE_ALLOWED_TABLES | extra)
+    _ALLOWED_CACHE = (now, result)
+    return result
+
+
+def reset_allowed_cache() -> None:
+    """导入/删除表后主动失效白名单缓存。"""
+    global _ALLOWED_CACHE
+    _ALLOWED_CACHE = None
 SENSITIVE_COLUMNS = {"embedding"}
 SENSITIVE_TABLES = {"ad_metric_meta"}
 SENSITIVE_TABLE_PREFIXES = ("eval_",)
@@ -122,6 +168,7 @@ def validate_sql(
     max_rows: int = 500,
     known_columns: dict[str, set[str]] | None = None,
     allowed_db: str | None = None,
+    table_whitelist: frozenset[str] | set[str] | None = None,
 ) -> GuardResult:
     sql = (sql or "").strip().rstrip(";").strip()
     if not sql:
@@ -145,13 +192,14 @@ def validate_sql(
 
     # 2. 表白名单（排除 CTE 名称）+ 库限定符校验
     target_db = (allowed_db if allowed_db is not None else get_settings().mysql_db).lower()
+    whitelist = table_whitelist if table_whitelist is not None else allowed_tables()
     cte_names = {cte.alias_or_name.lower() for cte in statement.find_all(exp.CTE)}
     tables = []
     for table in statement.find_all(exp.Table):
         name = table.name.lower()
         if not name or name in cte_names:
             continue
-        if name not in ALLOWED_TABLES:
+        if name not in whitelist:
             return _fail(f"表 {name} 不在查询白名单内")
         db_name = (table.db or table.catalog or "").lower()
         if db_name and target_db and db_name != target_db:

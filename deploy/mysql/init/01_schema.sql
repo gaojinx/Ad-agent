@@ -104,6 +104,16 @@ CREATE TABLE IF NOT EXISTS chat_turn (
   KEY idx_session_time (session_id, created_at)
 ) COMMENT='多轮会话轮次';
 
+-- 数据导入登记（app/core/data_import.py：sql_guard 动态白名单的唯一来源，表名恒为 imp_ 前缀）
+CREATE TABLE IF NOT EXISTS imported_table (
+  table_name   VARCHAR(64) PRIMARY KEY COMMENT '恒为 imp_ 前缀',
+  display_name VARCHAR(128) NOT NULL DEFAULT '',
+  description  TEXT COMMENT '表文档（同步写入 ad_metric_meta，供 NL2SQL 理解）',
+  source_file  VARCHAR(255) DEFAULT '',
+  row_count    INT NOT NULL DEFAULT 0,
+  created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+) COMMENT='数据导入登记';
+
 -- 只读账号：Agent 运行时只使用该账号
 CREATE USER IF NOT EXISTS 'ad_ro'@'%' IDENTIFIED BY 'ro_pass_123';
 GRANT SELECT ON ad_agent.* TO 'ad_ro'@'%';
