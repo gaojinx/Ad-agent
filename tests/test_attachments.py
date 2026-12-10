@@ -28,10 +28,12 @@ def test_parse_csv_table():
 
 
 def test_table_preview_marks_truncation():
-    lines = ["plan,cost"] + [f"P{i},100" for i in range(60)]
+    lines = ["plan,cost"] + [f"P{i},100" for i in range(600)]
     record = parse_upload("big.csv", "\n".join(lines).encode("utf-8"), "text/csv")
-    assert record["row_count"] == 60
-    assert "仅包含前 50 行预览，共 60 行" in record["text"]
+    assert record["row_count"] == 600
+    assert "仅包含前 500 行，共 600 行" in record["text"]
+    assert record["truncated"] is True
+    assert len(record["rows"]) == 50
 
 
 def test_parse_text_and_cache():
@@ -74,6 +76,26 @@ def test_expired_disk_attachment_is_purged():
         attachments._cache.clear()
     assert attachments.get_attachment(file_id) is None
     assert not path.exists()
+
+
+def test_attachment_kept_beyond_old_30_minutes():
+    """7 天保留期内，半小时前的附件必须还能用于追问。"""
+    import json
+    from datetime import datetime, timedelta
+
+    record = parse_upload("recent.txt", "半小时前上传".encode("utf-8"), "text/plain")
+    file_id = record["file_id"]
+    path = attachments._store_path(file_id)
+    keep = {
+        **record,
+        "created_at": (datetime.now() - timedelta(minutes=31)).isoformat(timespec="seconds"),
+    }
+    path.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
+    with attachments._lock:
+        attachments._cache.clear()
+    restored = attachments.get_attachment(file_id)
+    assert restored is not None
+    assert path.exists()
 
 
 def test_parse_unsupported_type():

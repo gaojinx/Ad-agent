@@ -10,13 +10,13 @@ import json
 import os
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-import yaml
-
 from app.config import get_settings
-from app.core import db, freshness, meta_store
+from app.core import baselines as baseline_store
+from app.core import db, followups, freshness, knowledge, mcp_hub, meta_store
+from app.core import feedback as feedback_store
 from app.core.actions import detect_action
 from app.core.anomalies import (
     check_metric_consistency,
@@ -27,11 +27,13 @@ from app.core.llm import extract_json_any, llm_client, render_prompt
 from app.core.sql_guard import validate_sql
 from app.core.state import AgentState
 from app.core.time_range import (
+    find_reversed_date_range,
     find_time_expression,
+    is_calendar_question,
     resolve_date_range_detail,
     to_sql_filter,
 )
-from app.skills import select_skill
+from app.skills import load_skills, select_skill
 
 UNSAFE_KEYWORDS = (
     "删除", "删掉", "删了", "清空", "修改", "更新", "写入", "插入", "改表", "建表",
@@ -219,6 +221,17 @@ def _state_date_range(state: AgentState) -> list[str]:
     return [start, end] if start and end else []
 
 
+def _compute_baselines(state: AgentState, columns: set[str]) -> dict[str, Any]:
+    """按结果维度取查询区间之前 N 天的自身分布；无维度/无区间/DB 失败返回空。"""
+    if not state.get("rows"):
+        return {}
+    dimension = next((key for key in baseline_store.DIMENSION_KEYS if key in columns), "")
+    date_range = _range_from_hint(_state_date_range(state))
+    if not dimension or not date_range:
+        return {}
+    return baseline_store.compute_baselines(dimension, date_range[0], date_range[1])
+
+
 def _current_question(state: AgentState) -> str:
     """解析类逻辑只看本轮原句，避免多轮补全串污染正则。"""
     return state.get("original_question") or state.get("question", "")
@@ -310,6 +323,126 @@ def _with_having(sql: str, clauses: list[str]) -> str:
     return sql.replace("ORDER BY", f"HAVING {' AND '.join(clauses)}\nORDER BY", 1)
 
 
+_GENERAL_QUESTION_HINTS = (
+    # 问候 / 社交
+    "你好", "您好", "谢谢", "多谢", "在吗", "在么", "早上好", "上午好",
+    "中午好", "下午好", "晚上好", "晚安", "再见", "拜拜", "哈哈", "好的",
+    "ok", "okay",
+    # 身份 / 能力
+    "你是谁", "你叫什么", "你几岁", "你多大", "你是什么", "你会什么",
+    "你会做什么", "你能做什么", "你可以做什么", "你能干什么", "你能干嘛",
+    "怎么使用",
+    # 通用信息 / 生活
+    "天气", "气温", "下雨", "空气质量", "穿什么", "新闻", "电影", "电视剧",
+    "音乐", "歌曲", "笑话", "故事", "诗", "股票", "股市", "汇率", "基金",
+    "黄金", "油价", "足球", "篮球", "比赛",
+    "餐厅", "美食", "好吃", "附近", "旅游", "景点", "酒店", "机票", "机场",
+    "火车", "高铁", "路线", "怎么走", "导航", "地铁", "公交", "打车",
+    "健康", "感冒", "发烧", "医院", "头疼",
+    "历史", "地理", "物理", "化学", "地球", "宇宙", "天空", "蓝色", "月亮",
+    "太阳", "星星", "季节", "节日", "什么日子",
+    # 学习 / 技术 / 工具
+    "学习", "编程", "代码", "报错", "bug", "python", "java", "javascript",
+    "typescript", "vue", "docker", "linux", "mysql", "表格", "excel",
+    # 消费 / 创作 / 翻译
+    "手机", "电脑", "相机", "耳机", "写一首", "写首诗", "写文案", "文案",
+    "写一段", "写一篇", "写个", "写一份", "画个", "画一张", "首歌", "唱首",
+    "翻译", "计算", "算一下", "等于几",
+)
+
+# 指标定义类问题：问口径，不是问当期数据
+_METRIC_DEFINITION_PATTERNS = (
+    "什么是", "是什么", "什么意思", "含义", "定义", "怎么算", "如何计算",
+    "计算公式", "公式", "解释一下", "解释下", "说明一下", "指的是", "区别",
+)
+_METRIC_DATA_GUARDS = (
+    "多少", "最近", "今天", "昨天", "上周", "本月", "上月", "各渠道", "各计划",
+    "排名", "最高", "最低", "异常", "对比", "趋势", "占比", "预算",
+    "哪个", "谁", "抖音", "快手", "小红书", "计划", "渠道",
+)
+_FORMULA_LABELS = {
+    "click / impression": "点击量 ÷ 曝光量",
+    "cost / leads": "消耗 ÷ 线索数",
+    "conversion / click": "转化数 ÷ 点击量",
+    "cost / impression * 1000": "消耗 ÷ 曝光量 × 1000",
+    "revenue / cost": "成交金额 ÷ 消耗",
+    "SUM(cost)": "消耗合计",
+    "SUM(leads)": "线索数合计",
+}
+
+
+def _metric_definition_answer(text: str) -> str | None:
+    """指标含义/公式直接按 config/metrics.yaml 回答，避免去查当期数据。"""
+    raw = (text or "").strip()
+    lowered = raw.lower()
+    if not raw or not any(pattern in lowered for pattern in _METRIC_DEFINITION_PATTERNS):
+        return None
+    if any(guard in lowered for guard in _METRIC_DATA_GUARDS):
+        return None
+    try:
+        metrics = meta_store.load_metrics_config()
+    except Exception:
+        return None
+
+    aliases: list[tuple[str, str]] = []
+    for key, meta in metrics.items():
+        names = {key.lower(), str(meta.get("display_name", "")).lower()}
+        names.update(str(alias).lower() for alias in meta.get("aliases", []))
+        aliases.extend((name, key) for name in names if name)
+    aliases.sort(key=lambda item: len(item[0]), reverse=True)
+
+    # 先匹配长别名并遮住，避免“线索成本”里的“成本”再命中一次
+    buffer = lowered
+    matches: list[tuple[int, str]] = []
+    for alias, key in aliases:
+        index = buffer.find(alias)
+        if index < 0:
+            continue
+        matches.append((index, key))
+        buffer = buffer[:index] + " " * len(alias) + buffer[index + len(alias):]
+    if not matches:
+        return None
+
+    matches.sort(key=lambda item: item[0])
+    keys: list[str] = []
+    for _, key in matches:
+        if key not in keys:
+            keys.append(key)
+
+    parts: list[str] = []
+    for key in keys[:3]:
+        meta = metrics.get(key, {})
+        label = str(meta.get("display_name") or key.upper())
+        definition = str(meta.get("definition") or "").rstrip("。")
+        formula = str(meta.get("formula") or "").strip()
+        answer = f"{label}（{key.upper()}）：{definition}。"
+        if formula:
+            answer += f"计算方式：{_FORMULA_LABELS.get(formula, formula)}。"
+        parts.append(answer)
+    return "\n\n".join(parts)
+
+
+def is_general_question(text: str) -> bool:
+    """明显的通用问题不应被多轮上下文改写成投放取数。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if is_calendar_question(raw):
+        return True
+    # “ROI 是什么 / CPM 怎么算”是口径问题，不是当期取数
+    if _metric_definition_answer(raw) is not None:
+        return True
+    lowered = raw.lower()
+    if any(keyword in lowered for keyword in DOMAIN_KEYWORDS):
+        return False
+    # 追问语气（“…呢 / …吧”）接的是上一轮取数，即使句中混有“表格”这类
+    # 通用词也不是闲聊——实测“分析最近3天的呢，回答不用附带查询结果表格”
+    # 曾被“表格”误判成通用问题而丢掉会话上下文
+    if any(marker in raw for marker in ("呢", "吧")):
+        return False
+    return any(hint in lowered for hint in _GENERAL_QUESTION_HINTS)
+
+
 def _looks_meaningless(question: str) -> bool:
     """识别纯数字、符号堆或单字符重复这类无意义输入，避免生硬地报“超出范围”。"""
     text = (question or "").strip()
@@ -341,10 +474,295 @@ def _time_fragment(text: str) -> str | None:
     return expression if not remainder else None
 
 
+_CST = timezone(timedelta(hours=8))
+
+
+def _now_cn() -> datetime:
+    """统一按北京时间判断“今天”，不依赖部署机器时区。"""
+    return datetime.now(_CST)
+
+
+def _date_label(now: datetime) -> str:
+    return f"{now.year}年{now.month}月{now.day}日，{_WEEKDAY_LABELS[now.weekday()]}"
+
+
+def _calendar_answer(text: str) -> str | None:
+    """日期 / 星期 / 当前时间直接本地回答，不进入取数链路。"""
+    if not is_calendar_question(text):
+        return None
+    now = _now_cn()
+    if (
+        any(marker in text for marker in ("几点", "多少点", "几时"))
+        or ("时间" in text and "日期" not in text)
+    ):
+        return f"现在是 {now.year}年{now.month}月{now.day}日 {now.hour:02d}:{now.minute:02d}（北京时间）。"
+    return f"今天是 {_date_label(now)}。"
+
+
+def _current_date_label() -> str:
+    return _date_label(_now_cn())
+
+
+def _ranking_metric(question: str) -> str | None:
+    """从问句里找出用于排名比较的指标，找不到时返回 None。"""
+    text = (question or "").lower()
+    for word, metric in _RANKING_METRICS:
+        if word.lower() in text:
+            return metric
+    return None
+
+
+def _ranking_limit(question: str, default: int | None = None) -> int | None:
+    """解析“最差的三个 / 前 5 名”里的数量，避免固定返回 5 行。"""
+    text = (question or "").lower()
+    matched = re.search(
+        r"(?:最差|最好|最低|最高|排名)\s*(?:的)?\s*([一二三四五六七八九十两\d]+)\s*(?:个|名|条|项)?",
+        text,
+    ) or re.search(r"(?:前|top)\s*([一二三四五六七八九十两\d]+)", text)
+    if not matched:
+        return default
+    raw = matched.group(1)
+    if raw.isdigit():
+        return max(1, min(int(raw), 50))
+    numerals = {
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+        "十": 10,
+    }
+    return numerals.get(raw, default)
+
+
+def _ambiguous_ranking(question: str) -> bool:
+    """“最差/最好”没带指标时先澄清，避免系统替用户选择 ROI 或成本口径。"""
+    text = (question or "").lower()
+    if not any(word in text for word in ("最差", "最好", "最弱", "最强")):
+        return False
+    return _ranking_metric(question) is None
+
+
+# ---------------------------------------------------------------- understand
+_UNDERSTANDING_QUOTE_MARKER = "【用户引用的上一条问答】"
+_UNDERSTANDING_SHORT_START = re.compile(
+    r"^(?:再来|再讲|再给|继续|接着|还有|然后|这个|那个|它|换一个|换个|"
+    r"按这个|按上面|同样|再分析|再看|第[一二三四五六七八九十\d]+个|"
+    r"重新|重来|重算|重判|按(?:产品线|投放目标|地域|人群|渠道))"
+)
+_UNDERSTANDING_REFERENCE = re.compile(
+    r"(这个|那个|它|上述|刚才|前面|该|其|这条|那条)"
+    r"(任务|计划|表|问题|回答|数据|渠道|报告|技能|知识|分析|结果)?"
+)
+_UNDERSTANDING_ELLIPSIS = re.compile(
+    r"^(?:那|这|它|换成|改为|再看|换到|上面|刚才|前面).{0,18}呢[？?]?$"
+)
+_UNDERSTANDING_EXPLICIT = re.compile(
+    r"(我的意思|我是说|换句话说|重新理解|重新判断|重新分析|重新算|"
+    r"再判断|再分析|按我说的|你理解错|不是这个意思)"
+)
+
+
+def _understanding_references(state: AgentState) -> str:
+    parts = []
+    for item in state.get("user_references") or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        kind = str(item.get("type") or "").strip()
+        if label:
+            parts.append(f"{kind}:{label}" if kind else label)
+    return "；".join(parts)
+
+
+def _understanding_recent_dialogue(state: AgentState) -> str:
+    """把最近几轮真实问答交给理解节点，避免“再来一个”只看到摘要而失忆。"""
+    history = state.get("history") or []
+    lines: list[str] = []
+    for item in history[-14:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        lines.append(f"{'用户' if role == 'user' else '助手'}：{content[:420]}")
+    return "\n".join(lines)[-4400:]
+
+
+def _should_understand(state: AgentState, question: str) -> tuple[bool, str]:
+    """按需触发理解节点：只处理引用、短句和指代，不为普通取数增加一次模型调用。"""
+    if not get_settings().understanding_enabled:
+        return False, "理解节点已关闭"
+    original = (state.get("original_question") or question or "").strip()
+    if not original:
+        return False, "空问题"
+    if state.get("invalid_question") or is_calendar_question(original):
+        return False, "日历/无效输入"
+    lowered = original.lower()
+    if any(keyword in lowered for keyword in UNSAFE_KEYWORDS):
+        return False, "安全相关词不交给理解节点"
+
+    # 附件本身就是问题对象，不需要再让理解模型追问“是哪个表格”
+    if state.get("attachment_context"):
+        return False, "携带附件，直接进入文件问答"
+
+    # 定时任务引用已经能通过 task_id 定位；简单的查看/运行/改期不需要再理解
+    has_task_ref = any(
+        isinstance(item, dict) and item.get("type") == "task"
+        for item in (state.get("user_references") or [])
+    )
+    if has_task_ref and re.match(
+        r"^(查看|运行|执行|停用|启用|删除|改成|改为|看下|看一下|什么时候)", original
+    ):
+        return False, "任务引用已足够明确"
+
+    context = f"{state.get('context_summary', '')}\n{state.get('context_hint', '')}"
+    if _UNDERSTANDING_QUOTE_MARKER in context:
+        return True, "引用问答续问"
+    if len(question) <= 32 and _UNDERSTANDING_SHORT_START.search(question):
+        return True, "短句追问"
+    if len(question) <= 40 and _UNDERSTANDING_REFERENCE.search(question):
+        return True, "指代承接"
+    if len(question) <= 24 and _UNDERSTANDING_ELLIPSIS.search(question):
+        return True, "省略追问"
+    if _UNDERSTANDING_EXPLICIT.search(question):
+        return True, "用户要求重新理解"
+    return False, ""
+
+
+def understand_node(state: AgentState) -> dict:
+    started = time.perf_counter()
+    question = (state.get("question") or state.get("original_question") or "").strip()
+    original = (state.get("original_question") or question).strip()
+    should, reason = _should_understand(state, question)
+    if not should:
+        return {"normalized_question": question}
+
+    if not llm_client.available:
+        return {
+            "normalized_question": question,
+            "trace": _append_trace(
+                state,
+                "understand",
+                started,
+                "需要理解但模型不可用，沿用原问题",
+                status="skipped",
+                reason=reason,
+            ),
+        }
+
+    context_summary = (state.get("context_summary") or "")[:2200]
+    context_hint = (state.get("context_hint") or "")[:800]
+    recent_dialogue = _understanding_recent_dialogue(state)
+    references = _understanding_references(state)
+    try:
+        raw = llm_client.chat(
+            "你是对话问题理解器，只输出 JSON。",
+            render_prompt(
+                "understand",
+                context_summary=context_summary or "无",
+                context_hint=context_hint or "无",
+                recent_dialogue=recent_dialogue or "无",
+                references=references or "无",
+                question=question,
+                original_question=original,
+            ),
+            json_mode=True,
+            temperature=0,
+            max_tokens=500,
+            history=None,
+        )
+        payload = extract_json_any(raw)
+        normalized = re.sub(
+            r"\s+", " ", str(payload.get("normalized_question") or "")
+        ).strip()
+        if not normalized or len(normalized) > 300:
+            raise ValueError("normalized_question 为空或过长")
+        if normalized.upper().startswith(("SELECT ", "INSERT ", "UPDATE ", "DELETE ", "DROP ")):
+            raise ValueError("理解结果不能是 SQL")
+
+        needs_clarification = bool(payload.get("needs_clarification"))
+        clarification = re.sub(
+            r"\s+", " ", str(payload.get("clarification_question") or "")
+        ).strip()
+        if needs_clarification and not clarification:
+            clarification = "我还需要确认一下：你想看哪个对象、哪个指标？"
+        if needs_clarification:
+            return {
+                "normalized_question": normalized,
+                "understanding_applied": True,
+                "understanding_reason": str(payload.get("reason") or reason)[:120],
+                "needs_clarification": True,
+                "clarification_question": clarification,
+                "intent": "out_of_scope",
+                "clarify_question": True,
+                "clarify_message": clarification,
+                "trace": _append_trace(
+                    state,
+                    "understand",
+                    started,
+                    "需要澄清，先反问",
+                    source="llm",
+                    tokens=_usage(),
+                    reason=str(payload.get("reason") or reason)[:80],
+                ),
+            }
+
+        return {
+            "question": normalized,
+            "normalized_question": normalized,
+            "understanding_applied": True,
+            "understanding_reason": str(payload.get("reason") or reason)[:120],
+            "needs_clarification": False,
+            "trace": _append_trace(
+                state,
+                "understand",
+                started,
+                f"{reason} → {normalized[:42]}",
+                source="llm",
+                tokens=_usage(),
+            ),
+        }
+    except Exception as exc:
+        return {
+            "normalized_question": question,
+            "trace": _append_trace(
+                state,
+                "understand",
+                started,
+                "理解失败，沿用原问题",
+                status="skipped",
+                reason=f"{reason}；{exc}"[:120],
+            ),
+        }
+
+
+def clarify_node(state: AgentState) -> dict:
+    started = time.perf_counter()
+    message = str(
+        state.get("clarification_question")
+        or "我还需要确认一下：你想问的是哪个对象、哪个指标？"
+    ).strip()
+    return {
+        "report": message,
+        "intent": "out_of_scope",
+        "clarify_question": True,
+        "clarify_message": message,
+        "trace": _append_trace(state, "clarify", started, "等待用户补充关键信息"),
+    }
+
+
 # ---------------------------------------------------------------- intent
 def intent_node(state: AgentState) -> dict:
     started = time.perf_counter()
     question = state.get("question", "").strip()
+    original_question = (state.get("original_question") or question).strip()
     lowered = question.lower()
     check_text = lowered
     for phrase in BENIGN_PHRASES:
@@ -368,7 +786,16 @@ def intent_node(state: AgentState) -> dict:
             "trace": _append_trace(state, "intent", started, "unsafe"),
         }
 
-    action = detect_action(question)
+    task_ref = next(
+        (
+            ref
+            for ref in state.get("user_references", []) or []
+            if isinstance(ref, dict) and ref.get("type") == "task"
+        ),
+        None,
+    )
+    task_ref_id = str((task_ref or {}).get("value") or "").strip()
+    action = detect_action(question, task_id=task_ref_id)
     if action is not None:
         return {
             "intent": "in_scope",
@@ -377,9 +804,20 @@ def intent_node(state: AgentState) -> dict:
             "action_frequency": action.frequency,
             "action_time": action.time,
             "action_weekday": action.weekday,
+            "action_task_id": action.task_id or task_ref_id,
+            "action_task_code": action.task_code,
             "trace": _append_trace(state, "intent", started, f"action:{action.type}"),
         }
 
+    if is_calendar_question(question):
+        return {
+            "intent": "out_of_scope",
+            "intent_reason": "日期 / 时间类通用问题，直接回答",
+            "trace": _append_trace(state, "intent", started, "calendar"),
+        }
+
+    # 携带附件时优先进入文件问答：避免“分析这个表格”这类短问句被通用问题
+    # 短路成 out_of_scope，导致附件已上传但模型拿不到表格内容。
     if state.get("attachment_context"):
         return {
             "intent": "in_scope",
@@ -387,15 +825,53 @@ def intent_node(state: AgentState) -> dict:
             "trace": _append_trace(state, "intent", started, "attachment"),
         }
 
+    # 多轮上下文可能把短问句改写成上一轮取数；明显通用问题以原句为准，
+    # 否则“今天天气怎么样”会被带成“最近7天抖音消耗”。
+    # 有会话历史时不做通用短路：追问句常混通用词（如“不用附带表格”），
+    # 交给带历史的模型判定，避免丢上下文。
+    has_context = bool(
+        state.get("history") or state.get("context_hint") or state.get("context_summary")
+    )
+    if is_general_question(original_question) and not has_context:
+        return {
+            "intent": "out_of_scope",
+            "intent_reason": "通用问题，不进入投放取数",
+            "trace": _append_trace(state, "intent", started, "general"),
+        }
+
+    if _ambiguous_ranking(question):
+        reply = (
+            "“最差/最好”要先确定比较指标，否则 ROI、线索成本和消耗会得到完全不同的结论。"
+            "你想按哪个指标看？"
+        )
+        return {
+            "intent": "out_of_scope",
+            "clarify_question": True,
+            "reply_title": "还差一个比较指标",
+            "intent_reason": reply,
+            "clarify_message": (
+                f"{reply}\n\n"
+                "可以直接补一句，比如：\n"
+                "- 上周投产比最低的三个计划\n"
+                "- 最近7天线索成本最高的计划\n"
+                "- 昨天消耗最高的渠道"
+            ),
+            "trace": _append_trace(state, "intent", started, "clarify-ranking"),
+        }
+
     # 意图分类不再单独调 LLM：这里只做关键词快筛，范围判定与 SQL 生成合并为一次调用
     if any(keyword in lowered for keyword in DOMAIN_KEYWORDS):
         intent = "in_scope"
         reason = "命中投放域关键词，进入合并生成"
     elif _looks_meaningless(lowered):
+        payload = followups.for_invalid(question)
         return {
             "intent": "out_of_scope",
             "invalid_question": True,
+            "reply_title": "想确认一下你的意思",
             "intent_reason": "这段内容不太像一句完整的投放问题",
+            "follow_up": payload["prompt"],
+            "suggestions": payload["suggestions"],
             "trace": _append_trace(state, "intent", started, "invalid"),
         }
     elif (fragment := _time_fragment(question)) is not None:
@@ -436,6 +912,7 @@ def intent_node(state: AgentState) -> dict:
 def reject_node(state: AgentState) -> dict:
     started = time.perf_counter()
     intent = state.get("intent", "out_of_scope")
+    invalid_payload: dict[str, Any] | None = None
     if intent == "unsafe":
         message = (
             "该请求涉及修改数据或敏感字段，已拦截。\n\n"
@@ -444,13 +921,9 @@ def reject_node(state: AgentState) -> dict:
     elif state.get("clarify_message"):
         message = state["clarify_message"]
     elif state.get("invalid_question"):
-        message = (
-            "没太看懂这个问题。\n\n"
-            "可以把时间、渠道和指标说具体一点，比如：\n"
-            "- 昨天抖音的消耗和线索成本\n"
-            "- 最近 7 天线索成本超过 120 元的计划\n"
-            "- 上周各渠道的点击率对比"
-        )
+        question = str(state.get("original_question") or state.get("question") or "")
+        invalid_payload = followups.for_invalid(question)
+        message = str(invalid_payload["prompt"])
     elif intent == "out_of_scope":
         message = (
             "这个问题不在短视频投放数据分析范围内。\n\n"
@@ -489,14 +962,43 @@ def reject_node(state: AgentState) -> dict:
             "- 最近 7 天有没有线索成本异常的计划\n"
             "- 生成昨日投放日报"
         )
-    return {
+    result = {
         "report": message,
         "sql_valid": state.get("sql_valid", False),
         "trace": _append_trace(state, "reject", started, intent, status="failed"),
     }
+    if invalid_payload:
+        result["follow_up"] = invalid_payload["prompt"]
+        result["suggestions"] = invalid_payload["suggestions"]
+    return result
 
 
 GENERAL_GUIDANCE = "我平时主要做短视频投放数据分析，想看消耗、线索成本或异常诊断，直接问我就行。"
+
+# 强投放域词：命中时通用回答不附引导语（平台名单独出现不算，“抖音明天天气”仍是域外）
+_STRONG_DOMAIN_KEYWORDS = tuple(
+    keyword for keyword in DOMAIN_KEYWORDS if keyword not in {"抖音", "快手", "小红书"}
+)
+
+# 自我介绍 / 能力询问：答案本身就会交代“我是谁、能做什么”，不再追加职责引导
+_SELF_INTRO_PATTERNS = (
+    r"你是谁",
+    r"你叫什么",
+    r"你是什么",
+    r"自我介绍",
+    r"介绍一下你(自己)?",
+    r"你是(干嘛|干什么)的",
+    r"你能(做|干|帮)(什么|啥|哪些)?",
+    r"你可以(做|干|帮)(什么|啥|哪些)?",
+    r"你会(做|干)(什么|啥)?",
+    r"你有哪些(功能|能力|本事)",
+    r"你的(功能|能力|作用)",
+)
+
+
+def _is_self_intro_question(question: str) -> bool:
+    text = re.sub(r"\s+", "", question or "")
+    return any(re.search(pattern, text) for pattern in _SELF_INTRO_PATTERNS)
 
 _FREQ_LABELS = {"daily": "每天", "weekdays": "工作日", "weekly": "每周"}
 _WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -539,6 +1041,7 @@ def _action_result(
 
 def _action_create_task(state: AgentState, started: float) -> dict:
     from app.core import scheduler
+    from app.core.actions import task_name
 
     target = str(state.get("action_question") or "").strip()
     if not target:
@@ -563,7 +1066,7 @@ def _action_create_task(state: AgentState, started: float) -> dict:
     try:
         task = scheduler.upsert_task(
             {
-                "name": target[:20],
+                "name": task_name(target),
                 "question": target,
                 "frequency": frequency,
                 "time": time_text,
@@ -647,20 +1150,238 @@ def _action_create_skill(state: AgentState, started: float) -> dict:
     )
 
 
+def _task_schedule_label(task: dict) -> str:
+    frequency = str(task.get("frequency") or "daily")
+    weekday = int(task.get("weekday") or 0)
+    if frequency == "weekly":
+        return f"每{_WEEKDAY_LABELS[weekday % 7]} {task.get('time', '09:00')}"
+    if frequency == "weekdays":
+        return f"工作日 {task.get('time', '09:00')}"
+    return f"每天 {task.get('time', '09:00')}"
+
+
+def _task_state_label(task: dict) -> str:
+    status = str(task.get("last_status") or "")
+    return {"success": "成功", "failed": "失败", "running": "运行中"}.get(status, "未运行")
+
+
+def _action_task_command(state: AgentState, started: float) -> dict:
+    """对话里通过任务标识执行运行 / 启停 / 查看 / 改期。"""
+    from app.core import scheduler
+
+    action_type = str(state.get("action_type") or "")
+    task_id = str(state.get("action_task_id") or "").strip()
+    task_code = str(state.get("action_task_code") or "").strip()
+    task = scheduler.get_task(task_id) if task_id else None
+    if task is None and task_code:
+        task = scheduler.find_task_by_code(task_code)
+    if task is None:
+        hint = task_code or task_id or "该任务"
+        return _action_result(
+            state,
+            started,
+            f"没找到任务「{hint}」。请确认标识是否正确，或到「定时任务」页复制任务标识。",
+            ok=False,
+            summary="任务不存在",
+        )
+
+    code = scheduler.task_code(task)
+    name = str(task.get("name") or "未命名任务")
+    title = f"{code}「{name}」"
+
+    if action_type == "run_task":
+        updated = scheduler.execute_task(str(task["id"]), "chat")
+        if updated is None:
+            return _action_result(
+                state, started, f"{title}运行失败：任务不存在或已被删除。", ok=False, summary="运行失败"
+            )
+        if updated.get("last_status") == "running":
+            return _action_result(
+                state, started, f"{title}正在运行中，请稍后查看结果。", summary="任务运行中"
+            )
+        if updated.get("last_status") == "success":
+            report = str(updated.get("last_report") or "任务已完成，但没有返回报告内容。")
+            return _action_result(
+                state,
+                started,
+                f"{title}已运行完成。\n\n---\n\n{report}",
+                name=code,
+                summary="任务已运行",
+            )
+        error = str(updated.get("last_error") or "执行失败")
+        return _action_result(
+            state,
+            started,
+            f"{title}运行失败：{error}",
+            name=code,
+            ok=False,
+            summary="任务运行失败",
+        )
+
+    if action_type in {"enable_task", "disable_task"}:
+        enabled = action_type == "enable_task"
+        updated = scheduler.upsert_task({"enabled": enabled}, task_id=str(task["id"]))
+        if enabled:
+            report = (
+                f"{title}已启用。\n\n"
+                f"- 执行时间：{_task_schedule_label(updated)}\n"
+                f"- 下次运行：{updated.get('next_run_at') or '待计算'}"
+            )
+        else:
+            report = f"{title}已停用，之后不会再按计划自动运行。"
+        return _action_result(
+            state,
+            started,
+            report,
+            name=code,
+            summary="任务已启用" if enabled else "任务已停用",
+        )
+
+    if action_type == "update_task":
+        frequency = str(state.get("action_frequency") or "daily")
+        time_text = str(state.get("action_time") or "09:00")
+        try:
+            weekday = int(state.get("action_weekday") or 0)
+        except (TypeError, ValueError):
+            weekday = 0
+        updated = scheduler.upsert_task(
+            {"frequency": frequency, "time": time_text, "weekday": weekday},
+            task_id=str(task["id"]),
+        )
+        report = (
+            f"{title}的执行计划已更新。\n\n"
+            f"- 执行时间：{_task_schedule_label(updated)}\n"
+            f"- 下次运行：{updated.get('next_run_at') or '待计算'}"
+        )
+        return _action_result(state, started, report, name=code, summary="任务计划已更新")
+
+    report_lines = [
+        f"### {title}",
+        "",
+        f"- 状态：{'启用' if task.get('enabled') else '停用'} · 上次{_task_state_label(task)}",
+        f"- 执行通道：{'脚本' if task.get('execution_mode') == 'script' else '智能'}",
+        f"- 执行时间：{_task_schedule_label(task)}",
+        f"- 上次运行：{task.get('last_run_at') or '暂无'}",
+        f"- 下次运行：{task.get('next_run_at') or '暂无'}",
+        f"- 查询问题：{task.get('question') or '暂无'}",
+    ]
+    if task.get("last_status") == "failed" and task.get("last_error"):
+        report_lines += ["", f"> 最近一次失败原因：{task['last_error']}"]
+    if task.get("last_report"):
+        report_lines += ["", "#### 最近一次报告", "", str(task["last_report"])]
+    else:
+        report_lines += ["", "最近还没有运行报告，可以直接说「运行这个任务」。"]
+    return _action_result(
+        state,
+        started,
+        "\n".join(report_lines),
+        name=code,
+        summary="查看任务详情",
+    )
+
+
+def _action_scriptize_task(state: AgentState, started: float) -> dict:
+    """把任务最近一次成功 SQL 固化成脚本草稿，等待人工在任务页确认启用。"""
+    from app.core import scheduler
+
+    task_id = str(state.get("action_task_id") or "").strip()
+    task_code = str(state.get("action_task_code") or "").strip()
+    task = scheduler.get_task(task_id) if task_id else None
+    if task is None and task_code:
+        task = scheduler.find_task_by_code(task_code)
+    if task is None:
+        hint = task_code or task_id or "该任务"
+        return _action_result(
+            state,
+            started,
+            f"没找到任务「{hint}」。请到「定时任务」页复制任务标识后再试。",
+            ok=False,
+            summary="任务不存在",
+        )
+
+    try:
+        updated = scheduler.build_task_script(str(task["id"]))
+    except Exception as exc:  # noqa: BLE001 - 脚本化失败要回显原因
+        return _action_result(
+            state,
+            started,
+            f"脚本生成失败：{exc}\n\n"
+            "可以先手动运行一次任务，确认能正常取数后再脚本化。",
+            ok=False,
+            summary="脚本生成失败",
+        )
+
+    script = updated.get("script") or {}
+    code = scheduler.task_code(updated)
+    columns = "、".join(str(item) for item in (script.get("columns") or [])[:8]) or "未记录"
+    report = (
+        f"已生成任务 {code}「{updated.get('name', '')}」的 Python 脚本草稿，并通过当前周期实跑校验。\n\n"
+        f"- 脚本类型：Python `run(ctx)`\n"
+        f"- 输出列：{columns}\n"
+        f"- 本次验证行数：{script.get('sample_rows', 0)}\n"
+        f"- 当前通道：智能模式（脚本尚未启用）\n\n"
+        "**Python 脚本预览**\n\n"
+        f"```python\n{script.get('code', '')}\n```\n\n"
+        "确认脚本取数口径和报告逻辑无误后，到「定时任务」页点击「脚本」查看详情，再点"
+        "「切换为脚本通道」。启用后才会执行这份 Python 脚本。"
+    )
+    return _action_result(
+        state,
+        started,
+        report,
+        name=code,
+        summary="脚本草稿已生成",
+    )
+
+
 def action_node(state: AgentState) -> dict:
-    """对话动作：创建技能 / 创建定时任务。"""
+    """对话动作：创建技能 / 创建定时任务 / 通过任务标识操作任务。"""
     started = time.perf_counter()
     action_type = str(state.get("action_type") or "")
     if action_type == "create_task":
         return _action_create_task(state, started)
     if action_type == "create_skill":
         return _action_create_skill(state, started)
+    if action_type == "scriptize_task":
+        return _action_scriptize_task(state, started)
+    if action_type in {"run_task", "enable_task", "disable_task", "view_task", "update_task"}:
+        return _action_task_command(state, started)
     return _action_result(state, started, "暂不支持这个操作。", ok=False, summary="未知动作")
 
 
 def general_answer_node(state: AgentState) -> dict:
     """域外问题：正常回答后追加投放分析引导；乱码/缺指标/模型不可用仍走拒答。"""
     started = time.perf_counter()
+    # 有理解节点产物时优先使用独立问句；原文只用于日期直答等兜底
+    question = (
+        state.get("normalized_question")
+        or state.get("original_question")
+        or state.get("question")
+        or ""
+    ).strip()
+
+    calendar_answer = _calendar_answer(question)
+    if calendar_answer:
+        return {
+            "report": calendar_answer,
+            "general_answer": True,
+            "intent_reason": "已直接回答日期 / 时间",
+            "sql": "",
+            "time_matched": True,
+            "trace": _append_trace(state, "general_answer", started, "日期直答"),
+        }
+
+    metric_answer = _metric_definition_answer(question)
+    if metric_answer:
+        return {
+            "report": metric_answer,
+            "general_answer": True,
+            "intent_reason": "已按指标口径直接回答",
+            "sql": "",
+            "time_matched": True,
+            "trace": _append_trace(state, "general_answer", started, "指标口径直答"),
+        }
+
     if (
         state.get("invalid_question")
         or state.get("clarify_question")
@@ -668,32 +1389,89 @@ def general_answer_node(state: AgentState) -> dict:
     ):
         return reject_node(state)
 
-    question = (state.get("original_question") or state.get("question") or "").strip()
+    # 引导语只给“真域外”问题：投放域内问题（如被误判的分析建议类问句）
+    # 和软件内跳转（看板下钻/评估试问等，source=app）再回答也不该被教育。
+    # 平台名（抖音/快手/小红书）不算强域词——“抖音明天天气怎么样”仍是域外。
+    lowered = question.lower()
+    from_app = state.get("question_source") == "app"
+    self_intro = _is_self_intro_question(question)
+    hit_domain = any(keyword in lowered for keyword in _STRONG_DOMAIN_KEYWORDS)
+    has_attachment = bool(state.get("attachment_context") or state.get("attachment_names"))
+    # 已有对话上下文时，当前句通常是“重新判断/再分析/按维度”这类追问，
+    # 即使模型把它判成域外，也不该再追加“我平时主要做……”的职责引导。
+    has_context = bool(
+        state.get("history")
+        or state.get("context_hint")
+        or state.get("context_summary")
+        or state.get("user_references")
+    )
+    follow_up_data = followups.build(question, intent="out_of_scope")
+    if from_app or self_intro or has_context:
+        follow_up_data = {"prompt": "", "suggestions": []}
+    prompt = str(follow_up_data.get("prompt") or "").strip()
+    guidance = ""
+    if not (
+        from_app
+        or self_intro
+        or hit_domain
+        or has_attachment
+        or has_context
+        or state.get("understanding_applied")
+    ):
+        guidance = f"\n\n---\n\n{prompt}\n\n{GENERAL_GUIDANCE}" if prompt else f"\n\n---\n\n{GENERAL_GUIDANCE}"
+
+    # 引用续问或短句追问时，当前问题可能只有“再来一个 / 继续”。
+    # 把引用上下文和最近真实对话一起交给通用回答模型，避免它误判为“没看到问题”。
+    context_summary = (state.get("context_summary") or "").strip()
+    recent_dialogue = _understanding_recent_dialogue(state)
+    context_blocks: list[str] = []
+    if context_summary:
+        context_blocks.append(
+            "【对话上下文（可能包含用户引用的上一条问答）】\n"
+            f"{context_summary[:1800]}"
+        )
+    if recent_dialogue:
+        context_blocks.append(f"【最近对话】\n{recent_dialogue}")
+    user_prompt = question[:500]
+    if context_blocks:
+        user_prompt = (
+            "\n\n".join(context_blocks)
+            + "\n\n【用户当前问题】\n"
+            + f"{question[:500]}"
+        )
+
     try:
         answer = llm_client.chat(
-            system=render_prompt("general_answer"),
-            user=question[:500],
+            system=render_prompt("general_answer", current_date=_current_date_label()),
+            user=user_prompt,
             temperature=0.3,
-            max_tokens=300,
+            max_tokens=600,
         ).strip()
     except Exception:
         answer = ""
 
     if not answer:
         return {
-            "report": f"这个问题暂时没能回答出来。\n\n{GENERAL_GUIDANCE}",
+            "report": f"这个问题暂时没能回答出来。{guidance}",
             "general_answer": False,
             "sql": "",
             "trace": _append_trace(state, "general_answer", started, "回答失败", status="failed"),
         }
 
     return {
-        "report": f"{answer}\n\n---\n\n{GENERAL_GUIDANCE}",
+        "report": f"{answer}{guidance}",
         "general_answer": True,
         "intent_reason": "已作为通用问题回答",
+        "follow_up": prompt,
+        "suggestions": follow_up_data.get("suggestions", []),
         "sql": "",
         "time_matched": True,
-        "trace": _append_trace(state, "general_answer", started, "通用回答"),
+        "trace": _append_trace(
+            state,
+            "general_answer",
+            started,
+            "通用回答" + ("（域内问题，未附引导）" if hit_domain else ""),
+        ),
     }
 
 
@@ -829,19 +1607,37 @@ _RANKING_METRICS = (
 
 
 def _apply_ranking(sql: str, question: str) -> str:
-    """最高/最低/排名类问题收紧为 ORDER BY + LIMIT，避免返回全量表。"""
+    """最高/最低/排名类问题收紧为 ORDER BY + LIMIT，避免返回全量表。
+
+    “最差/最好”额外返回 5 个候选，方便报告层说明“最低/最高是谁”，
+    同时避免一次只返回 1 行导致无法复核。
+    """
     if "ORDER BY" not in sql.upper():
         return sql
-    if not any(word in question for word in ("最高", "最低", "最多", "最少", "排名")):
+    if not any(
+        word in question
+        for word in ("最高", "最低", "最多", "最少", "最差", "最好", "排名")
+    ):
         return sql
 
-    column = "cost"
-    for word, metric in _RANKING_METRICS:
-        if word in question:
-            column = metric
-            break
-    direction = "ASC" if any(word in question for word in ("最低", "最少")) else "DESC"
-    limit = 10 if "排名" in question else 1
+    column = _ranking_metric(question) or "cost"
+    if any(word in question for word in ("最低", "最少")):
+        direction = "ASC"
+    elif any(word in question for word in ("最高", "最多")):
+        direction = "DESC"
+    elif "最差" in question:
+        # ROI/点击率/转化率越低越差；成本类越高越差
+        direction = "DESC" if column in {"cpl", "cpm", "cost"} else "ASC"
+    elif "最好" in question:
+        direction = "ASC" if column in {"cpl", "cpm", "cost"} else "DESC"
+    else:
+        direction = "DESC"
+    if "排名" in question:
+        limit = _ranking_limit(question, 10) or 10
+    elif any(word in question for word in ("最差", "最好")):
+        limit = _ranking_limit(question, 5) or 5
+    else:
+        limit = _ranking_limit(question, 1) or 1
     ranked = re.sub(
         r"ORDER BY\s+cost\s+DESC",
         f"ORDER BY {column} {direction}",
@@ -850,6 +1646,28 @@ def _apply_ranking(sql: str, question: str) -> str:
         flags=re.I,
     )
     return ranked.rstrip() + f"\nLIMIT {limit}\n"
+
+
+def _force_superlative_candidates(sql: str, question: str) -> str:
+    """把模型生成的“最差/最好”查询收紧到 5 行候选，避免同一问题时多时少。
+
+    只处理句末顶层 LIMIT，且不碰用户明确写了“前 N / top N”的问题。
+    """
+    text = (question or "").lower()
+    if not any(word in text for word in ("最差", "最好")):
+        return sql
+    if not _ranking_metric(question):
+        return sql
+    limit = _ranking_limit(question, 5) or 5
+
+    cleaned = sql.strip().rstrip(";").rstrip()
+    if not cleaned:
+        return sql
+    if re.search(r"\bLIMIT\s+\d+\s*$", cleaned, flags=re.I):
+        return re.sub(
+            r"\bLIMIT\s+\d+\s*$", f"LIMIT {limit}", cleaned, count=1, flags=re.I
+        )
+    return f"{cleaned}\nLIMIT {limit}"
 
 
 def _fallback_sql(
@@ -934,12 +1752,38 @@ def _fallback_sql(
     ), reason
 
 
+def _metrics_compact() -> str:
+    """指标口径压成单行式注入（替代整份 yaml dump，提示词省 ~800 字符）。
+
+    保留公式/单位/告警阈值/中文名；别名与长定义对 SQL 生成无增量价值。
+    """
+    lines = []
+    for key, meta in meta_store.load_metrics_config().items():
+        parts = [f"公式 {meta.get('formula', key)}"]
+        if meta.get("unit"):
+            parts.append(f"单位 {meta['unit']}")
+        threshold = meta.get("threshold")
+        if threshold is not None:
+            op = ">" if meta.get("threshold_op") == "gt" else "<"
+            parts.append(f"告警阈值 {op}{threshold}")
+        if meta.get("table_name"):
+            parts.append(f"表 {meta['table_name']}")
+        lines.append(f"{key}（{meta.get('display_name', key)}）：{'，'.join(parts)}")
+    return "\n".join(lines)
+
+
 def gen_sql_node(state: AgentState) -> dict:
     started = time.perf_counter()
     question = state.get("question", "")
     original = _current_question(state)
     validate_msg = state.get("validate_msg", "")
     start, end, time_matched = _resolve_range_detail(original)
+    # 理解节点可能把“那抖音呢”补成带“最近7天”的独立问句；
+    # 原句没有时间表达时，从归一后的问句补一次时间槽位。
+    if not time_matched and question and question != original:
+        normalized_start, normalized_end, normalized_matched = _resolve_range_detail(question)
+        if normalized_matched:
+            start, end, time_matched = normalized_start, normalized_end, True
     # 追问未带时间表达时，继承上一轮实际使用的时间范围（来自会话槽位），
     # 避免退回“最近 7 天”把“上周…→抖音里面呢”查成错误区间
     inherited = _range_from_hint(state.get("inherited_date_range"))
@@ -947,19 +1791,56 @@ def gen_sql_node(state: AgentState) -> dict:
         start, end = inherited
         time_matched = True
     user_thresholds = _extract_user_thresholds(original)
-    skill = select_skill(original)
+    # 输入框显式引用的技能优先；未引用、已停用或已删除时回退关键词自动路由
+    override = (state.get("skill_override") or "").strip()
+    disabled_skills = set(get_settings().disabled_skills or [])
+    skill = (
+        next(
+            (
+                item
+                for item in load_skills()
+                if item.name == override and item.name not in disabled_skills
+            ),
+            None,
+        )
+        if override
+        else None
+    )
+    if skill is None:
+        skill = select_skill(original)
     skill_name = skill.name if skill else ""
     skill_guidance = (
         f"当前技能：{skill.title}\n{skill.guidance}"
         if skill
         else "无（按通用规则处理）"
     )
+    # 用户显式引用的指标 / 数据表作为补充上下文，交给模型理解口径，不拼接 SQL
+    references = state.get("user_references") or []
+    refs_text = "；".join(
+        f"{item.get('label', '')}={item.get('value', '')}"
+        for item in references
+        if isinstance(item, dict) and item.get("label") and item.get("type") != "knowledge"
+    )
+    context_hint = state.get("context_hint") or ""
+    if refs_text:
+        context_hint = f"{context_hint}\n用户显式引用：{refs_text}".strip()
+    reversed_range = find_reversed_date_range(original, _latest_stat_date())
+    if reversed_range:
+        first, second = reversed_range
+        context_hint = (
+            f"用户原始日期顺序写反了（{first.isoformat()} 在 {second.isoformat()} 之后），"
+            f"已按时间先后归一为 {second.isoformat()} 至 {first.isoformat()}。"
+            "请直接按[已解析时间范围]查询，不要判为域外，也不要再要求用户确认日期顺序。\n"
+            f"{context_hint}"
+        ).strip()
 
     if llm_client.available:
-        metrics_yaml = yaml.safe_dump(
-            meta_store.load_metrics_config(), allow_unicode=True, sort_keys=False
+        metrics_yaml = _metrics_compact()
+        # 别名无关注入：导入表没有 s 别名，直接给裸 stat_date 条件示例
+        date_range = (
+            f"{start.isoformat()} 至 {end.isoformat()}"
+            f"（stat_date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'）"
         )
-        date_range = f"{start.isoformat()} 至 {end.isoformat()}（{to_sql_filter(start, end)}）"
         try:
             raw = llm_client.chat(
                 "你是 NL2SQL 助手，只能输出 JSON。",
@@ -972,11 +1853,14 @@ def gen_sql_node(state: AgentState) -> dict:
                     question=question,
                     skill_guidance=skill_guidance,
                     context_summary=state.get("context_summary") or "无",
-                    context_hint=state.get("context_hint") or "无",
+                    context_hint=context_hint or "无",
                 ),
                 json_mode=True,
                 temperature=0,
                 max_tokens=3000,
+                # 恢复 history 注入（build_history 已按字符预算裁剪）：动作轮/通用轮
+                # 的槽位为空，改写句与 context_hint 带不全上下文——追踪码 ebcf8e96
+                # 的“发一下前天的”因模型看不到上一轮“日报任务”被判域外
                 history=state.get("history"),
             )
             payload = extract_json_any(raw)
@@ -984,6 +1868,35 @@ def gen_sql_node(state: AgentState) -> dict:
             intent_reason = str(payload.get("intent_reason", "")).strip()
             sql = str(payload.get("sql", "")).strip()
             if intent in {"out_of_scope", "unsafe"}:
+                # 日期写反时模型偶尔会把它当成“范围无效”的域外问题；
+                # 只要模板能确定性生成取数 SQL，就按时间先后归一后继续查询。
+                if intent == "out_of_scope" and reversed_range:
+                    fallback_sql, fallback_reason = _fallback_sql(
+                        question, original, [start.isoformat(), end.isoformat()]
+                    )
+                    if fallback_sql:
+                        return {
+                            "intent": "in_scope",
+                            "intent_reason": intent_reason or "日期顺序已按时间先后归一",
+                            "sql": fallback_sql,
+                            "validate_msg": "",
+                            "exec_error": False,
+                            "time_matched": time_matched,
+                            "date_start": start.isoformat(),
+                            "date_end": end.isoformat(),
+                            "user_thresholds": user_thresholds,
+                            "skill_name": skill_name,
+                            "trace": _append_trace(
+                                state,
+                                "gen_sql",
+                                started,
+                                "日期倒序，按模板兜底取数",
+                                source="template",
+                                note=fallback_reason,
+                                time_matched=time_matched,
+                                skill=skill_name or "none",
+                            ),
+                        }
                 # 意图分类与 SQL 生成合并后，域外/危险问题在这里直接给出结论
                 return {
                     "intent": intent,
@@ -1002,6 +1915,7 @@ def gen_sql_node(state: AgentState) -> dict:
                     ),
                 }
             if sql:
+                sql = _force_superlative_candidates(sql, question)
                 return {
                     "intent": "in_scope",
                     "intent_reason": intent_reason,
@@ -1228,6 +2142,115 @@ def attachment_answer_node(state: AgentState) -> dict:
     }
 
 
+# ---------------------------------------------------------------- mcp_answer
+def mcp_answer_node(state: AgentState) -> dict:
+    """域外问题 × 已配置 MCP 外部工具：让模型选工具、生成参数并调用。
+
+    与 attachment_answer_node 同构：绕过 SQL 链直接产 report；
+    任一环节失败都降级到 general_answer_node / reject_node，不影响主链路。
+    """
+    started = time.perf_counter()
+    # 乱码/待澄清输入不套工具，按原拒答文案处理
+    if state.get("invalid_question") or state.get("clarify_question"):
+        return reject_node(state)
+
+    question = (state.get("original_question") or state.get("question") or "").strip()
+    catalog = mcp_hub.collect_tool_catalog()
+    if not catalog or not llm_client.available:
+        # 没有可用工具或模型：退回通用域外回答（内部自带拒答降级）；留下路由痕迹
+        handoff = dict(
+            state,
+            trace=_append_trace(state, "mcp_answer", started, "无可用工具/模型，转通用回答"),
+        )
+        return general_answer_node(handoff)
+
+    tools_text = json.dumps(catalog, ensure_ascii=False)
+    server = tool = ""
+    payload: dict = {}
+    try:
+        raw = llm_client.chat(
+            system="你是外部工具路由助手，只输出 JSON。",
+            user=render_prompt(
+                "mcp_tool",
+                tools=tools_text,
+                today=date.today().isoformat(),
+                question=question[:500],
+            ),
+            json_mode=True,
+            temperature=0,
+            max_tokens=600,
+        )
+        payload = extract_json_any(raw)
+        server = str(payload.get("server") or "").strip()
+        tool = str(payload.get("tool") or "").strip()
+        args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+        matched = bool(payload.get("match")) and any(
+            item["server"] == server and item["name"] == tool for item in catalog
+        )
+    except Exception:
+        matched = False
+        args = {}
+    if not matched:
+        # 没有合适工具：按普通域外问题回答
+        reason = str(payload.get("reason", ""))[:80]
+        handoff = dict(
+            state,
+            trace=_append_trace(
+                state, "mcp_answer", started, f"无匹配工具，转通用回答：{reason}"
+            ),
+        )
+        return general_answer_node(handoff)
+
+    try:
+        result = mcp_hub.call_tool(server, tool, args)
+    except Exception as exc:
+        message = str(exc)[:300]
+        return {
+            "report": (
+                f"外部工具 **{server} / {tool}** 调用失败：{message}\n\n"
+                "可以稍后重试，或在「设置 → 数据源」检查该 MCP 服务的配置与连接。"
+            ),
+            "mcp_server": server,
+            "mcp_tool": tool,
+            "sql": "",
+            "sql_valid": True,
+            "intent_reason": f"工具 {tool} 调用失败",
+            "trace": _append_trace(
+                state, "mcp_answer", started, f"{server}/{tool} 调用失败",
+                status="failed", server=server, tool=tool,
+            ),
+        }
+
+    answer = ""
+    try:
+        answer = llm_client.chat(
+            system="你是外部工具数据分析师，只基于工具返回内容回答。",
+            user=render_prompt(
+                "mcp_answer", server=server, tool=tool, question=question[:500], result=result
+            ),
+            temperature=0.2,
+            max_tokens=1200,
+            history=state.get("history"),
+        ).strip()
+    except Exception:
+        answer = ""
+    report = answer or f"## 工具返回\n\n{result}\n\n> 未能生成总结，以上为工具原始返回。"
+
+    return {
+        "report": report,
+        "mcp_server": server,
+        "mcp_tool": tool,
+        "sql": "",
+        "sql_valid": True,
+        "time_matched": True,
+        "intent_reason": f"通过外部工具 {server} / {tool} 回答",
+        "trace": _append_trace(
+            state, "mcp_answer", started, f"{server}/{tool}", source="mcp",
+            server=server, tool=tool, chars=len(result),
+        ),
+    }
+
+
 # ---------------------------------------------------------------- check_result
 _ANOMALY_WORDS = ("异常", "超标", "偏高", "过低", "低于", "高于")
 _ANOMALY_METRIC_WORDS = {
@@ -1356,7 +2379,14 @@ def _period_changes(state: AgentState) -> list[dict[str, Any]]:
 def _required_dimension_groups(question: str) -> list[set[str]]:
     text = question.lower()
     groups: list[set[str]] = []
-    if any(word in text for word in ("渠道", "抖音", "快手", "小红书")):
+    channels = [name for name in ("抖音", "快手", "小红书") if name in text]
+    # 出现“渠道”维度或多个渠道时要求 channel 列；只说“抖音的”时
+    # 单渠道已经写在 WHERE 里，不必再强制返回 channel 列。
+    if (
+        "渠道" in text
+        or any(word in text for word in ("各渠道", "渠道对比", "分渠道", "哪个渠道"))
+        or len(channels) >= 2
+    ):
         groups.append({"channel"})
     if any(word in text for word in ("创意", "素材", "视频")):
         groups.append({"creative_id", "creative_title"})
@@ -1425,7 +2455,8 @@ def check_result_node(state: AgentState) -> dict:
         }
 
     thresholds = state.get("user_thresholds") or {}
-    anomalies = detect_anomalies(rows, thresholds=thresholds)
+    baselines = _compute_baselines(state, columns)
+    anomalies = detect_anomalies(rows, thresholds=thresholds, baselines=baselines)
     anomalies.extend(check_metric_consistency(rows))
     requirements = _anomaly_requirements(question)
     probe_note = ""
@@ -1498,9 +2529,18 @@ def check_result_node(state: AgentState) -> dict:
     )
     if probe_note:
         summary = f"{probe_note}；{summary}"
+    baseline_note = ""
+    if baselines.get("by_object"):
+        baseline_note = (
+            f"基线窗口 {baselines.get('window')}，"
+            f"覆盖 {len(baselines['by_object'])} 个对象"
+        )
+    if baseline_note:
+        summary = f"{summary}；{baseline_note}"
     result = {
         "anomalies": anomalies,
         "period_changes": period_changes,
+        "baselines": baselines,
         "result_ok": True,
         "data_warning": freshness_note,
         "trace": _append_trace(state, "check_result", started, summary),
@@ -1520,6 +2560,15 @@ def _suggestions(anomalies: list[dict]) -> list[str]:
         obj = _display_object(item.get("object"))
         if item.get("kind") == "consistency":
             suggestions.append(f"复核 {obj} 的 {item.get('metric_name')} 计算口径，当前值与公式不一致。")
+        elif item.get("kind") == "baseline":
+            stats = item.get("baseline") or {}
+            median = stats.get("median")
+            window = str(stats.get("window") or "近30天")
+            suffix = f"（自身中位 {median:g}）" if isinstance(median, (int, float)) else ""
+            suggestions.append(
+                f"{obj} 的 {item.get('metric_name')} 偏离自身基线{suffix}，"
+                f"核对 {window} 以来的变更后再调整。"
+            )
         elif metric == "cpl":
             suggestions.append(f"优先排查 {obj} 的定向与素材，线索成本已高于阈值。")
         elif metric == "ctr":
@@ -1710,10 +2759,11 @@ def _compose_report(
     answer: str,
     suggestions: list[str],
     period_changes: list[dict] | None = None,
+    question: str = "",
 ) -> str:
     """面向用户的精简报告：先直接回答，再给建议；明细交给界面表格。"""
     parts = [f"**回答**\n{answer}"]
-    period_line = _period_line(period_changes or [])
+    period_line = _period_line(period_changes or [], question)
     if period_line:
         parts.append(f"**环比**\n{period_line}")
     if suggestions:
@@ -1729,11 +2779,22 @@ def _fallback_report(state: AgentState) -> str:
     truncated = bool(state.get("truncated", False))
 
     if not rows:
+        start = str(state.get("date_start") or "")
+        end = str(state.get("date_end") or "")
+        period = (
+            f"{start} ~ {end}"
+            if start and end and start != end
+            else (start or end or "当前统计窗口")
+        )
         return _time_note(state) + _threshold_note(state) + (
-            "**回答**\n未查询到符合条件的数据。\n\n"
+            f"**回答**\n在 {period} 未查询到符合条件的数据；这不等于数据缺失。\n\n"
+            "**口径提醒**\n"
+            "- 如果是 ROI / 成本类阈值筛选，长周期按累计值计算，短期低于阈值的计划"
+            "可能被长周期摊平；可以改用最近 7 天或按日复核。\n"
+            "- 如果问题包含计划状态、渠道或素材条件，再确认对应筛选是否过窄。\n\n"
             "**建议**\n"
-            "- 确认时间范围是否覆盖投放数据。\n"
-            "- 检查计划状态是否为 running。"
+            "- 先缩短到最近 7 天，或按日查看趋势\n"
+            "- 去掉部分筛选条件后再查一次，确认是口径差异还是确实为空"
         )
 
     answer = _metric_answer(
@@ -1743,6 +2804,7 @@ def _fallback_report(state: AgentState) -> str:
         answer,
         _suggestions(anomalies),
         state.get("period_changes", []),
+        _current_question(state),
     )
 
 
@@ -1757,57 +2819,150 @@ def _data_scope_note(state: AgentState, visible_limit: int = 30) -> str:
     return "；".join(parts) + "。"
 
 
+def _answer_looks_complete(answer: str) -> bool:
+    """拒绝把模型被截断的半句直接展示给用户。"""
+    text = (answer or "").strip()
+    if len(text) < 8:
+        return False
+    text = text.rstrip("”\"'）)】」*_` ").strip()
+    return text.endswith(("。", "！", "？", "!", "?", "；", ";", "…"))
+
+
+def _anomalies_compact(anomalies: list[dict], limit: int = 10) -> str:
+    """异常列表压成紧凑文本（替代嵌套 JSON dump，提示词省 ~60%）。
+
+    基线信息并成一句"偏离自身基线（中位 X，窗口）"，保留判定所需全部字段。
+    """
+    if not anomalies:
+        return "无"
+    items: list[str] = []
+    for item in anomalies[:limit]:
+        parts = [
+            f"{item.get('metric_name')} {item.get('object')} 当前 {item.get('value')}",
+        ]
+        baseline = item.get("baseline") or {}
+        if item.get("kind") == "baseline":
+            parts.append(
+                f"偏离自身基线（中位 {baseline.get('median')}，"
+                f"P25~P75 {baseline.get('p25')}~{baseline.get('p75')}，"
+                f"{baseline.get('window')}）"
+            )
+        else:
+            parts.append(f"越过阈值 {item.get('threshold')}")
+            if baseline:
+                parts.append(f"自身中位 {baseline.get('median')}")
+        if item.get("deviation") is not None:
+            parts.append(f"偏离 {item.get('deviation')} 倍")
+        items.append("，".join(str(part) for part in parts))
+    return "；\n".join(items)
+
+
 def gen_report_node(state: AgentState) -> dict:
     started = time.perf_counter()
     rows = state.get("rows", [])
     anomalies = state.get("anomalies", [])
 
     if llm_client.available and rows and not _eval_fast():
-        try:
-            data = json.dumps(rows[:30], ensure_ascii=False, default=str)
-            anomaly_data = json.dumps(anomalies[:10], ensure_ascii=False, default=str)
-            period_data = json.dumps(
-                state.get("period_changes", [])[:5], ensure_ascii=False, default=str
-            )
-            raw = llm_client.chat(
-                "你是短视频投放数据分析师，只输出 JSON。",
-                render_prompt(
-                    "gen_report",
-                    question=state.get("question", ""),
-                    data_scope=_data_scope_note(state),
-                    data=data,
-                    anomalies=anomaly_data,
-                    period_changes=period_data or "无",
-                ),
-                json_mode=True,
-                temperature=0.2,
-                max_tokens=1200,
-                history=state.get("history"),
-            )
-            insight = extract_json_any(raw)
-            answer = str(insight.get("answer") or insight.get("conclusion") or "").strip()
-            suggestions = [
-                str(item).strip()
-                for item in (insight.get("suggestions") or [])
-                if str(item).strip()
-            ][:2]
-            if answer:
-                return {
-                    "report": _time_note(state)
-                    + _threshold_note(state)
-                    + _compose_report(
-                        answer,
-                        suggestions,
-                        state.get("period_changes", []),
-                        _current_question(state),
-                    ),
-                    "trace": _append_trace(
-                        state, "gen_report", started, "llm", source="llm", tokens=_usage()
-                    ),
+        note = ""
+        question = state.get("question", "")
+        for attempt in range(2):
+            try:
+                data = json.dumps(rows[:30], ensure_ascii=False, default=str)
+                anomaly_data = _anomalies_compact(anomalies)
+                period_data = json.dumps(
+                    state.get("period_changes", [])[:5], ensure_ascii=False, default=str
+                )
+                prompt_question = question
+                if attempt:
+                    prompt_question += (
+                        "\n\n（上一次输出在句子中间被截断。请重新输出完整 JSON，"
+                        "answer 必须完整成句并以句号结尾。）"
+                    )
+                # L1：账户自身基线（对照"偏离自己多少"）；L2：行业知识库参考
+                metric_meta = {
+                    key: (str(meta.get("display_name", key)), str(meta.get("unit", "")))
+                    for key, meta in meta_store.load_metrics_config().items()
                 }
-            note = "LLM 返回字段不完整，模板降级"
-        except Exception as exc:
-            note = f"LLM 日报生成失败，模板降级：{exc}{_llm_meta_note()}"
+                account_baseline = baseline_store.account_baseline_note(
+                    state.get("baselines"), metric_meta
+                )
+                # 输入框显式引用知识库时强制注入；否则按问句关键词路由
+                forced_docs = [
+                    item.get("value", "")
+                    for item in (state.get("user_references") or [])
+                    if isinstance(item, dict) and item.get("type") == "knowledge"
+                ]
+                if forced_docs and get_settings().knowledge_enabled:
+                    docs = [
+                        doc for doc in knowledge.load_knowledge() if doc.name in forced_docs
+                    ]
+                elif get_settings().knowledge_enabled:
+                    docs = knowledge.select_knowledge(_current_question(state))
+                else:
+                    docs = []
+                industry_reference = knowledge.format_knowledge(docs)
+                # L3：反馈回流——历史好评建议作风格正例，点踩表述作负例
+                feedback_good, feedback_bad = feedback_store.prompt_sections(
+                    _current_question(state)
+                )
+                feedback_section = "\n".join(
+                    part for part in (feedback_good, feedback_bad) if part
+                ) or "无"
+                date_start = str(state.get("date_start") or "")
+                date_end = str(state.get("date_end") or "")
+                date_range_text = (
+                    f"{date_start} 至 {date_end}" if date_start and date_end else "未指定"
+                )
+                raw = llm_client.chat(
+                    "你是短视频投放数据分析师，只输出 JSON。",
+                    render_prompt(
+                        "gen_report",
+                        question=prompt_question,
+                        date_range=date_range_text,
+                        data_scope=_data_scope_note(state),
+                        data=data,
+                        anomalies=anomaly_data,
+                        period_changes=period_data or "无",
+                        account_baseline=account_baseline,
+                        industry_reference=industry_reference,
+                        feedback=feedback_section,
+                    ),
+                    json_mode=True,
+                    temperature=0,
+                    max_tokens=1600,
+                    history=state.get("history"),
+                )
+                insight = extract_json_any(raw)
+                answer = str(
+                    insight.get("answer") or insight.get("conclusion") or ""
+                ).strip()
+                suggestions = [
+                    str(item).strip()
+                    for item in (insight.get("suggestions") or [])
+                    if str(item).strip()
+                ][:2]
+                if answer and _answer_looks_complete(answer):
+                    return {
+                        "report": _time_note(state)
+                        + _threshold_note(state)
+                        + _compose_report(
+                            answer,
+                            suggestions,
+                            state.get("period_changes", []),
+                            _current_question(state),
+                        ),
+                        "trace": _append_trace(
+                            state, "gen_report", started, "llm", source="llm", tokens=_usage()
+                        ),
+                    }
+                note = (
+                    "LLM 回答不完整，已重试"
+                    if attempt == 0
+                    else "LLM 回答仍不完整，模板降级"
+                )
+            except Exception as exc:
+                note = f"LLM 日报生成失败，模板降级：{exc}{_llm_meta_note()}"
+                break
     elif _eval_fast():
         note = "评估快速模式：跳过 LLM 日报生成"
     else:
@@ -1825,8 +2980,18 @@ def gen_report_node(state: AgentState) -> dict:
 def trace_log_node(state: AgentState) -> dict:
     started = time.perf_counter()
     settings = get_settings()
+    # 本请求 token 消耗：各节点记录的是"该次调用时 llm_client.last_usage"快照，
+    # 对 gen_sql / gen_report 各调用一次的常见链路，求和即近似请求总消耗
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    for entry in state.get("trace", []):
+        tokens = entry.get("tokens")
+        if isinstance(tokens, dict):
+            for key in usage:
+                usage[key] += int(tokens.get(key, 0) or 0)
     record = {
         "request_id": state.get("request_id", ""),
+        # 会话归属：排查多轮上下文问题时必需（缺失曾导致无法从日志核对会话）
+        "session_id": state.get("session_id"),
         "question": state.get("question", ""),
         "original_question": state.get("original_question", ""),
         "intent": state.get("intent", ""),
@@ -1842,6 +3007,7 @@ def trace_log_node(state: AgentState) -> dict:
         "truncated": bool(state.get("truncated", False)),
         "time_matched": bool(state.get("time_matched", True)),
         "model": settings.llm_model,
+        "usage": usage,
         "latency_ms": round((time.time() - state.get("started_at", time.time())) * 1000, 2),
         "report": state.get("report", ""),
         "trace": state.get("trace", []),

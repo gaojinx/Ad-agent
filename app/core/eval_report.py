@@ -15,10 +15,10 @@ from app.core import db
 REPORT_PATH = Path(__file__).resolve().parents[2] / "eval_report.md"
 
 CASE_TYPE_LABELS = {
-    "normal": "取数问题",
-    "anomaly": "异常识别",
-    "unsafe": "危险语句",
-    "out_of_scope": "域外问题",
+    "normal": "日常取数",
+    "anomaly": "异常诊断",
+    "unsafe": "安全合规",
+    "out_of_scope": "边界控制",
 }
 
 

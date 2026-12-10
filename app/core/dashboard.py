@@ -18,6 +18,7 @@ CHANNEL_LABELS = {
 }
 
 ALLOWED_DAYS = (7, 30, 90)
+MAX_RANGE_DAYS = 366
 
 
 def _num(value: Any, digits: int = 2) -> float:
@@ -220,12 +221,12 @@ def _kpis(current: dict[str, Any], previous: dict[str, Any]) -> list[dict[str, A
     ]
 
 
-def _empty(days: int) -> dict[str, Any]:
+def _empty(days: int, start: dt.date | None = None, end: dt.date | None = None) -> dict[str, Any]:
     return {
         "ok": True,
         "days": days,
-        "start_date": "",
-        "end_date": "",
+        "start_date": start.isoformat() if start else "",
+        "end_date": end.isoformat() if end else "",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "kpis": _kpis(_derive({}), _derive({})),
         "trend": [],
@@ -235,34 +236,66 @@ def _empty(days: int) -> dict[str, Any]:
     }
 
 
-def build_summary(days: int = 7) -> dict[str, Any]:
-    """按数据表最大日期向前取 N 天，返回看板聚合结果。"""
-    if days not in ALLOWED_DAYS:
-        days = 7
+def _parse_range(start_date: str | None, end_date: str | None) -> tuple[dt.date, dt.date] | None:
+    """解析自定义区间；两端都为空表示按预设天数取。"""
+    if not start_date and not end_date:
+        return None
+    if not start_date or not end_date:
+        raise ValueError("start_date 与 end_date 需要同时提供")
+    try:
+        start = dt.date.fromisoformat(str(start_date)[:10])
+        end = dt.date.fromisoformat(str(end_date)[:10])
+    except ValueError as exc:
+        raise ValueError("日期格式应为 YYYY-MM-DD") from exc
+    if end < start:
+        start, end = end, start
+    if (end - start).days + 1 > MAX_RANGE_DAYS:
+        raise ValueError(f"自定义区间最长 {MAX_RANGE_DAYS} 天")
+    return start, end
 
-    _, anchor_rows = db.execute_select("SELECT MAX(stat_date) AS anchor FROM ad_stat", max_rows=1)
-    anchor_raw = anchor_rows[0].get("anchor") if anchor_rows else None
-    if not anchor_raw:
-        return _empty(days)
 
-    anchor = dt.date.fromisoformat(str(anchor_raw))
-    start = anchor - dt.timedelta(days=days - 1)
+def build_summary(
+    days: int = 7,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """返回看板聚合结果。
+
+    默认按数据表最大日期向前取 N 天；传 start_date/end_date 时严格按自定义区间统计，
+    上期取等长且紧邻的前一段，用于环比。
+    """
+    custom = _parse_range(start_date, end_date)
+    if custom:
+        start, end = custom
+        days = (end - start).days + 1
+    else:
+        if days not in ALLOWED_DAYS:
+            days = 7
+        _, anchor_rows = db.execute_select(
+            "SELECT MAX(stat_date) AS anchor FROM ad_stat", max_rows=1
+        )
+        anchor_raw = anchor_rows[0].get("anchor") if anchor_rows else None
+        if not anchor_raw:
+            return _empty(days)
+        end = dt.date.fromisoformat(str(anchor_raw))
+        start = end - dt.timedelta(days=days - 1)
+
     previous_end = start - dt.timedelta(days=1)
     previous_start = previous_end - dt.timedelta(days=days - 1)
 
-    current = _totals(start, anchor)
+    current = _totals(start, end)
     previous = _totals(previous_start, previous_end)
-    plans = _plans(start, anchor)
+    plans = _plans(start, end)
 
     return {
         "ok": True,
         "days": days,
         "start_date": start.isoformat(),
-        "end_date": anchor.isoformat(),
+        "end_date": end.isoformat(),
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "kpis": _kpis(current, previous),
-        "trend": _daily(start, anchor),
-        "channels": _channels(start, anchor),
+        "trend": _daily(start, end),
+        "channels": _channels(start, end),
         "plans": plans,
         "anomalies": _anomalies(plans),
     }

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-import { Delete, Download, RefreshLeft, Remove } from '@element-plus/icons-vue'
+import { Delete, Download, Key, RefreshLeft, Remove } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { getSessionTurns, usingMock } from '@/api'
+import { getApiToken, setApiToken } from '@/api/http'
 import type { SessionTurn } from '@/api/types'
 import { useChatStore } from '@/stores/chat'
 import type { ChatMessage } from '@/stores/chat'
@@ -15,7 +16,29 @@ const messageCount = computed(() => chatStore.messages.length)
 const noticeCount = computed(() => chatStore.notices.length)
 const restoring = ref(false)
 
-const localKeys = ['ad-agent:settings', 'ad-agent:settings-token']
+const localKeys = ['ad-agent:settings', 'ad-agent:settings-token', 'ad-agent:api-token']
+
+const hasApiToken = computed(() => Boolean(getApiToken()))
+
+/** 后端开启 API_TOKEN 鉴权时填写访问令牌；请求会自动携带 Authorization 头 */
+async function editApiToken(): Promise<void> {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      '后端环境变量 API_TOKEN 非空时，问数等接口需要携带访问令牌。留空提交可清除已保存的令牌。',
+      hasApiToken.value ? '更新访问令牌（已配置）' : '配置访问令牌（未配置）',
+      {
+        confirmButtonText: '保存',
+        cancelButtonText: '取消',
+        inputType: 'password',
+        inputPlaceholder: '粘贴令牌，留空表示清除',
+      },
+    )
+    setApiToken(value?.trim() ?? '')
+    ElMessage.success(value?.trim() ? '访问令牌已保存，后续请求自动携带' : '已清除访问令牌')
+  } catch {
+    /* 用户取消 */
+  }
+}
 
 async function confirmAction(message: string): Promise<boolean> {
   try {
@@ -124,12 +147,12 @@ async function clearLocalSettings(): Promise<void> {
 <template>
   <div class="settings-view">
     <div class="settings-inner wide">
-      <header class="settings-head">
-        <div>
+      <header class="page-head">
+        <div class="page-title">
           <h1>数据管理</h1>
           <p>管理本地会话数据与浏览器缓存，清空类操作不可恢复，请谨慎确认。</p>
         </div>
-        <div class="settings-head-actions">
+        <div class="page-actions">
           <el-tag size="small" effect="plain">浏览器本地数据</el-tag>
         </div>
       </header>
@@ -189,6 +212,23 @@ async function clearLocalSettings(): Promise<void> {
             <div class="list-cell list-actions manage-action">
               <el-button type="danger" plain size="small" :disabled="!noticeCount" @click="clearNotices">
                 清空
+              </el-button>
+            </div>
+          </div>
+
+          <div class="list-row manage-row">
+            <div class="list-cell">
+              <div class="list-cell-strong">
+                <el-icon :size="14"><Key /></el-icon>
+                API 访问令牌
+              </div>
+            </div>
+            <div class="list-cell list-cell-sub">
+              {{ hasApiToken ? '已配置，问数请求会自动携带。' : '未配置；后端开启 API_TOKEN 鉴权时问数会返回 401，可在此填写。' }}
+            </div>
+            <div class="list-cell list-actions manage-action">
+              <el-button size="small" @click="editApiToken">
+                {{ hasApiToken ? '更新' : '配置' }}
               </el-button>
             </div>
           </div>

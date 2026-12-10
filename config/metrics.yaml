@@ -27,7 +27,7 @@ metrics:
     definition: 转化数占点击数的比例，反映落地页与链路效率
     formula: conversion / click
     unit: "%"
-    threshold: 0.03
+    threshold: 0.015
     threshold_op: lt
     level: low
     table_name: ad_stat
@@ -38,7 +38,7 @@ metrics:
     definition: 每一千次曝光的平均花费，反映流量成本
     formula: cost / impression * 1000
     unit: 元
-    threshold: 60
+    threshold: 120
     threshold_op: gt
     level: high
     table_name: ad_stat

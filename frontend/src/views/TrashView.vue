@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-import { Delete, Search } from '@element-plus/icons-vue'
+import {
+  ChatDotRound,
+  Delete,
+  MagicStick,
+  Search,
+  Timer,
+} from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import type { TrashedSkill, TrashedTask } from '@/api/types'
@@ -10,43 +16,63 @@ import type { TrashedConversation } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import { useTasksStore } from '@/stores/tasks'
 
+type TrashKind = 'conversation' | 'task' | 'skill'
+type TrashFilter = 'all' | TrashKind
+
+type TrashEntry =
+  | { key: string; kind: 'conversation'; deletedAt: number; item: TrashedConversation }
+  | { key: string; kind: 'task'; deletedAt: number; item: TrashedTask }
+  | { key: string; kind: 'skill'; deletedAt: number; item: TrashedSkill }
+
 const chatStore = useChatStore()
 const tasksStore = useTasksStore()
 const skillsStore = useSkillsStore()
-const activeType = ref<'conversation' | 'task' | 'skill'>('conversation')
+const activeFilter = ref<TrashFilter>('all')
 const keyword = ref('')
 
-const trashTotal = computed(
-  () => chatStore.trashCount + tasksStore.trashCount + skillsStore.trashCount,
-)
+const kindMeta = {
+  conversation: { label: '对话', icon: ChatDotRound },
+  task: { label: '定时任务', icon: Timer },
+  skill: { label: '技能', icon: MagicStick },
+} as const
 
-const filteredConversations = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return chatStore.trash
-  return chatStore.trash.filter(
-    (item) =>
-      item.title.toLowerCase().includes(kw) ||
-      item.messages.some((message) => message.text.toLowerCase().includes(kw)),
-  )
-})
+const counts = computed(() => ({
+  all: chatStore.trashCount + tasksStore.trashCount + skillsStore.trashCount,
+  conversation: chatStore.trashCount,
+  task: tasksStore.trashCount,
+  skill: skillsStore.trashCount,
+}))
 
-const filteredTasks = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return tasksStore.trash
-  return tasksStore.trash.filter(
-    (item) => item.name.toLowerCase().includes(kw) || item.question.toLowerCase().includes(kw),
-  )
-})
+const activeCount = computed(() => counts.value[activeFilter.value])
+const loading = computed(() => tasksStore.trashLoading || skillsStore.trashLoading)
 
-const filteredSkills = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return skillsStore.trash
-  return skillsStore.trash.filter(
-    (item) =>
-      item.title.toLowerCase().includes(kw) ||
-      item.name.toLowerCase().includes(kw) ||
-      item.keywords.some((word) => word.toLowerCase().includes(kw)),
-  )
+function toTimestamp(value: string): number {
+  const time = new Date(value).getTime()
+  return Number.isNaN(time) ? 0 : time
+}
+
+const entries = computed<TrashEntry[]>(() => {
+  const list: TrashEntry[] = [
+    ...chatStore.trash.map((item) => ({
+      key: `conversation:${item.id}`,
+      kind: 'conversation' as const,
+      deletedAt: item.deletedAt,
+      item,
+    })),
+    ...tasksStore.trash.map((item) => ({
+      key: `task:${item.id}`,
+      kind: 'task' as const,
+      deletedAt: toTimestamp(item.deleted_at),
+      item,
+    })),
+    ...skillsStore.trash.map((item) => ({
+      key: `skill:${item.name}`,
+      kind: 'skill' as const,
+      deletedAt: toTimestamp(item.deleted_at),
+      item,
+    })),
+  ]
+  return list.sort((a, b) => b.deletedAt - a.deletedAt)
 })
 
 onMounted(() => {
@@ -61,21 +87,9 @@ function remainingDays(deletedAt: number): number {
   return Math.max(0, Math.ceil((expireAt - Date.now()) / (24 * 60 * 60 * 1000)))
 }
 
-function stringRemainingDays(deletedAt: string): number {
-  return remainingDays(new Date(deletedAt).getTime())
-}
-
-function taskRemainingDays(item: TrashedTask): number {
-  return stringRemainingDays(item.deleted_at)
-}
-
-function skillRemainingDays(item: TrashedSkill): number {
-  return stringRemainingDays(item.deleted_at)
-}
-
 function formatTime(ts: number | string): string {
   if (!ts) return '-'
-  const date = typeof ts === 'number' ? new Date(ts) : new Date(ts)
+  const date = new Date(ts)
   if (Number.isNaN(date.getTime())) return '-'
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
@@ -87,221 +101,637 @@ function preview(item: TrashedConversation): string {
   return text ? text.replace(/\s+/g, ' ') : '（该对话没有文本内容）'
 }
 
-function frequencyLabel(frequency: TrashedTask['frequency']): string {
-  return frequency === 'weekdays' ? '工作日' : '每天'
+const WEEKDAY_OPTIONS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+function frequencyLabel(frequency: TrashedTask['frequency'], weekday?: number): string {
+  if (frequency === 'weekdays') return '工作日'
+  if (frequency === 'weekly') return `每周${WEEKDAY_OPTIONS[weekday ?? 0]}`
+  return '每天'
 }
 
-function restoreConversation(item: TrashedConversation): void {
-  if (chatStore.restoreConversation(item.id)) {
-    ElMessage.success(`已恢复「${item.title}」，可在对话列表继续查看`)
+function entryTitle(entry: TrashEntry): string {
+  if (entry.kind === 'conversation') return entry.item.title
+  if (entry.kind === 'task') return entry.item.name
+  return entry.item.title
+}
+
+function entrySubtitle(entry: TrashEntry): string {
+  if (entry.kind === 'conversation') return preview(entry.item)
+  if (entry.kind === 'task') return entry.item.question
+  return entry.item.description || entry.item.name
+}
+
+function entryDetail(entry: TrashEntry): string {
+  if (entry.kind === 'conversation') return `${entry.item.messages.length} 条消息`
+  if (entry.kind === 'task') return `${frequencyLabel(entry.item.frequency)} ${entry.item.time}`
+  return entry.item.keywords.join(' · ') || '-'
+}
+
+function searchText(entry: TrashEntry): string {
+  const common = `${kindMeta[entry.kind].label} ${entryTitle(entry)} ${entrySubtitle(entry)}`
+  if (entry.kind === 'conversation') {
+    return `${common} ${entry.item.messages.map((message) => message.text).join(' ')}`
   }
+  if (entry.kind === 'task') return common
+  return `${common} ${entry.item.name} ${entry.item.source} ${entry.item.keywords.join(' ')}`
 }
 
-async function purgeConversation(item: TrashedConversation): Promise<void> {
+const filteredEntries = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  return entries.value.filter((entry) => {
+    if (activeFilter.value !== 'all' && entry.kind !== activeFilter.value) return false
+    return !kw || searchText(entry).toLowerCase().includes(kw)
+  })
+})
+
+const emptyText = computed(() => {
+  if (keyword.value.trim()) return '没有匹配的内容，换个关键词或类型试试'
+  if (activeFilter.value === 'all') {
+    return '回收站是空的，删除的对话、定时任务和技能会暂存在这里'
+  }
+  const label = kindMeta[activeFilter.value].label
+  return `回收站里没有${label}，删除的${label}会暂存在这里`
+})
+
+const clearLabel = computed(() => {
+  if (activeFilter.value === 'all') return '清空回收站'
+  return `清空${kindMeta[activeFilter.value].label}`
+})
+
+async function restoreEntry(entry: TrashEntry): Promise<void> {
+  if (entry.kind === 'conversation') {
+    if (chatStore.restoreConversation(entry.item.id)) {
+      ElMessage.success(`已恢复「${entry.item.title}」，可在对话列表继续查看`)
+    }
+    return
+  }
+  if (entry.kind === 'task') {
+    await tasksStore.restoreFromTrash(entry.item)
+    return
+  }
+  await skillsStore.restoreFromTrash(entry.item)
+}
+
+async function purgeEntry(entry: TrashEntry): Promise<void> {
+  if (entry.kind === 'conversation') {
+    try {
+      await ElMessageBox.confirm(
+        `彻底删除对话「${entry.item.title}」？删除后不可恢复。`,
+        '彻底删除',
+        { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+    if (chatStore.purgeConversation(entry.item.id)) ElMessage.success('已彻底删除')
+    return
+  }
+  if (entry.kind === 'task') {
+    await tasksStore.purgeFromTrash(entry.item)
+    return
+  }
+  await skillsStore.purgeFromTrash(entry.item)
+}
+
+function entryBusy(entry: TrashEntry): boolean {
+  if (entry.kind === 'task') return !!tasksStore.trashBusy
+  if (entry.kind === 'skill') return !!skillsStore.trashBusy
+  return false
+}
+
+async function clearScope(): Promise<void> {
+  const scope = activeFilter.value
+  const count = activeCount.value
+  if (!count) {
+    ElMessage.info('当前范围没有可清空的内容')
+    return
+  }
+  const confirmation =
+    scope === 'all'
+      ? `确定清空回收站中的全部 ${count} 项内容？清空后不可恢复。`
+      : `确定清空回收站中的 ${count} 个${kindMeta[scope].label}？清空后不可恢复。`
   try {
-    await ElMessageBox.confirm(
-      `彻底删除对话「${item.title}」？删除后不可恢复。`,
-      '彻底删除',
-      { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' },
-    )
+    await ElMessageBox.confirm(confirmation, '清空回收站', {
+      type: 'warning',
+      confirmButtonText: '清空',
+      cancelButtonText: '取消',
+    })
   } catch {
     return
   }
-  if (chatStore.purgeConversation(item.id)) ElMessage.success('已彻底删除')
-}
 
-async function emptyConversations(): Promise<void> {
-  if (!chatStore.trashCount) return
-  try {
-    await ElMessageBox.confirm(
-      `清空回收站中的 ${chatStore.trashCount} 个对话？清空后不可恢复。`,
-      '清空回收站',
-      { type: 'warning', confirmButtonText: '清空', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
+  let removed = 0
+  if (scope === 'conversation') {
+    removed = chatStore.emptyTrash()
+  } else if (scope === 'task') {
+    removed = await tasksStore.emptyTrash({ confirm: false, silent: true })
+  } else if (scope === 'skill') {
+    removed = await skillsStore.emptyTrash({ confirm: false, silent: true })
+  } else {
+    const conversations = chatStore.emptyTrash()
+    const [tasks, skills] = await Promise.all([
+      tasksStore.emptyTrash({ confirm: false, silent: true }),
+      skillsStore.emptyTrash({ confirm: false, silent: true }),
+    ])
+    removed = conversations + tasks + skills
   }
-  const count = chatStore.emptyTrash()
-  ElMessage.success(`已清空 ${count} 个对话`)
+
+  if (removed) ElMessage.success(`已清空 ${removed} 项内容`)
+  else ElMessage.warning('没有可清空的内容，请稍后重试')
 }
 
-function emptyCurrentTrash(): void {
-  if (activeType.value === 'task') void tasksStore.emptyTrash()
-  else if (activeType.value === 'skill') void skillsStore.emptyTrash()
-  else void emptyConversations()
+/* ---------- 详细信息抽屉 ---------- */
+
+interface DetailField {
+  label: string
+  value: string
+  wide?: boolean
 }
+
+const detailOpen = ref(false)
+const detailEntry = ref<TrashEntry | null>(null)
+
+function openDetail(entry: TrashEntry): void {
+  detailEntry.value = entry
+  detailOpen.value = true
+}
+
+const detailConversation = computed(() =>
+  detailEntry.value?.kind === 'conversation' ? detailEntry.value.item : null,
+)
+const detailTask = computed(() =>
+  detailEntry.value?.kind === 'task' ? detailEntry.value.item : null,
+)
+const detailSkill = computed(() =>
+  detailEntry.value?.kind === 'skill' ? detailEntry.value.item : null,
+)
+
+const detailFields = computed<DetailField[]>(() => {
+  const entry = detailEntry.value
+  if (!entry) return []
+  const fields: DetailField[] = [
+    { label: '类型', value: kindMeta[entry.kind].label },
+    { label: '删除时间', value: formatTime(entry.deletedAt) },
+    {
+      label: '剩余保留',
+      value: `${remainingDays(entry.deletedAt)} 天（共 ${TRASH_RETENTION_DAYS} 天）`,
+    },
+  ]
+
+  if (entry.kind === 'conversation') {
+    const item = entry.item
+    fields.push(
+      { label: '创建时间', value: formatTime(item.createdAt) },
+      { label: '最后更新', value: formatTime(item.updatedAt) },
+      { label: '消息数量', value: `${item.messages.length} 条` },
+      { label: '置顶状态', value: item.pinned ? '已置顶' : '未置顶' },
+    )
+  } else if (entry.kind === 'task') {
+    const item = entry.item
+    fields.push(
+      { label: '执行频率', value: frequencyLabel(item.frequency, item.weekday) },
+      { label: '执行时间', value: item.time },
+      { label: '任务状态', value: item.enabled ? '启用' : '已停用' },
+      { label: '下次执行', value: formatTime(item.next_run_at) },
+      { label: '上次执行', value: formatTime(item.last_run_at) },
+      { label: '上次状态', value: item.last_status || '-' },
+      {
+        label: '上次耗时',
+        value: item.last_latency_ms ? `${(item.last_latency_ms / 1000).toFixed(2)} s` : '-',
+      },
+    )
+  } else {
+    const item = entry.item
+    fields.push(
+      { label: '技能名称', value: item.name },
+      { label: '优先级', value: String(item.priority) },
+      { label: '启用状态', value: item.enabled ? '启用' : '已停用' },
+      { label: '来源', value: item.source || '-', wide: true },
+      { label: '自动学习', value: item.auto ? '是' : '否' },
+    )
+  }
+  return fields
+})
+
+function messageText(message: TrashedConversation['messages'][number]): string {
+  const text = message.response?.report || message.text || message.error || ''
+  return text.trim() || '（无文本内容）'
+}
+
+function messageRole(message: TrashedConversation['messages'][number]): string {
+  return message.role === 'user' ? '用户' : '助手'
+}
+
+function closeDetailIfRemoved(key: string): void {
+  if (!entries.value.some((entry) => entry.key === key)) detailOpen.value = false
+}
+
+async function restoreDetail(): Promise<void> {
+  const entry = detailEntry.value
+  if (!entry) return
+  await restoreEntry(entry)
+  closeDetailIfRemoved(entry.key)
+}
+
+async function purgeDetail(): Promise<void> {
+  const entry = detailEntry.value
+  if (!entry) return
+  await purgeEntry(entry)
+  closeDetailIfRemoved(entry.key)
+}
+
 </script>
 
 <template>
-  <div
-    class="settings-view"
-    v-loading="
-      (activeType === 'task' && tasksStore.trashLoading) ||
-      (activeType === 'skill' && skillsStore.trashLoading)
-    "
-  >
+  <div class="settings-view" v-loading="loading">
     <div class="settings-inner wide">
-      <header class="settings-head">
-        <div>
+      <header class="page-head">
+        <div class="page-title">
           <h1>回收站</h1>
           <p>
-            删除的对话、定时任务与技能保留 {{ TRASH_RETENTION_DAYS }} 天，到期自动清理；期间可恢复或彻底删除。
+            这里汇总所有被删除的对话、定时任务与技能，保留 {{ TRASH_RETENTION_DAYS }} 天，
+            到期自动清理；期间可恢复或彻底删除。
           </p>
         </div>
-        <el-button type="danger" plain :icon="Delete" :disabled="!trashTotal" @click="emptyCurrentTrash">
-          清空所在分类
-        </el-button>
+        <div class="page-actions">
+          <el-button
+            type="danger"
+            plain
+            :icon="Delete"
+            :disabled="!activeCount"
+            @click="clearScope"
+          >
+            {{ clearLabel }}{{ activeCount ? `（${activeCount}）` : '' }}
+          </el-button>
+        </div>
       </header>
 
-      <div class="list-toolbar">
-        <el-radio-group v-model="activeType" class="trash-switch">
-          <el-radio-button value="conversation">
-            对话 {{ chatStore.trashCount }}
-          </el-radio-button>
-          <el-radio-button value="task">
-            定时任务 {{ tasksStore.trashCount }}
-          </el-radio-button>
-          <el-radio-button value="skill">
-            技能 {{ skillsStore.trashCount }}
-          </el-radio-button>
+      <div class="list-toolbar trash-toolbar">
+        <el-radio-group v-model="activeFilter" class="trash-switch">
+          <el-radio-button value="all">全部 {{ counts.all }}</el-radio-button>
+          <el-radio-button value="conversation">对话 {{ counts.conversation }}</el-radio-button>
+          <el-radio-button value="task">定时任务 {{ counts.task }}</el-radio-button>
+          <el-radio-button value="skill">技能 {{ counts.skill }}</el-radio-button>
         </el-radio-group>
-        <el-input v-model="keyword" clearable placeholder="搜索回收站内容" class="list-search">
+        <el-input v-model="keyword" clearable placeholder="搜索标题、内容或关键词" class="list-search">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
+        <span class="trash-result-count toolbar-end">共 {{ filteredEntries.length }} 项</span>
       </div>
 
-      <div v-if="activeType === 'conversation'" class="list-panel">
+      <div class="list-panel">
         <div class="list-panel-scroll">
-          <div class="list-head trash-head">
-            <span>对话</span>
-            <span>消息数</span>
+          <div class="list-head trash-unified-head">
+            <span>内容</span>
+            <span>类型</span>
+            <span>详情</span>
             <span>剩余天数</span>
             <span>删除时间</span>
             <span>操作</span>
           </div>
 
-          <div v-for="item in filteredConversations" :key="item.id" class="list-row trash-row">
+          <div
+            v-for="entry in filteredEntries"
+            :key="entry.key"
+            class="list-row trash-unified-row"
+          >
             <div class="list-cell">
-              <div class="list-cell-strong" :title="item.title">{{ item.title }}</div>
-              <p class="trash-snippet" :title="preview(item)">{{ preview(item) }}</p>
-            </div>
-
-            <div class="list-cell list-cell-strong">{{ item.messages.length }}</div>
-
-            <div class="list-cell list-cell-strong">{{ remainingDays(item.deletedAt) }} 天</div>
-
-            <div class="list-cell list-cell-sub">{{ formatTime(item.deletedAt) }}</div>
-
-            <div class="list-cell list-actions">
-              <button class="row-action pill" type="button" @click="restoreConversation(item)">
-                恢复
-              </button>
-              <button class="row-action pill danger" type="button" @click="purgeConversation(item)">
-                彻底删除
-              </button>
-            </div>
-          </div>
-
-          <p v-if="!filteredConversations.length" class="list-empty">
-            {{ chatStore.trashCount ? '没有匹配的对话' : '回收站里没有对话，删除的对话会暂存在这里' }}
-          </p>
-        </div>
-      </div>
-
-      <div v-else-if="activeType === 'task'" class="list-panel">
-        <div class="list-panel-scroll">
-          <div class="list-head task-trash-head">
-            <span>任务</span>
-            <span>频率</span>
-            <span>剩余天数</span>
-            <span>删除时间</span>
-            <span>操作</span>
-          </div>
-
-          <div v-for="item in filteredTasks" :key="item.id" class="list-row task-trash-row">
-            <div class="list-cell">
-              <div class="list-cell-strong" :title="item.name">{{ item.name }}</div>
-              <p class="trash-snippet" :title="item.question">{{ item.question }}</p>
+              <div class="list-cell-strong" :title="entryTitle(entry)">{{ entryTitle(entry) }}</div>
+              <p class="trash-snippet" :title="entrySubtitle(entry)">{{ entrySubtitle(entry) }}</p>
             </div>
 
             <div class="list-cell">
-              <div class="list-cell-strong">{{ frequencyLabel(item.frequency) }}</div>
-              <div class="list-cell-sub">{{ item.time }}</div>
+              <span class="trash-kind" :class="entry.kind">
+                <el-icon :size="13"><component :is="kindMeta[entry.kind].icon" /></el-icon>
+                {{ kindMeta[entry.kind].label }}
+              </span>
             </div>
 
-            <div class="list-cell list-cell-strong">{{ taskRemainingDays(item) }} 天</div>
-
-            <div class="list-cell list-cell-sub">{{ formatTime(item.deleted_at) }}</div>
-
-            <div class="list-cell list-actions">
-              <button class="row-action pill" type="button" @click="tasksStore.restoreFromTrash(item)">
-                恢复
-              </button>
-              <button
-                class="row-action pill danger"
-                type="button"
-                @click="tasksStore.purgeFromTrash(item)"
-              >
-                彻底删除
-              </button>
-            </div>
-          </div>
-
-          <p v-if="!filteredTasks.length" class="list-empty">
-            {{ tasksStore.trashCount ? '没有匹配的任务' : '回收站里没有任务，删除的定时任务会暂存在这里' }}
-          </p>
-        </div>
-      </div>
-
-      <div v-else class="list-panel">
-        <div class="list-panel-scroll">
-          <div class="list-head skill-trash-head">
-            <span>技能</span>
-            <span>关键词</span>
-            <span>剩余天数</span>
-            <span>删除时间</span>
-            <span>操作</span>
-          </div>
-
-          <div v-for="item in filteredSkills" :key="item.name" class="list-row skill-trash-row">
-            <div class="list-cell">
-              <div class="list-cell-strong" :title="item.title">{{ item.title }}</div>
-              <div class="list-cell-sub">{{ item.name }} · {{ item.source }}</div>
+            <div class="list-cell list-cell-sub trash-detail" :title="entryDetail(entry)">
+              {{ entryDetail(entry) }}
             </div>
 
-            <div class="list-cell skill-keywords">
-              <el-tag v-for="word in item.keywords" :key="word" size="small" effect="plain" round>
-                {{ word }}
-              </el-tag>
-            </div>
+            <div class="list-cell list-cell-strong">{{ remainingDays(entry.deletedAt) }} 天</div>
 
-            <div class="list-cell list-cell-strong">{{ skillRemainingDays(item) }} 天</div>
-
-            <div class="list-cell list-cell-sub">{{ formatTime(item.deleted_at) }}</div>
+            <div class="list-cell list-cell-sub">{{ formatTime(entry.deletedAt) }}</div>
 
             <div class="list-cell list-actions">
               <button
                 class="row-action pill"
                 type="button"
-                @click="skillsStore.restoreFromTrash(item)"
+                @click="openDetail(entry)"
               >
-                恢复
+                详情
+              </button>
+              <button
+                class="row-action pill"
+                type="button"
+                :disabled="entryBusy(entry)"
+                @click="restoreEntry(entry)"
+              >
+                {{ entryBusy(entry) ? '处理中' : '恢复' }}
               </button>
               <button
                 class="row-action pill danger"
                 type="button"
-                @click="skillsStore.purgeFromTrash(item)"
+                :disabled="entryBusy(entry)"
+                @click="purgeEntry(entry)"
               >
                 彻底删除
               </button>
             </div>
           </div>
 
-          <p v-if="!filteredSkills.length" class="list-empty">
-            {{ skillsStore.trashCount ? '没有匹配的技能' : '回收站里没有技能，删除的技能会暂存在这里' }}
-          </p>
+          <p v-if="!loading && !filteredEntries.length" class="list-empty">{{ emptyText }}</p>
         </div>
       </div>
+
+      <el-drawer
+        v-model="detailOpen"
+        size="480px"
+        :with-header="false"
+        append-to-body
+        class="trash-detail-drawer"
+      >
+        <template v-if="detailEntry">
+          <div class="trash-detail-head">
+            <div class="trash-detail-heading">
+              <span class="trash-kind" :class="detailEntry.kind">
+                <el-icon :size="13"><component :is="kindMeta[detailEntry.kind].icon" /></el-icon>
+                {{ kindMeta[detailEntry.kind].label }}
+              </span>
+              <h2>{{ entryTitle(detailEntry) }}</h2>
+            </div>
+            <el-button text @click="detailOpen = false">关闭</el-button>
+          </div>
+
+          <p v-if="detailConversation" class="trash-detail-lead">
+            {{ preview(detailConversation) }}
+          </p>
+          <p v-else-if="detailTask" class="trash-detail-lead">{{ detailTask.question }}</p>
+          <p v-else-if="detailSkill" class="trash-detail-lead">
+            {{ detailSkill.description || '暂无描述' }}
+          </p>
+
+          <div class="trash-detail-fields">
+            <div
+              v-for="field in detailFields"
+              :key="field.label"
+              class="trash-detail-field"
+              :class="{ wide: field.wide }"
+            >
+              <span>{{ field.label }}</span>
+              <strong>{{ field.value }}</strong>
+            </div>
+          </div>
+
+          <template v-if="detailConversation">
+            <h3 class="trash-detail-section-title">
+              消息记录
+              <em>{{ detailConversation.messages.length }} 条</em>
+            </h3>
+            <div class="trash-detail-messages">
+              <article
+                v-for="(message, index) in detailConversation.messages"
+                :key="message.id || index"
+                class="trash-detail-message"
+                :class="message.role"
+              >
+                <div class="trash-detail-message-head">
+                  <span>{{ messageRole(message) }}</span>
+                  <time>{{ formatTime(message.ts ?? 0) }}</time>
+                </div>
+                <p>{{ messageText(message) }}</p>
+              </article>
+            </div>
+          </template>
+
+          <template v-else-if="detailTask">
+            <h3 class="trash-detail-section-title">任务问题</h3>
+            <p class="trash-detail-block">{{ detailTask.question }}</p>
+
+            <template v-if="detailTask.last_report">
+              <h3 class="trash-detail-section-title">上次报告</h3>
+              <pre class="trash-detail-pre">{{ detailTask.last_report }}</pre>
+            </template>
+
+            <template v-if="detailTask.last_error">
+              <h3 class="trash-detail-section-title">上次错误</h3>
+              <p class="trash-detail-block danger">{{ detailTask.last_error }}</p>
+            </template>
+          </template>
+
+          <template v-else-if="detailSkill">
+            <h3 class="trash-detail-section-title">技能说明</h3>
+            <p class="trash-detail-block">{{ detailSkill.description || '暂无描述' }}</p>
+
+            <h3 class="trash-detail-section-title">触发关键词</h3>
+            <div v-if="detailSkill.keywords.length" class="trash-detail-keywords">
+              <span v-for="word in detailSkill.keywords" :key="word">{{ word }}</span>
+            </div>
+            <p v-else class="trash-detail-muted">暂无关键词</p>
+
+            <h3 class="trash-detail-section-title">执行说明</h3>
+            <pre v-if="detailSkill.guidance" class="trash-detail-pre">{{ detailSkill.guidance }}</pre>
+            <p v-else class="trash-detail-muted">暂无额外执行说明</p>
+          </template>
+
+          <div class="trash-detail-footer">
+            <el-button
+              :disabled="detailEntry ? entryBusy(detailEntry) : false"
+              @click="restoreDetail"
+            >
+              恢复
+            </el-button>
+            <el-button
+              type="danger"
+              plain
+              :disabled="detailEntry ? entryBusy(detailEntry) : false"
+              @click="purgeDetail"
+            >
+              彻底删除
+            </el-button>
+          </div>
+        </template>
+      </el-drawer>
     </div>
   </div>
 </template>
+
+<style scoped>
+.trash-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 4px;
+}
+
+.trash-detail-heading {
+  min-width: 0;
+}
+
+.trash-detail-heading h2 {
+  margin: 10px 0 0;
+  color: var(--text);
+  font-size: 18px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.trash-detail-lead {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.trash-detail-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin-top: 18px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--app-bg);
+}
+
+.trash-detail-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.trash-detail-field span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.trash-detail-field strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.trash-detail-field.wide {
+  grid-column: 1 / -1;
+}
+
+.trash-detail-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 22px 0 8px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.trash-detail-section-title em {
+  color: var(--muted);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 400;
+}
+
+.trash-detail-block,
+.trash-detail-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--app-bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trash-detail-pre {
+  max-height: 300px;
+  overflow: auto;
+  font-family: inherit;
+}
+
+.trash-detail-block.danger {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.trash-detail-muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.trash-detail-keywords {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.trash-detail-keywords span {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-size: 12px;
+}
+
+.trash-detail-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trash-detail-message {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.trash-detail-message.assistant {
+  background: var(--app-bg);
+}
+
+.trash-detail-message-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.trash-detail-message-head span {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.trash-detail-message p {
+  margin: 6px 0 0;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trash-detail-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 600px) {
+  .trash-detail-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>

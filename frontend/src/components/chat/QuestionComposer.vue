@@ -1,19 +1,34 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
-import { Close, Document, Loading, Paperclip, Picture, Top } from '@element-plus/icons-vue'
+import { Check, Close, Document, Loading, Paperclip, Picture, Plus, Search, Top } from '@element-plus/icons-vue'
 
 import { ElMessage } from 'element-plus'
 
-import type { AttachmentKind, AttachmentMeta } from '@/api/types'
+import { getKnowledge, getSkills } from '@/api'
+import type {
+  AttachmentKind,
+  AttachmentMeta,
+  ChatReference,
+  KnowledgeItem,
+  QuoteRef,
+  ScheduledTask,
+  SkillItem,
+} from '@/api/types'
 import { useHealthStore } from '@/stores/health'
+import { useTasksStore } from '@/stores/tasks'
 
 const props = defineProps<{
   loading: boolean
   /** 外部填充输入框（欢迎页示例 / 编辑重发）；ts 变化触发重新填充 */
   prefill?: { text: string; ts: number } | null
+  /** 从回答工具栏引用的一条问答，提交时由父组件带入上下文 */
+  quote?: QuoteRef | null
 }>()
-const emit = defineEmits<{ (event: 'submit', question: string, attachments: AttachmentMeta[]): void }>()
+const emit = defineEmits<{
+  (event: 'submit', question: string, attachments: AttachmentMeta[], references: ChatReference[]): void
+  (event: 'remove-quote'): void
+}>()
 
 const MAX_FILES = 5
 const MAX_SIZE = 10 * 1024 * 1024
@@ -26,6 +41,189 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const inputRef = ref<{ focus: () => void } | null>(null)
 const dragging = ref(false)
 const healthStore = useHealthStore()
+
+/* ---------- 引用：技能 / 知识 / 指标口径 / 数据表 / 定时任务 ---------- */
+const MAX_REFS = 6
+const references = ref<ChatReference[]>([])
+const menuOpen = ref(false)
+const refQuery = ref('')
+const skills = ref<SkillItem[]>([])
+const skillsLoading = ref(false)
+const skillsLoaded = ref(false)
+const knowledgeDocs = ref<KnowledgeItem[]>([])
+const knowledgeLoading = ref(false)
+const knowledgeLoaded = ref(false)
+const tasksStore = useTasksStore()
+
+interface MetricOption {
+  value: string
+  label: string
+  desc: string
+}
+const METRICS: MetricOption[] = [
+  { value: 'cpl', label: '线索成本', desc: '消耗 / 线索数' },
+  { value: 'ctr', label: '点击率', desc: '点击 / 展现' },
+  { value: 'cvr', label: '转化率', desc: '转化 / 点击' },
+  { value: 'roi', label: '投产比', desc: '成交金额 / 消耗' },
+  { value: 'cost', label: '消耗', desc: '花费金额' },
+  { value: 'leads', label: '线索数', desc: '有效线索量' },
+  { value: 'cpm', label: '千次展现成本', desc: '消耗 / 展现 × 1000' },
+]
+const TABLES = [
+  { value: 'ad_stat', label: '投放明细表', desc: '按日 × 计划 × 创意' },
+  { value: 'ad_plan', label: '计划表', desc: '计划名称、状态、出价' },
+  { value: 'ad_creative', label: '创意表', desc: '素材、标题、类型' },
+]
+const TIME_OPTIONS = ['今天', '近 7 天', '近 30 天', '本月']
+
+const kindLabel: Record<ChatReference['type'], string> = {
+  skill: '技能',
+  metric: '指标',
+  table: '数据表',
+  knowledge: '知识',
+  task: '任务',
+}
+
+const filteredSkills = computed(() => {
+  const query = refQuery.value.trim().toLowerCase()
+  const enabled = skills.value.filter((item) => item.enabled)
+  if (!query) return enabled
+  return enabled.filter((item) =>
+    [item.title, item.name, item.description].some((field) => field.toLowerCase().includes(query)),
+  )
+})
+const filteredMetrics = computed(() => {
+  const query = refQuery.value.trim().toLowerCase()
+  if (!query) return METRICS
+  return METRICS.filter((item) =>
+    [item.label, item.value, item.desc].some((field) => field.toLowerCase().includes(query)),
+  )
+})
+const filteredTables = computed(() => {
+  const query = refQuery.value.trim().toLowerCase()
+  if (!query) return TABLES
+  return TABLES.filter((item) =>
+    [item.label, item.value, item.desc].some((field) => field.toLowerCase().includes(query)),
+  )
+})
+const filteredKnowledge = computed(() => {
+  const query = refQuery.value.trim().toLowerCase()
+  if (!query) return knowledgeDocs.value
+  return knowledgeDocs.value.filter((item) =>
+    [item.title, item.name, item.summary].some((field) => field.toLowerCase().includes(query)),
+  )
+})
+
+const FREQ_LABELS: Record<string, string> = {
+  daily: '每天',
+  weekdays: '工作日',
+  weekly: '每周',
+}
+
+const filteredTasks = computed(() => {
+  const query = refQuery.value.trim().toLowerCase()
+  const list = tasksStore.tasks
+  if (!query) return list
+  return list.filter((item) =>
+    [item.code, item.name, item.question].some((field) => field.toLowerCase().includes(query)),
+  )
+})
+
+function taskLabel(task: ScheduledTask): string {
+  return `${task.code}「${task.name}」`.slice(0, 32)
+}
+
+function taskDesc(task: ScheduledTask): string {
+  const schedule = `${FREQ_LABELS[task.frequency] ?? '定时'} ${task.time}`
+  return `${schedule} · ${task.enabled ? '启用' : '已停用'} · ${task.question}`
+}
+
+const hasResult = computed(
+  () =>
+    filteredSkills.value.length +
+      filteredKnowledge.value.length +
+      filteredMetrics.value.length +
+      filteredTables.value.length +
+      filteredTasks.value.length >
+    0,
+)
+
+function isPicked(type: ChatReference['type'], value: string, label = ''): boolean {
+  return references.value.some(
+    (item) => item.type === type && (item.value === value || (label && item.label === label)),
+  )
+}
+
+function toggleRef(type: ChatReference['type'], label: string, value: string): void {
+  const index = references.value.findIndex(
+    (item) => item.type === type && (item.value === value || item.label === label),
+  )
+  if (index >= 0) {
+    references.value.splice(index, 1)
+    return
+  }
+  // 技能只能引用一个，其余类型去重后累计，整体上限 6 个
+  const next =
+    type === 'skill'
+      ? references.value.filter((item) => item.type !== 'skill')
+      : references.value
+  if (next.length >= MAX_REFS) {
+    ElMessage.warning(`单条消息最多引用 ${MAX_REFS} 项`)
+    return
+  }
+  references.value = [...next, { type, label, value }]
+}
+
+function removeRef(ref: ChatReference): void {
+  references.value = references.value.filter(
+    (item) => !(item.type === ref.type && item.value === ref.value),
+  )
+}
+
+async function ensureSkills(): Promise<void> {
+  if (skillsLoaded.value || skillsLoading.value) return
+  skillsLoading.value = true
+  try {
+    const result = await getSkills()
+    skills.value = result.items
+    skillsLoaded.value = true
+  } catch {
+    // 技能加载失败不阻塞提问：仍可引用指标与数据表
+  } finally {
+    skillsLoading.value = false
+  }
+}
+
+async function ensureKnowledge(): Promise<void> {
+  if (knowledgeLoaded.value || knowledgeLoading.value) return
+  knowledgeLoading.value = true
+  try {
+    const result = await getKnowledge()
+    knowledgeDocs.value = result.items
+    knowledgeLoaded.value = true
+  } catch {
+    // 知识库加载失败不阻塞提问
+  } finally {
+    knowledgeLoading.value = false
+  }
+}
+
+function openMenu(): void {
+  void ensureSkills()
+  void ensureKnowledge()
+  // 定时任务与侧栏共用 store；已加载时直接复用，避免每次打开菜单都请求
+  if (!tasksStore.loaded && !tasksStore.loading) {
+    void tasksStore.load()
+  }
+}
+
+/** 时间范围直接写进问题，交给后端时间解析，不占用引用位 */
+function insertTime(option: string): void {
+  const current = text.value.trim()
+  text.value = current ? `${current} ${option}` : option
+  menuOpen.value = false
+  focusInput()
+}
 
 function focusInput(): void {
   void nextTick(() => inputRef.value?.focus())
@@ -137,8 +335,9 @@ function onPaste(event: ClipboardEvent): void {
 function submit(): void {
   if (!canSubmit.value) return
   // preview_url 所有权随消息移交（气泡内继续展示图片缩略图），发送前取消的附件才回收
-  emit('submit', text.value.trim(), [...attachments.value])
+  emit('submit', text.value.trim(), [...attachments.value], [...references.value])
   attachments.value = []
+  references.value = []
   text.value = ''
   focusInput()
 }
@@ -155,7 +354,8 @@ function onKeydown(event: KeyboardEvent): void {
 <template>
   <div
     class="composer"
-    :class="{ dragging }"
+    :class="{ dragging, answering: loading }"
+    :aria-busy="loading"
     @dragover.prevent="dragging = true"
     @dragleave.prevent="dragging = false"
     @drop.prevent="onDrop"
@@ -175,11 +375,31 @@ function onKeydown(event: KeyboardEvent): void {
       </div>
     </div>
 
+    <div v-if="quote" class="ref-chips quote-chips">
+      <span class="ref-chip quote-chip" :title="quote.text">
+        <span class="ref-kind">引用</span>
+        <span class="ref-name">{{ quote.label }}</span>
+        <el-icon class="ref-remove" title="取消引用" @click="emit('remove-quote')">
+          <Close />
+        </el-icon>
+      </span>
+    </div>
+
+    <div v-if="references.length" class="ref-chips">
+      <span v-for="item in references" :key="`${item.type}:${item.value}`" class="ref-chip">
+        <span class="ref-kind">{{ kindLabel[item.type] }}</span>
+        <span class="ref-name">{{ item.label }}</span>
+        <el-icon class="ref-remove" title="移除引用" @click="removeRef(item)">
+          <Close />
+        </el-icon>
+      </span>
+    </div>
+
     <el-input
       ref="inputRef"
       v-model="text"
       type="textarea"
-      :autosize="{ minRows: 3, maxRows: 10 }"
+      :autosize="{ minRows: 2, maxRows: 8 }"
       maxlength="500"
       resize="none"
       placeholder="用一句话问投放数据，也可以粘贴或拖入图片 / 文档"
@@ -198,6 +418,173 @@ function onKeydown(event: KeyboardEvent): void {
           <el-icon :size="16"><Paperclip /></el-icon>
         </el-button>
       </el-tooltip>
+
+      <el-popover
+        v-model:visible="menuOpen"
+        trigger="click"
+        placement="top-start"
+        :width="400"
+        :show-arrow="false"
+        popper-class="ref-popper"
+        @show="openMenu"
+      >
+        <template #reference>
+          <el-button
+            text
+            class="attach-btn ref-btn"
+            :class="{ active: menuOpen || references.length > 0 }"
+            title="引用技能、指标、数据表或定时任务"
+            aria-label="引用技能、指标、数据表或定时任务"
+          >
+            <el-icon :size="16"><Plus /></el-icon>
+          </el-button>
+        </template>
+
+        <div class="ref-menu">
+          <el-input
+            v-model="refQuery"
+            size="small"
+            clearable
+            :prefix-icon="Search"
+            placeholder="搜索技能、指标、数据表或定时任务"
+            class="ref-search"
+          />
+          <div class="ref-menu-body">
+            <section v-if="filteredSkills.length || skillsLoading" class="ref-group">
+              <div class="ref-group-title">
+                技能<span v-if="skillsLoading" class="ref-loading">加载中…</span>
+              </div>
+              <button
+                v-for="item in filteredSkills"
+                :key="item.name"
+                type="button"
+                class="ref-item"
+                :class="{ picked: isPicked('skill', item.name) }"
+                @click="toggleRef('skill', item.title, item.name)"
+              >
+                <span class="ref-item-main">
+                  <span class="ref-item-title">{{ item.title }}</span>
+                  <span class="ref-item-desc">{{ item.description }}</span>
+                </span>
+                <el-icon v-if="isPicked('skill', item.name)" class="ref-check"><Check /></el-icon>
+              </button>
+            </section>
+
+            <section v-if="filteredKnowledge.length || knowledgeLoading" class="ref-group">
+              <div class="ref-group-title">
+                知识库<span v-if="knowledgeLoading" class="ref-loading">加载中…</span>
+              </div>
+              <button
+                v-for="item in filteredKnowledge"
+                :key="item.name"
+                type="button"
+                class="ref-item"
+                :class="{ picked: isPicked('knowledge', item.name) }"
+                @click="toggleRef('knowledge', item.title, item.name)"
+              >
+                <span class="ref-item-main">
+                  <span class="ref-item-title">
+                    {{ item.title }}
+                    <el-tag
+                      v-if="item.auto"
+                      size="small"
+                      effect="plain"
+                      round
+                      class="skill-auto-tag"
+                    >
+                      自动学习
+                    </el-tag>
+                  </span>
+                  <span class="ref-item-desc">{{ item.summary }}</span>
+                </span>
+                <el-icon v-if="isPicked('knowledge', item.name)" class="ref-check"><Check /></el-icon>
+              </button>
+            </section>
+
+            <section v-if="filteredTasks.length || tasksStore.loading" class="ref-group">
+              <div class="ref-group-title">
+                定时任务<span v-if="tasksStore.loading" class="ref-loading">加载中…</span>
+              </div>
+              <button
+                v-for="item in filteredTasks"
+                :key="item.id"
+                type="button"
+                class="ref-item"
+                :class="{ picked: isPicked('task', item.id) }"
+                @click="toggleRef('task', taskLabel(item), item.id)"
+              >
+                <span class="ref-item-main">
+                  <span class="ref-item-title">
+                    {{ item.code }}「{{ item.name }}」
+                    <el-tag v-if="!item.enabled" size="small" effect="plain" round class="skill-auto-tag">
+                      已停用
+                    </el-tag>
+                  </span>
+                  <span class="ref-item-desc">{{ taskDesc(item) }}</span>
+                </span>
+                <el-icon v-if="isPicked('task', item.id)" class="ref-check"><Check /></el-icon>
+              </button>
+            </section>
+
+            <section v-if="filteredMetrics.length" class="ref-group">
+              <div class="ref-group-title">指标口径</div>
+              <button
+                v-for="item in filteredMetrics"
+                :key="item.value"
+                type="button"
+                class="ref-item"
+                :class="{ picked: isPicked('metric', item.value) }"
+                @click="toggleRef('metric', item.label, item.value)"
+              >
+                <span class="ref-item-main">
+                  <span class="ref-item-title">{{ item.label }}</span>
+                  <span class="ref-item-desc">{{ item.desc }}</span>
+                </span>
+                <el-icon v-if="isPicked('metric', item.value)" class="ref-check"><Check /></el-icon>
+              </button>
+            </section>
+
+            <section v-if="filteredTables.length" class="ref-group">
+              <div class="ref-group-title">数据表</div>
+              <button
+                v-for="item in filteredTables"
+                :key="item.value"
+                type="button"
+                class="ref-item"
+                :class="{ picked: isPicked('table', item.value) }"
+                @click="toggleRef('table', item.label, item.value)"
+              >
+                <span class="ref-item-main">
+                  <span class="ref-item-title">{{ item.label }}</span>
+                  <span class="ref-item-desc">{{ item.desc }}</span>
+                </span>
+                <el-icon v-if="isPicked('table', item.value)" class="ref-check"><Check /></el-icon>
+              </button>
+            </section>
+
+            <div
+              v-if="!hasResult && !skillsLoading && !knowledgeLoading && !tasksStore.loading"
+              class="ref-empty"
+            >
+              没有匹配项
+            </div>
+          </div>
+
+          <div class="ref-quick">
+            <span class="ref-quick-label">时间范围</span>
+            <button
+              v-for="option in TIME_OPTIONS"
+              :key="option"
+              type="button"
+              class="ref-quick-btn"
+              @click="insertTime(option)"
+            >
+              {{ option }}
+            </button>
+          </div>
+        </div>
+      </el-popover>
+
       <span class="composer-hint">Enter 发送 · Ctrl + Enter 换行</span>
       <el-tooltip content="发送" placement="top" :show-after="150" :hide-after="0">
         <button

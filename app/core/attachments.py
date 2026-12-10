@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import mimetypes
+import os
 import threading
 import time
 import uuid
@@ -29,8 +30,13 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_CHARS = 20000
 MAX_CONTEXT_CHARS = 24000
 MAX_PREVIEW_ROWS = 50
-MAX_ATTACHMENTS = 100
-ATTACHMENT_TTL_SEC = 1800
+# UI 表格预览只取前 50 行；给模型的文本可以多带一些行，避免几十行的表被无谓截断。
+MAX_TABLE_TEXT_ROWS = 500
+# 附件解析结果供同一会话的追问复用，不应按“半小时临时文件”处理；
+# 默认保留 7 天，可用环境变量 ATTACHMENT_TTL_SEC 覆盖（设为 0 表示不按时间过期）。
+ATTACHMENT_TTL_SEC = max(int(os.getenv("ATTACHMENT_TTL_SEC", str(7 * 24 * 3600))), 0)
+# 解析后的 JSON 很小（单份最多约 24KB），容量上限比 TTL 更早触发会误删旧附件。
+MAX_ATTACHMENTS = max(int(os.getenv("ATTACHMENT_MAX_FILES", "500")), 1)
 
 TABLE_EXTENSIONS = {".csv", ".tsv", ".xlsx", ".xls"}
 TEXT_EXTENSIONS = {".txt", ".md", ".json", ".log"}
@@ -57,6 +63,10 @@ def _record_age_sec(record: dict[str, Any], now: float) -> float:
         return max(now - created.timestamp(), 0.0)
     except ValueError:
         return float("inf")
+
+
+def _expired(age_sec: float) -> bool:
+    return ATTACHMENT_TTL_SEC > 0 and age_sec > ATTACHMENT_TTL_SEC
 
 
 def _write_store(record: dict[str, Any]) -> None:
@@ -89,7 +99,7 @@ def _purge_store_locked(now: float) -> None:
         except (OSError, json.JSONDecodeError, ValueError):
             path.unlink(missing_ok=True)
             continue
-        if not isinstance(record, dict) or _record_age_sec(record, now) > ATTACHMENT_TTL_SEC:
+        if not isinstance(record, dict) or _expired(_record_age_sec(record, now)):
             path.unlink(missing_ok=True)
             continue
         kept.append((now - _record_age_sec(record, now), path))
@@ -99,7 +109,7 @@ def _purge_store_locked(now: float) -> None:
 
 def _cleanup(now: float) -> None:
     for file_id, (created_at, _) in list(_cache.items()):
-        if now - created_at > ATTACHMENT_TTL_SEC:
+        if _expired(now - created_at):
             _cache.pop(file_id, None)
     while len(_cache) > MAX_ATTACHMENTS:
         _cache.popitem(last=False)
@@ -119,7 +129,7 @@ def get_attachment(file_id: str) -> dict[str, Any] | None:
         item = _cache.get(file_id)
         if item:
             created_at, record = item
-            if time.time() - created_at > ATTACHMENT_TTL_SEC:
+            if _expired(time.time() - created_at):
                 _cache.pop(file_id, None)
                 _store_path(file_id).unlink(missing_ok=True)
                 return None
@@ -128,7 +138,7 @@ def get_attachment(file_id: str) -> dict[str, Any] | None:
     record = _read_store(file_id)
     if not record:
         return None
-    if _record_age_sec(record, time.time()) > ATTACHMENT_TTL_SEC:
+    if _expired(_record_age_sec(record, time.time())):
         _store_path(file_id).unlink(missing_ok=True)
         return None
     with _lock:
@@ -192,11 +202,11 @@ def _parse_table(filename: str, content: bytes) -> dict[str, Any]:
         {str(key): _jsonable(value) for key, value in row.items()}
         for row in preview.to_dict(orient="records")
     ]
-    csv_preview = dataframe.head(MAX_PREVIEW_ROWS).to_csv(index=False)
+    csv_preview = dataframe.head(MAX_TABLE_TEXT_ROWS).to_csv(index=False)
     preview_note = ""
-    if len(dataframe) > MAX_PREVIEW_ROWS:
+    if len(dataframe) > MAX_TABLE_TEXT_ROWS:
         preview_note = (
-            f"（仅包含前 {MAX_PREVIEW_ROWS} 行预览，共 {len(dataframe)} 行；"
+            f"（仅包含前 {MAX_TABLE_TEXT_ROWS} 行，共 {len(dataframe)} 行；"
             "结论只基于可见行）\n"
         )
     full_text = (
@@ -209,7 +219,7 @@ def _parse_table(filename: str, content: bytes) -> dict[str, Any]:
         "rows": rows,
         "row_count": int(len(dataframe)),
         "text": text,
-        "truncated": truncated or len(dataframe) > MAX_PREVIEW_ROWS,
+        "truncated": truncated or len(dataframe) > MAX_TABLE_TEXT_ROWS,
     }
 
 

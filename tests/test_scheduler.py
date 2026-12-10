@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -94,6 +95,16 @@ def test_task_crud(tmp_path, monkeypatch):
     assert scheduler.list_tasks() == []
 
 
+def test_task_numbers_stay_stable_after_delete(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
+    first = scheduler.upsert_task({"name": "日报", "question": "生成昨日投放日报"})
+    assert scheduler.task_code(first) == "#1"
+    assert scheduler.delete_task(first["id"]) is True
+    second = scheduler.upsert_task({"name": "周报", "question": "生成周报"})
+    assert scheduler.task_code(second) == "#2"
+    assert scheduler.find_task_by_code("#1") is None
+
+
 def test_execute_task_retries_then_records_history(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
     monkeypatch.setattr(scheduler, "RUNS_FILE", tmp_path / "runs.json")
@@ -103,7 +114,7 @@ def test_execute_task_retries_then_records_history(tmp_path, monkeypatch):
 
     calls = {"count": 0}
 
-    def fake_run_agent(_question):
+    def fake_run_agent(_question, **_kwargs):
         calls["count"] += 1
         if calls["count"] < 3:
             raise RuntimeError("temporary")
@@ -113,11 +124,13 @@ def test_execute_task_retries_then_records_history(tmp_path, monkeypatch):
     updated = scheduler.execute_task(task["id"])
     assert updated["last_status"] == "success"
     assert updated["last_report"] == "ok report"
+    assert updated["last_request_id"]
 
     runs = scheduler.list_runs(task["id"])
     assert len(runs) == 1
     assert runs[0]["attempts"] == 3
     assert runs[0]["status"] == "success"
+    assert runs[0]["request_id"] == updated["last_request_id"]
 
 
 def test_execute_task_failure_is_recorded(tmp_path, monkeypatch):
@@ -127,18 +140,20 @@ def test_execute_task_failure_is_recorded(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler.time, "sleep", lambda _seconds: None)
     task = scheduler.upsert_task({"name": "日报", "question": "生成昨日投放日报"})
 
-    def fake_run_agent(_question):
+    def fake_run_agent(_question, **_kwargs):
         return {"report": "", "exec_error": True, "validate_msg": "数据库超时"}
 
     monkeypatch.setattr("app.core.graph.run_agent", fake_run_agent)
     updated = scheduler.execute_task(task["id"], "schedule")
     assert updated["last_status"] == "failed"
     assert "数据库超时" in updated["last_error"]
+    assert updated["last_request_id"]
 
     runs = scheduler.list_runs(task["id"])
     assert runs[0]["status"] == "failed"
     assert runs[0]["trigger"] == "schedule"
     assert runs[0]["attempts"] == scheduler.MAX_ATTEMPTS
+    assert runs[0]["request_id"] == updated["last_request_id"]
 
 
 def test_active_model_profile_switch():
@@ -167,3 +182,62 @@ def test_active_model_profile_switch():
     assert settings.llm_model == "model-b"
     assert settings.llm_api_key == "key-b"
     assert settings.llm_timeout_sec == 90
+
+
+def test_notify_wecom_uses_markdown_payload(monkeypatch):
+    """企业微信 webhook：markdown 格式，失败时错误信息截断到 300 字。"""
+    captured: dict = {}
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=0):
+        captured["url"] = request.full_url
+        captured["payload"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    monkeypatch.setattr(scheduler.urllib.request, "urlopen", fake_urlopen)
+    task = {"id": "t1", "name": "晨报", "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x"}
+    scheduler._notify(task, "failed", "", "爆炸" * 500)
+
+    assert "qyapi.weixin.qq.com" in captured["url"]
+    payload = captured["payload"]
+    assert payload["msgtype"] == "markdown"
+    content = payload["markdown"]["content"]
+    assert "晨报" in content and "执行失败" in content
+    # 错误摘要截断
+    assert len(content) < 500
+
+
+def test_notify_feishu_uses_text_payload(monkeypatch):
+    captured: dict = {}
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=0):
+        captured["payload"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    monkeypatch.setattr(scheduler.urllib.request, "urlopen", fake_urlopen)
+    task = {"id": "t2", "name": "周报", "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/x"}
+    scheduler._notify(task, "success", "合计消耗 100 元", "")
+
+    assert captured["payload"] == {
+        "msg_type": "text",
+        "content": {"text": captured["payload"]["content"]["text"]},
+    }
+    assert "周报" in captured["payload"]["content"]["text"]
+    assert "合计消耗" in captured["payload"]["content"]["text"]

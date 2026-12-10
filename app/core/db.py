@@ -70,10 +70,15 @@ class SelectRows(list[dict[str, Any]]):
     truncated: bool = False
 
 
-def execute_select(sql: str, max_rows: int | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+def execute_select(
+    sql: str,
+    max_rows: int | None = None,
+    params: dict[str, Any] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
     """以只读连接执行 SELECT，返回列名与行数据。
 
-    多取一行仅用于判断是否截断，超出部分不返回。
+    多取一行仅用于判断是否截断，超出部分不返回。``params`` 供脚本化任务
+    绑定 :start / :end 等参数。
     """
     settings = get_settings()
     limit = max_rows or settings.sql_max_rows
@@ -82,7 +87,7 @@ def execute_select(sql: str, max_rows: int | None = None) -> tuple[list[str], li
     with engine.connect() as conn:
         if engine.dialect.name == "mysql":
             conn.execute(text(f"SET SESSION MAX_EXECUTION_TIME={settings.sql_timeout_sec * 1000}"))
-        result = conn.execute(text(sql))
+        result = conn.execute(text(sql), params or {})
         columns = list(result.keys())
         raw_rows = result.fetchmany(limit + 1)
 

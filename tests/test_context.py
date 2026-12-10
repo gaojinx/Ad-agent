@@ -48,6 +48,75 @@ def test_resolve_standalone_without_context():
     assert resolved.hint == ""
 
 
+def test_calendar_question_is_never_rewritten_as_ad_followup():
+    resolved = context_store.resolve_question(_make_context(), "今天是几号")
+    assert resolved.mode == "standalone"
+    assert resolved.question == "今天是几号"
+    assert resolved.hint == ""
+    assert "channel" not in resolved.slots
+    assert "metrics" not in resolved.slots
+
+
+def test_general_question_is_never_rewritten_as_ad_followup():
+    resolved = context_store.resolve_question(_make_context(), "今天杭州天气怎么样")
+    assert resolved.mode == "standalone"
+    assert resolved.question == "今天杭州天气怎么样"
+    assert resolved.hint == ""
+    assert "channel" not in resolved.slots
+
+
+def test_short_general_questions_do_not_inherit_ad_slots():
+    for question in (
+        "在吗",
+        "你几岁",
+        "1+1等于几",
+        "写一首诗",
+        "推荐个餐厅",
+        "北京怎么走",
+    ):
+        resolved = context_store.resolve_question(_make_context(), question)
+        assert resolved.mode == "standalone", question
+        assert resolved.question == question
+        assert resolved.hint == "", question
+        assert "channel" not in resolved.slots, question
+
+
+def test_ad_followups_still_inherit_context():
+    assert context_store.resolve_question(_make_context(), "为什么").mode == "hint"
+    assert context_store.resolve_question(_make_context(), "消耗呢").mode == "hint"
+    assert context_store.resolve_question(_make_context(), "昨天呢").mode == "swap"
+
+
+def test_pure_correction_replays_last_effective_question():
+    """“重新判断/再分析”没有业务对象，应回放上一轮问题，而不是当域外问题。"""
+    for question in ("重新判断", "再分析一下", "重新算一下", "再判断"):
+        resolved = context_store.resolve_question(_make_context(), question)
+        assert resolved.mode == "swap", question
+        assert resolved.question == "最近7天抖音的消耗", question
+
+
+def test_attachment_memory_is_session_scoped():
+    context_store.remember_attachments("s-attach", ["f_1", "f_2"])
+    assert context_store.last_attachments("s-attach") == ["f_1", "f_2"]
+    assert context_store.last_attachments("s-other") == []
+
+
+def test_general_turn_does_not_become_swap_base():
+    context = _make_context()
+    context.turns.append(
+        context_store.Turn(
+            seq=2,
+            question="今天杭州天气怎么样",
+            rewritten="今天杭州天气怎么样",
+            intent="out_of_scope",
+            mode="standalone",
+        )
+    )
+    resolved = context_store.resolve_question(context, "昨天呢")
+    assert resolved.mode == "swap"
+    assert resolved.question == "昨天抖音的消耗"
+
+
 def test_resolve_slot_swap_channel():
     resolved = context_store.resolve_question(_make_context(), "那快手呢")
     assert resolved.mode == "swap"
@@ -214,7 +283,7 @@ def test_load_readthrough_from_db(monkeypatch):
 
 
 # ---------------------------------------------------------------- 摘要触发
-def test_summary_not_triggered_below_threshold(monkeypatch):
+def test_summary_not_triggered_when_context_is_small(monkeypatch):
     recording = []
 
     class RecordingThread:
@@ -225,17 +294,12 @@ def test_summary_not_triggered_below_threshold(monkeypatch):
             pass
 
     monkeypatch.setattr(context_store.threading, "Thread", RecordingThread)
-    monkeypatch.setattr(
-        context_store,
-        "llm_client",
-        SimpleNamespace(available=True),
-    )
     context = context_store.SessionContext(session_id="s20", turn_count=5, summarized_seq=0)
     context_store._summarize_maybe(context)
     assert recording == []
 
 
-def test_summary_triggered_and_skipped_without_llm(monkeypatch):
+def test_summary_triggered_when_model_budget_exceeded(monkeypatch):
     recording = []
 
     class RecordingThread:
@@ -248,22 +312,119 @@ def test_summary_triggered_and_skipped_without_llm(monkeypatch):
     monkeypatch.setattr(context_store.threading, "Thread", RecordingThread)
     monkeypatch.setattr(
         context_store,
-        "llm_client",
-        SimpleNamespace(available=False),
+        "context_budget",
+        lambda settings=None: {"window": 1000, "history_tokens": 300, "summary_tokens": 100},
     )
-    context = context_store.SessionContext(
-        session_id="s21", turn_count=20, summarized_seq=0  # 老化 8 轮 ≥ 4
-    )
+    turns = [
+        context_store.Turn(
+            seq=index + 1,
+            question=f"第{index + 1}轮问题" * 20,
+            answer=f"第{index + 1}轮回答" * 20,
+        )
+        for index in range(8)
+    ]
+    context = context_store.SessionContext(session_id="s21", turns=turns, turn_count=8)
     context_store._summarize_maybe(context)
-    assert recording == []  # LLM 不可用时不启动线程
+    assert recording and recording[0].startswith("ctx-compact-")
+
+
+def test_model_window_scales_history_budget(monkeypatch):
+    context = _context_with_turns(60)
+    monkeypatch.setattr(
+        context_store,
+        "context_budget",
+        lambda settings=None: {
+            "window": 8000,
+            "history_tokens": 200,
+            "summary_tokens": 200,
+            "summary_chars": 500,
+        },
+    )
+    small, _ = context_store.build_history(context)
+    monkeypatch.setattr(
+        context_store,
+        "context_budget",
+        lambda settings=None: {
+            "window": 128000,
+            "history_tokens": 12000,
+            "summary_tokens": 2000,
+            "summary_chars": 2400,
+        },
+    )
+    large, _ = context_store.build_history(context)
+    assert 0 < len(small) < len(large)
+
+
+def test_compact_context_uses_model_summary(monkeypatch):
+    context = _context_with_turns(10)
+    context_store._memory_put("s22", context)
+    captured = {}
+
+    def fake_chat(_system, prompt, **_kwargs):
+        captured["prompt"] = prompt
+        return "旧轮次摘要：讨论了抖音消耗与线索成本"
 
     monkeypatch.setattr(
         context_store,
         "llm_client",
-        SimpleNamespace(available=True),
+        SimpleNamespace(available=True, chat=fake_chat),
     )
-    context_store._summarize_maybe(context)
-    assert recording and recording[0].startswith("ctx-summary-")
+    assert context_store.compact_context("s22", keep=2) is True
+    saved = context_store.load("s22")
+    assert saved is not None
+    assert "抖音消耗" in saved.summary
+    assert saved.summarized_seq == 8
+    assert "第1轮的问题" in captured["prompt"]
+
+
+def test_compact_messages_falls_back_without_model(monkeypatch):
+    monkeypatch.setattr(
+        context_store,
+        "llm_client",
+        SimpleNamespace(available=False),
+    )
+    result = context_store.compact_messages(
+        [
+            {"role": "user", "text": "昨天渠道消耗怎么样"},
+            {"role": "assistant", "text": "抖音消耗 79 万，投产比 1.12"},
+        ],
+        task_name="#1 日报",
+        max_chars=800,
+    )
+    assert result["compressed"] is False
+    assert "抖音消耗 79 万" in result["summary"]
+    assert result["count"] == 2
+
+
+def test_prepare_for_prompt_auto_compacts_over_budget(monkeypatch):
+    context = _context_with_turns(12)
+    history = context.turns
+    for turn in history:
+        turn.answer = turn.answer * 40
+    context_store._memory_put("s23", context)
+    monkeypatch.setattr(
+        context_store,
+        "context_budget",
+        lambda settings=None: {
+            "window": 8000,
+            "history_tokens": 300,
+            "summary_tokens": 100,
+            "summary_chars": 400,
+        },
+    )
+    monkeypatch.setattr(
+        context_store,
+        "llm_client",
+        SimpleNamespace(
+            available=True,
+            chat=lambda *_args, **_kwargs: "已压缩：早期轮次讨论过抖音消耗异常",
+        ),
+    )
+    assert context_store._over_budget(context) is True
+    _, messages, summary, meta = context_store.prepare_for_prompt("s23")
+    assert meta["compressed"] is True
+    assert "早期轮次" in summary
+    assert 0 < len(messages) < 24
 
 
 # ---------------------------------------------------------------- llm.chat history
@@ -315,3 +476,66 @@ def test_llm_chat_without_history_unchanged(monkeypatch):
     )
     llm_client.chat("s", "u")
     assert [item["role"] for item in captured[0]["messages"]] == ["system", "user"]
+
+def test_task_context_seed_is_merged_into_summary():
+    from app.core.graph import _prepare_context
+
+    _, history, summary, meta = _prepare_context(
+        "继续看上周",
+        None,
+        "【上一段任务对话的最近上下文】\n- 用户：上周渠道消耗\n- 助手：抖音消耗最高",
+    )
+    assert history == []
+    assert "上一段任务对话" in summary
+    assert "抖音消耗最高" in summary
+    assert meta["seeded"] is True
+
+
+# ---------------------------------------------------------------- 跨会话搜索
+def test_search_turns_builds_like_query(monkeypatch):
+    statements: list = []
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class FakeConn:
+        def execute(self, sql, params=None):
+            statements.append((str(sql), params))
+            return FakeResult(
+                [
+                    {
+                        "session_id": "s1",
+                        "title": "周报会话",
+                        "seq": 3,
+                        "question": "上周各计划消耗",
+                        "answer": "消耗最高是抖音-01",
+                        "created_at": "2026-12-10 10:00:00",
+                    }
+                ]
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(context_store, "_ro_engine", lambda: SimpleNamespace(connect=lambda: FakeConn()))
+    result = context_store.search_turns("消耗", 20)
+
+    assert result[0]["session_id"] == "s1"
+    assert "消耗最高" in result[0]["answer"]
+    sql, params = statements[0]
+    assert "LIKE :kw" in sql and "chat_turn" in sql
+    assert params == {"kw": "%消耗%", "n": 20}
+
+
+def test_search_turns_empty_keyword_returns_empty():
+    assert context_store.search_turns("   ") == []

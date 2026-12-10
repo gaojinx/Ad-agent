@@ -17,6 +17,7 @@ config/scheduled_tasks.json
 config/scheduled_tasks.tmp
 config/task_runs.json
 config/task_runs.tmp
+config/task_scripts/
 config/scheduler.lock
 config/skill_trash/
 config/skill_trash_index.json
@@ -51,3 +52,9 @@ reports/
 
 # Agent plan files
 .zcode/
+
+# Runtime logs
+*.log
+
+# 知识库自动学习待审核队列
+config/knowledge/_pending/

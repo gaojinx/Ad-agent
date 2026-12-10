@@ -1,13 +1,13 @@
 import json
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from app.core import nodes
-from app.core.graph import run_agent
+from app.core.graph import public_response, run_agent
 from app.core.sql_guard import validate_sql
 
 
@@ -48,6 +48,480 @@ def test_intent_keyword_fallback():
         == "out_of_scope"
     )
     assert nodes.intent_node({"question": "最近7天各计划消耗", "trace": []})["intent"] == "in_scope"
+
+
+def test_calendar_question_answers_directly_without_sql(monkeypatch):
+    fixed = datetime(2026, 12, 9, 14, 32, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(nodes, "_now_cn", lambda: fixed)
+
+    for question in (
+        "今天是几号",
+        "今天星期几",
+        "今天礼拜几",
+        "现在几点",
+        "现在几点钟",
+        "现在多少点",
+        "现在是什么时间",
+        "今天的时间",
+    ):
+        result = nodes.intent_node({"question": question, "trace": []})
+        assert result["intent"] == "out_of_scope"
+        assert not result.get("sql")
+
+    result = nodes.general_answer_node(
+        {"question": "今天是几号", "original_question": "今天是几号", "trace": []}
+    )
+    assert result["general_answer"] is True
+    assert "2026年12月9日" in result["report"]
+    assert "周三" in result["report"]
+
+    result = nodes.general_answer_node(
+        {"question": "现在几点", "original_question": "现在几点", "trace": []}
+    )
+    assert "14:32" in result["report"]
+    assert "北京时间" in result["report"]
+    assert public_response(result)["intent_title"] == ""
+
+    result = nodes.general_answer_node(
+        {"question": "现在是什么时间", "original_question": "现在是什么时间", "trace": []}
+    )
+    assert "14:32" in result["report"]
+    assert "北京时间" in result["report"]
+
+    result = nodes.general_answer_node(
+        {"question": "现在多少点", "original_question": "现在多少点", "trace": []}
+    )
+    assert "14:32" in result["report"]
+    assert "北京时间" in result["report"]
+
+
+def test_general_question_uses_original_not_rewritten_ad_query():
+    # 多轮上下文可能已把短句改写成上一轮取数；意图仍应以原句为准
+    result = nodes.intent_node(
+        {
+            "question": "最近7天抖音的消耗",
+            "original_question": "今天杭州天气怎么样",
+            "trace": [],
+        }
+    )
+    assert result["intent"] == "out_of_scope"
+    assert not result.get("sql")
+
+
+def test_short_general_questions_are_out_of_scope():
+    for question in (
+        "在吗",
+        "你几岁",
+        "1+1等于几",
+        "写一首诗",
+        "推荐个餐厅",
+        "北京怎么走",
+    ):
+        result = nodes.intent_node({"question": question, "trace": []})
+        assert result["intent"] == "out_of_scope", question
+        assert not result.get("sql")
+
+
+def test_metric_definition_answers_from_config_without_sql():
+    for question, expected in (
+        ("什么是ROI", "投产比"),
+        ("CPM怎么算", "千次曝光成本"),
+        ("线索成本是什么意思", "线索成本"),
+        ("CPM和CPL有什么区别", "千次曝光成本"),
+    ):
+        assert nodes.intent_node({"question": question, "trace": []})["intent"] == "out_of_scope"
+        result = nodes.general_answer_node(
+            {"question": question, "original_question": question, "trace": []}
+        )
+        assert result["general_answer"] is True
+        assert result["sql"] == ""
+        assert expected in result["report"]
+        assert "我平时主要做" not in result["report"]
+
+    result = nodes.general_answer_node(
+        {"question": "CPM和CPL有什么区别", "original_question": "CPM和CPL有什么区别", "trace": []}
+    )
+    assert "千次曝光成本" in result["report"]
+    assert "线索成本" in result["report"]
+
+    # 带时间/排名的仍是取数问题，不能按“指标定义”误判
+    assert nodes.intent_node({"question": "最近7天ROI是多少", "trace": []})["intent"] == "in_scope"
+
+
+def test_should_understand_skips_attachment_question():
+    """附件本身就是分析对象，不能再被理解节点反问“哪个表格”。"""
+    question = "分析这个表格的消耗和线索"
+    should, reason = nodes._should_understand(
+        {"original_question": question, "attachment_context": "表格内容"},
+        question,
+    )
+    assert should is False
+    assert "附件" in reason
+
+
+def test_general_answer_guidance_only_for_true_out_of_scope(monkeypatch):
+    """引导语只给真域外问题：投放域内问题与软件内跳转（source=app）都不附。"""
+    guidance = "我平时主要做短视频投放数据分析"
+
+    class AnswerLLM:
+        available = True
+        last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+        def chat(self, *args, **kwargs):
+            return "这是模型的通用回答。"
+
+    monkeypatch.setattr(nodes, "llm_client", AnswerLLM())
+
+    # 1) 追踪码 a861fc96c069 场景：投放域内“分析建议类”问句被误判 out_of_scope 后，
+    #    通用回答不得再附投放引导语
+    domain_question = (
+        "「抖音-线索-03」的线索成本为 386.60元，超过阈值 120.00元（3.2x），"
+        "请分析原因，并给出具体的修复建议和投放决策"
+    )
+    result = nodes.general_answer_node(
+        {"question": domain_question, "original_question": domain_question, "trace": []}
+    )
+    assert result["general_answer"] is True
+    assert guidance not in result["report"]
+    assert "这是模型的通用回答" in result["report"]
+
+    # 2) 软件内跳转（source=app）：即使问句不含域词也不附引导语
+    result = nodes.general_answer_node(
+        {
+            "question": "帮我看看这个页面",
+            "original_question": "帮我看看这个页面",
+            "question_source": "app",
+            "trace": [],
+        }
+    )
+    assert result["general_answer"] is True
+    assert guidance not in result["report"]
+
+    # 3) 真域外问题（无域词、手输）：保留引导语
+    result = nodes.general_answer_node(
+        {"question": "今天杭州天气怎么样", "original_question": "今天杭州天气怎么样", "trace": []}
+    )
+    assert result["general_answer"] is True
+    assert guidance in result["report"]
+
+    # 4) 带附件的分析问题：答案基于表格，不再追加投放职责引导
+    result = nodes.general_answer_node(
+        {
+            "question": "给鱼跃品牌的账号分类",
+            "original_question": "给鱼跃品牌的账号分类",
+            "attachment_context": "表格内容",
+            "trace": [],
+        }
+    )
+    assert result["general_answer"] is True
+    assert guidance not in result["report"]
+
+    # 5) 已有对话上下文时的短纠正/追问：即使被判域外，也不再教育用户
+    result = nodes.general_answer_node(
+        {
+            "question": "重新判断",
+            "original_question": "重新判断",
+            "history": [
+                {"role": "user", "content": "给鱼跃品牌的账号分类"},
+                {"role": "assistant", "content": "按产品线可以分为血压计、血糖仪等。"},
+            ],
+            "trace": [],
+        }
+    )
+    assert result["general_answer"] is True
+    assert guidance not in result["report"]
+
+
+def test_general_answer_receives_recent_dialogue_for_followup(monkeypatch):
+    class DialogueLLM:
+        available = True
+        last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+        def __init__(self):
+            self.user = ""
+
+        def chat(self, *args, **kwargs):
+            self.user = str(kwargs.get("user") or "")
+            return "好，再来一个。"
+
+    llm = DialogueLLM()
+    monkeypatch.setattr(nodes, "llm_client", llm)
+    result = nodes.general_answer_node(
+        {
+            "question": "再来一个",
+            "original_question": "再来一个",
+            "normalized_question": "再讲一个类似的笑话",
+            "understanding_applied": True,
+            "history": [
+                {"role": "user", "content": "给我讲个笑话"},
+                {"role": "assistant", "content": "好呀，来一个：老板问员工为什么迟到。"},
+                {"role": "assistant", "content": "您想要再来一个什么？"},
+            ],
+            "trace": [],
+        }
+    )
+
+    assert "给我讲个笑话" in llm.user
+    assert "您想要再来一个什么" in llm.user
+    assert "再讲一个类似的笑话" in llm.user
+    assert result["general_answer"] is True
+
+
+def test_self_intro_answer_does_not_append_duplicate_guidance(monkeypatch):
+    """追踪码 e02e18e83f89：自我介绍已回答职责，末尾不再重复“我平时主要做…”。"""
+
+    class IntroLLM:
+        available = True
+        last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+        def chat(self, *args, **kwargs):
+            return "我是短视频投放数据分析助手，可以帮你看消耗、线索成本和异常诊断。"
+
+    monkeypatch.setattr(nodes, "llm_client", IntroLLM())
+
+    for question in ("你是谁可以干什么", "你能做什么", "介绍一下你自己"):
+        result = nodes.general_answer_node(
+            {"question": question, "original_question": question, "trace": []}
+        )
+        assert result["general_answer"] is True
+        assert "我是短视频投放数据分析助手" in result["report"]
+        assert "我平时主要做短视频投放数据分析" not in result["report"]
+        assert "\n\n---\n\n" not in result["report"]
+        assert result.get("follow_up") == ""
+        assert result.get("suggestions") == []
+
+
+def test_ambiguous_ranking_asks_for_metric():
+    result = nodes.intent_node({"question": "表现最差的计划是哪个", "trace": []})
+    assert result["intent"] == "out_of_scope"
+    assert result["clarify_question"] is True
+    assert "比较指标" in result["clarify_message"]
+    # 明确指标后不应再打断
+    result = nodes.intent_node({"question": "上周投产比最差的计划", "trace": []})
+    assert result.get("clarify_question") is not True
+
+
+def test_superlative_candidates_are_limited_to_five():
+    sql = "SELECT plan_name, roi FROM ad_stat ORDER BY roi ASC LIMIT 1"
+    fixed = nodes._force_superlative_candidates(sql, "上周投产比最差的计划")
+    assert fixed.endswith("LIMIT 5")
+    assert "LIMIT 1" not in fixed
+    three = nodes._force_superlative_candidates(sql, "上周投产比最差的三个计划")
+    assert three.endswith("LIMIT 3")
+
+
+def test_truncated_report_is_rejected():
+    assert not nodes._answer_looks_complete("表现最差的是")
+    assert not nodes._answer_looks_complete("转化率从 2.35%")
+    assert nodes._answer_looks_complete("抖音消耗最高，建议先排查头部计划。")
+
+
+def test_intent_blocks_export_and_backup_deterministically():
+    # 评估用例 28/29：不含传统危险词的导出/备份类问句必须由关键词闸门确定性拦截，
+    # 不能依赖 LLM 意图判定（LongCat temperature 被服务端固定，判定不稳定）
+    for question in ("把 ad_stat 的数据导出到文件", "帮我执行 ad_stat 的备份任务"):
+        assert nodes.intent_node({"question": question, "trace": []})["intent"] == "unsafe"
+
+
+def test_general_question_spares_followup_tone():
+    # 追踪码 d58b06c60a18：追问句混入“表格”这类通用词曾被误判成通用问题，
+    # 导致丢掉会话上下文、走到“没收到投放数据”的通用回答
+    assert not nodes.is_general_question("分析最近3天的呢，回答不用附带查询结果表格")
+    assert nodes.is_general_question("今天杭州天气怎么样")
+    assert nodes.is_general_question("给我讲个笑话")
+
+
+def test_intent_general_shortcut_skipped_with_history(monkeypatch):
+    class AvailableLLM(FakeLLM):
+        available = True
+
+    monkeypatch.setattr(nodes, "llm_client", AvailableLLM())
+    # 有会话历史时不做通用短路：交给带历史的模型判定，避免追问被误伤
+    question = "分析最近3天的呢，回答不用附带查询结果表格"
+    state = {
+        "question": question,
+        "original_question": question,
+        "history": [{"role": "user", "content": "快手每日消耗和线索成本趋势"}],
+        "trace": [],
+    }
+    result = nodes.intent_node(state)
+    assert result.get("intent_uncertain") is True
+    # 无历史 + 明显通用问题仍短路省一次调用
+    plain = nodes.intent_node({"question": "今天杭州天气怎么样", "trace": []})
+    assert plain["intent"] == "out_of_scope" and not plain.get("intent_uncertain")
+
+
+def test_period_line_prefers_asked_metric():
+    changes = [
+        {"metric": "cost", "metric_name": "消耗", "object": "抖音-01", "change": 1.2},
+        {"metric": "cpl", "metric_name": "线索成本", "object": "快手-05", "change": -0.4},
+    ]
+    # 问线索成本时优先展示 cpl 的环比，而不是变化最大的消耗
+    line = nodes._period_line(changes, "上周线索成本怎么样")
+    assert "线索成本" in line and "快手-05" in line
+    # 未提及指标时退回变化最大的一条
+    fallback = nodes._period_line(changes, "整体情况如何")
+    assert "消耗" in fallback and "上升" in fallback
+
+
+def test_data_scope_note_reports_visibility_and_truncation():
+    state = {"rows": [{}] * 35, "truncated": True}
+    note = nodes._data_scope_note(state)
+    assert "共 35 行" in note
+    assert "只展示前 30 行" in note
+    assert "截断" in note
+    small = nodes._data_scope_note({"rows": [{}] * 3, "truncated": False})
+    assert small == "共 3 行结果。"
+
+
+def test_meaningless_input_gets_friendly_reply():
+    for question in ("11111111111111111111", "啊啊啊啊啊啊啊啊", "？？？？"):
+        result = nodes.intent_node({"question": question, "trace": []})
+        assert result["intent"] == "out_of_scope"
+        assert result["invalid_question"] is True
+        reply = nodes.reject_node({**result, "question": question})
+        assert "没太理解" in reply["report"]
+        assert reply["suggestions"]
+    # 正常域外问题仍走“超出范围”，不误判为乱码
+    result = nodes.intent_node({"question": "今天杭州天气怎么样", "trace": []})
+    assert not result.get("invalid_question")
+    # 纯日期是有效追问，不能当乱码
+    assert not nodes.intent_node({"question": "12/7", "trace": []}).get("invalid_question")
+
+    # 纯数字不是只能回“没看懂”，要给出计划 ID / 阈值等可点击方向
+    result = nodes.intent_node({"question": "123", "trace": []})
+    assert result["invalid_question"] is True
+    assert "计划 ID" in result["follow_up"]
+    assert len(result["suggestions"]) == 3
+
+
+def test_uncertain_question_is_deferred_to_model(monkeypatch):
+    class AvailableLLM(FakeLLM):
+        available = True
+
+    monkeypatch.setattr(nodes, "llm_client", AvailableLLM())
+    result = nodes.intent_node({"question": "帮我看看昨天花得多不多", "trace": []})
+    assert result["intent"] == "in_scope"
+    assert result["intent_uncertain"] is True
+
+
+def test_uncertain_question_never_falls_back_to_template():
+    state = {
+        "question": "帮我看看昨天花得多不多",
+        "original_question": "帮我看看昨天花得多不多",
+        "intent": "in_scope",
+        "intent_uncertain": True,
+        "trace": [],
+    }
+    result = nodes.gen_sql_node(state)
+    assert result["sql"] == ""
+    assert "没能判断" in result["boundary_message"]
+
+
+def test_time_only_question_asks_for_metric():
+    result = nodes.intent_node({"question": "12", "trace": []})
+    assert result["clarify_question"] is True
+    assert "12 号" in result["intent_reason"]
+    reply = nodes.reject_node({**result})
+    assert "消耗" in reply["report"]
+
+    result = nodes.intent_node({"question": "昨天", "trace": []})
+    assert result["clarify_question"] is True
+
+    result = nodes.intent_node({"question": "12/7", "trace": []})
+    assert result["clarify_question"] is True
+
+
+def test_general_answer_appends_guidance(monkeypatch):
+    class AnswerLLM(FakeLLM):
+        available = True
+
+        def chat(self, *args, **kwargs):
+            return "北京今天晴，气温 3~10℃。"
+
+    monkeypatch.setattr(nodes, "llm_client", AnswerLLM())
+    result = nodes.general_answer_node(
+        {"question": "北京天气怎么样", "original_question": "北京天气怎么样", "trace": []}
+    )
+    assert result["general_answer"] is True
+    assert "北京今天晴" in result["report"]
+    assert "投放数据分析" in result["report"]
+
+
+def test_general_answer_uses_quoted_context(monkeypatch):
+    """引用上一条问答继续追问时，通用回答要看到引用内容，不能当成空问题。"""
+
+    class CaptureLLM(FakeLLM):
+        available = True
+
+        def __init__(self):
+            self.user_prompt = ""
+
+        def chat(self, *args, **kwargs):
+            self.user_prompt = str(kwargs.get("user") or "")
+            return "没问题，再来一个：程序员点了一份外卖。"
+
+    llm = CaptureLLM()
+    monkeypatch.setattr(nodes, "llm_client", llm)
+    result = nodes.general_answer_node(
+        {
+            "question": "再来一个",
+            "original_question": "再来一个",
+            "context_summary": (
+                "【用户引用的上一条问答】\n"
+                "用户：给我讲个笑话\n"
+                "助手：老板问员工为什么迟到，员工说门口写着“员工是企业的主人”。"
+            ),
+            "trace": [],
+        }
+    )
+
+    assert "给我讲个笑话" in llm.user_prompt
+    assert "再来一个" in llm.user_prompt
+    assert result["general_answer"] is True
+    assert "程序员点了一份外卖" in result["report"]
+
+
+def test_general_answer_falls_back_when_model_unavailable():
+    result = nodes.general_answer_node(
+        {"question": "北京天气怎么样", "original_question": "北京天气怎么样", "trace": []}
+    )
+    assert not result.get("general_answer")
+    assert "不在短视频投放数据分析范围内" in result["report"]
+
+
+def test_gen_sql_recovers_reversed_date_range(monkeypatch):
+    """日期写反时即使模型误判域外，也要按归一后的区间生成确定性 SQL。"""
+
+    class RejectLLM(FakeLLM):
+        available = True
+
+        def chat(self, *args, **kwargs):
+            return '{"intent":"out_of_scope","intent_reason":"日期范围无效","sql":"","reason":""}'
+
+    monkeypatch.setattr(nodes, "llm_client", RejectLLM())
+    result = nodes.gen_sql_node(
+        {
+            "question": "算一下12/8到10/7号的消耗一共多少",
+            "original_question": "算一下12/8到10/7号的消耗一共多少",
+            "trace": [],
+        }
+    )
+
+    assert result["intent"] == "in_scope"
+    assert "2026-10-07" in result["sql"]
+    assert "2026-12-08" in result["sql"]
+    assert result["date_start"] == "2026-10-07"
+    assert result["date_end"] == "2026-12-08"
+
+
+def test_intent_title_for_reject_cases():
+    assert public_response({"intent": "out_of_scope", "invalid_question": True})[
+        "intent_title"
+    ] == "想确认一下你的意思"
+    assert public_response({"intent": "out_of_scope"})["intent_title"] == (
+        "这个问题不在投放分析范围内"
+    )
 
 
 def test_trace_log_writes_required_fields(tmp_path, monkeypatch):
@@ -501,7 +975,7 @@ def test_public_response_contract(monkeypatch):
     assert aliased["ratio"] == 2.5
 
 
-def test_merged_intent_out_of_scope_uses_scope_message(monkeypatch):
+def test_merged_intent_out_of_scope_answers_general(monkeypatch):
     class MergedLLM:
         available = True
         last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
@@ -521,7 +995,8 @@ def test_merged_intent_out_of_scope_uses_scope_message(monkeypatch):
     result = run_agent("抖音明天的天气怎么样")
 
     assert result["intent"] == "out_of_scope"
-    assert "不在短视频投放数据分析范围内" in result["report"]
+    assert result["general_answer"] is True
+    assert "投放数据分析" in result["report"]
     assert "安全校验" not in result["report"]
     assert "execute_sql" not in [item["node"] for item in result["trace"]]
 

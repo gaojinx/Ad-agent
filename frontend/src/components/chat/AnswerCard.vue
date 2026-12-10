@@ -1,40 +1,37 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { ArrowDown, CopyDocument, Loading, RefreshRight, VideoPlay } from '@element-plus/icons-vue'
+import { ArrowDown, ChatLineSquare, CopyDocument, RefreshRight } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-import { FALLBACK_EXAMPLES } from '@/constants/examples'
+import { submitFeedback } from '@/api/chat'
 import { useChatStore } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import type { ChatMessage } from '@/stores/chat'
+import { suggestFilename } from '@/utils/exportFile'
 
 import AnomalyList from './AnomalyList.vue'
 import PeriodChanges from './PeriodChanges.vue'
 import ReportMarkdown from './ReportMarkdown.vue'
 import ResultGrid from './ResultGrid.vue'
 import SqlBlock from './SqlBlock.vue'
-import TraceTimeline from './TraceTimeline.vue'
+import ThinkingProcess from './ThinkingProcess.vue'
 
 const props = defineProps<{ message: ChatMessage }>()
 const emit = defineEmits<{
   (event: 'retry'): void
   (event: 'ask', question: string): void
+  /** 表格双击下钻：只填入输入框，由用户修改后发送 */
+  (event: 'drill', question: string): void
+  /** 引用这条问答，带回输入框继续追问 */
+  (event: 'quote', payload: { id: string; label: string; text: string }): void
   (event: 'stop'): void
 }>()
 
-const PIPELINE_STEPS = [
-  '理解问题',
-  '查找数据',
-  '生成查询',
-  '安全检查',
-  '读取数据',
-  '核对结果',
-  '生成结论',
-]
-
 const NODE_LABELS: Record<string, string> = {
-  intent: '理解问题',
+  understand: '理解问题',
+  clarify: '请求澄清',
+  intent: '意图判定',
   retrieve_meta: '查找数据',
   gen_sql: '生成查询',
   validate_sql: '安全检查',
@@ -42,18 +39,22 @@ const NODE_LABELS: Record<string, string> = {
   check_result: '核对结果',
   gen_report: '生成结论',
   answer_attachment: '解读附件',
+  general_answer: '组织回答',
+  mcp_answer: '调用外部工具',
+  action: '执行操作',
   trace_log: '整理结果',
   reject: '已拦截',
 }
 
-/** SSE 已返回的节点进度；为空时回退到占位动画 */
+/** SSE 已返回的节点进度；为空时展示“理解问题”占位步骤 */
 const progressSteps = computed(() =>
   (props.message.progress ?? []).map((event, index) => ({
-    id: `${event.node}-${index}`,
+    key: `${event.node}-${index}`,
     node: event.node,
     label: NODE_LABELS[event.node] ?? event.node,
-    failed: event.status === 'failed',
-    duration: event.duration_ms > 0 ? `${Math.round(event.duration_ms)} ms` : '',
+    status: event.status === 'failed' ? ('failed' as const) : ('success' as const),
+    duration: event.duration_ms >= 1 ? formatDuration(event.duration_ms) : '',
+    summary: event.summary || '',
   })),
 )
 
@@ -82,18 +83,51 @@ const skillLabel = computed(
 const intent = computed(() => view.value?.intent ?? 'in_scope')
 const intentReason = computed(() => view.value?.intent_reason ?? '我目前只处理短视频投放数据的取数与诊断。')
 const validateMsg = computed(() => view.value?.validate_msg ?? '')
-const requestId = computed(() => view.value?.request_id ?? '')
+const requestId = computed(() => view.value?.request_id || props.message.requestId || '')
+/** 追踪码完整展示（过长时保留首尾，完整值放进 tooltip / 剪贴板） */
+const shortRequestId = computed(() =>
+  requestId.value.length > 26
+    ? `${requestId.value.slice(0, 16)}…${requestId.value.slice(-4)}`
+    : requestId.value,
+)
+
+async function copyRequestId(): Promise<void> {
+  if (!requestId.value) return
+  try {
+    await navigator.clipboard.writeText(requestId.value)
+    ElMessage.success('追踪码已复制')
+  } catch {
+    ElMessage.error('复制失败，请手动复制')
+  }
+}
 const sqlValid = computed(() => view.value?.sql_valid ?? false)
-const report = computed(() => view.value?.report ?? '')
+const report = computed(() => view.value?.report ?? (props.message.task ? props.message.text : ''))
 const rows = computed(() => view.value?.rows ?? [])
 const columns = computed(() => view.value?.columns ?? [])
 const columnMeta = computed(() => view.value?.column_meta ?? [])
 const anomalies = computed(() => view.value?.anomalies ?? [])
 const periodChanges = computed(() => view.value?.period_changes ?? [])
 const trace = computed(() => view.value?.trace ?? [])
-const filename = computed(() => `ad-agent-${requestId.value || 'query'}`)
+/** 导出文件名贴合本轮问句与统计区间，而不是无意义的请求 ID */
+const filename = computed(() =>
+  suggestFilename(
+    props.message.question || props.message.text,
+    view.value?.date_start,
+    view.value?.date_end,
+  ),
+)
+/** 导出标题优先用真实问句，避免所有 Word/PDF 都叫「投放数据」 */
+const exportTitle = computed(() => {
+  const raw =
+    view.value?.intent_title ||
+    props.message.question ||
+    props.message.text ||
+    '投放数据'
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 60) || '投放数据'
+})
 const attachmentNames = computed(() => view.value?.attachments ?? [])
 const truncated = computed(() => view.value?.truncated ?? false)
+const dataWarning = computed(() => view.value?.data_warning ?? '')
 /** 时间表达未被识别，已按默认最近 7 天兜底 */
 const timeUnmatched = computed(
   () => intent.value === 'in_scope' && view.value?.time_matched === false,
@@ -103,12 +137,22 @@ const dateRangeText = computed(() => {
   const end = view.value?.date_end ?? ''
   if (!start || !end) return ''
   const short = (value: string) => value.slice(5).replace('-', '/')
-  return `${short(start)} ~ ${short(end)}`
+  return start === end ? short(start) : `${short(start)} ~ ${short(end)}`
+})
+/** 双击下钻带上完整日期区间，避免模型重新猜时间 */
+const drillPeriod = computed(() => {
+  const start = view.value?.date_start ?? ''
+  const end = view.value?.date_end ?? ''
+  return start && end ? `${start} ~ ${end}` : ''
 })
 
-/** 折叠面板：SQL 与执行链路默认收起，保持答案可读性 */
+/** 折叠面板：SQL 默认收起，保持答案可读性 */
 const showSql = ref(false)
-const showTrace = ref(false)
+
+function formatDuration(ms: number): string {
+  const value = Number(ms) || 0
+  return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${Math.round(value)} ms`
+}
 
 const latencyText = computed(() => {
   const ms = view.value?.latency_ms ?? 0
@@ -120,6 +164,41 @@ const createdText = computed(() => (view.value?.created_at ?? '').replace('T', '
 
 const traceTotal = computed(() =>
   trace.value.reduce((sum, step) => sum + (Number(step.duration_ms) || 0), 0),
+)
+
+const traceSteps = computed(() =>
+  trace.value.map((step, index) => ({
+    key: `${step.node}-${index}`,
+    node: step.node,
+    label: NODE_LABELS[step.node] ?? step.node,
+    status: step.status,
+    duration: step.duration_ms >= 1 ? formatDuration(step.duration_ms) : '',
+    summary: step.summary || '',
+  })),
+)
+
+/** 完成态优先沿用流式阶段的完整步骤，再用最终 trace 补时长与状态 */
+const completedSteps = computed(() => {
+  const finals = new Map(traceSteps.value.map((step) => [step.node, step]))
+  const used = new Set<string>()
+  const merged = progressSteps.value.map((step) => {
+    const final = finals.get(step.node)
+    if (!final) return { ...step, status: 'success' as const }
+    used.add(step.node)
+    return { ...final, key: step.key }
+  })
+  for (const step of traceSteps.value) {
+    if (!used.has(step.node)) merged.push(step)
+  }
+  return merged
+})
+
+const traceTotalText = computed(() =>
+  traceTotal.value > 0
+    ? traceTotal.value >= 1000
+      ? `${(traceTotal.value / 1000).toFixed(2)} s`
+      : `${Math.round(traceTotal.value)} ms`
+    : '',
 )
 
 const execMeta = computed(() => {
@@ -134,7 +213,6 @@ const execMeta = computed(() => {
   return items
 })
 
-const speaking = ref(false)
 const chatStore = useChatStore()
 
 /** 工作中已用秒数：pending 期间每秒刷新 */
@@ -169,28 +247,17 @@ async function copyReport(): Promise<void> {
   }
 }
 
-function toggleSpeak(): void {
-  if (typeof window.speechSynthesis === 'undefined') {
-    ElMessage.warning('当前浏览器不支持语音朗读')
-    return
-  }
-  if (speaking.value) {
-    window.speechSynthesis.cancel()
-    speaking.value = false
-    return
-  }
-  const text = (report.value || intentReason.value).replace(/[#|`>*_-]/g, '').slice(0, 600)
-  if (!text) return
-  const utterance = new SpeechSynthesisUtterance(text)
-  utterance.lang = 'zh-CN'
-  utterance.onend = () => {
-    speaking.value = false
-  }
-  utterance.onerror = () => {
-    speaking.value = false
-  }
-  window.speechSynthesis.speak(utterance)
-  speaking.value = true
+function quoteAnswer(): void {
+  const answer = (report.value || intentReason.value).trim()
+  if (!answer) return
+  const question = (props.message.question || '').trim()
+  const text = [question ? `用户：${question}` : '', `助手：${answer}`]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 1400)
+  const label = (question || answer).replace(/\s+/g, ' ').slice(0, 36)
+  emit('quote', { id: props.message.id, label, text })
+  ElMessage.success('已引用，输入下一句继续追问')
 }
 
 /** 反馈随消息持久化；点踩时可选填原因，便于后续优化问题模板 */
@@ -217,65 +284,208 @@ async function setFeedback(value: 'up' | 'down'): Promise<void> {
       return // 取消弹窗视为放弃本次反馈
     }
     chatStore.setMessageFeedback(props.message.id, 'down', reason || undefined)
+    submitFeedback({
+      request_id: requestId.value,
+      question: props.message.question || props.message.text,
+      report: report.value,
+      rating: 'bad',
+      reason,
+    })
     ElMessage.success('感谢反馈，会用来改进回答')
     return
   }
   chatStore.setMessageFeedback(props.message.id, 'up')
+  submitFeedback({
+    request_id: requestId.value,
+    question: props.message.question || props.message.text,
+    report: report.value,
+    rating: 'good',
+  })
   ElMessage.success('感谢反馈')
 }
 
 onBeforeUnmount(() => {
   if (typeof window.speechSynthesis !== 'undefined') window.speechSynthesis.cancel()
   window.clearInterval(elapsedTimer)
+  window.clearInterval(revealTimer)
 })
 
-const suggestions = FALLBACK_EXAMPLES.slice(0, 3)
+/** 追问由后端按本轮问句与结果生成，不再固定使用欢迎页示例 */
+const followUp = computed(() => view.value?.follow_up ?? '')
+const suggestions = computed(() => view.value?.suggestions ?? [])
+
+/** 报告里的“按产品线/按投放目标/按地域人群”等维度，抽成可点击填入输入框的入口 */
+const dimensionOptions = computed(() => {
+  if (props.message.status === 'pending') return []
+  const found: Array<{ label: string; question: string }> = []
+  const seen = new Set<string>()
+  const base = (props.message.question || '').trim()
+  const cleanLabel = (raw: string): string =>
+    raw
+      .replace(/[*_`]/g, '')
+      .replace(/[（(].*?[）)]/g, '')
+      .replace(/[：:]\s*$/, '')
+      .trim()
+  const extractLabel = (line: string): string | null => {
+    const bulletBold = line.match(/^\s*[-*]\s+\*\*(按[^*\n]{1,24})\*\*\s*[：:]/)
+    if (bulletBold) return bulletBold[1]
+    const bulletPlain = line.match(/^\s*[-*]\s+(按[^\n：:]{1,24})\s*[：:]/)
+    if (bulletPlain) return bulletPlain[1]
+    const boldPlain = line.match(/^\s*\*\*(按[^*\n]{1,24})\*\*\s*[：:]/)
+    if (boldPlain) return boldPlain[1]
+    const numbered = line.match(
+      /^\s*(?:[一二三四五六七八九十]+|\d+)[、.．]\s*(按[^\n：:]{1,24})\s*$/,
+    )
+    if (numbered) return numbered[1]
+    const heading = line.match(/^\s*#{2,6}\s*(.+?)\s*$/)
+    if (heading) {
+      const text = heading[1]
+      const inParens = text.match(/[（(](按[^）)]{1,24})[）)]/)
+      if (inParens) return inParens[1]
+      const withoutNumber = text.replace(/^(?:[一二三四五六七八九十]+|\d+)[、.．]\s*/, '').trim()
+      return /^按/.test(withoutNumber) ? withoutNumber : null
+    }
+    // 例如“鱼跃品牌账号分类（按投放产品/目标）”
+    const inlineParens = line.match(/^[^\n]{0,30}[（(](按[^）)]{1,24})[）)]/)
+    if (inlineParens) return inlineParens[1]
+    // 普通段落里的“按产品线：……”也算一个可下钻维度
+    const plain = line.match(/^\s*(按[^\n：:]{1,24})\s*[：:]/)
+    return plain ? plain[1] : null
+  }
+  for (const line of report.value.split(/\r?\n/)) {
+    const raw = extractLabel(line)
+    if (!raw) continue
+    const label = cleanLabel(raw)
+    if (!label) continue
+    const stem = label.replace(/(分类|分组|拆解|汇总|统计|对比|分析)$/, '').trim()
+    if (!stem || seen.has(stem)) continue
+    seen.add(stem)
+    const fallback = /(分类|分组|拆解|维度)$/.test(stem) ? stem : `${stem}分类`
+    const question =
+      base && base.length <= 36 && !/^(重新|再|按)/.test(base)
+        ? `${stem}${base}`
+        : fallback
+    found.push({ label, question })
+  }
+  return found.length >= 2 ? found.slice(0, 4) : []
+})
+const showFollowUpPrompt = computed(
+  () => !!followUp.value && !report.value.includes(followUp.value),
+)
+const showFollowUp = computed(
+  () =>
+    !timeUnmatched.value &&
+    !view.value?.action_type &&
+    intent.value !== 'unsafe' &&
+    (showFollowUpPrompt.value || suggestions.value.length > 0),
+)
 
 const intentLabel = computed(() => {
+  if (props.message.task) return '定时任务'
   if (intent.value === 'unsafe') return '安全拦截'
+  if (view.value?.action_type === 'create_skill') return '技能已保存'
+  if (view.value?.action_type === 'create_task') return '定时任务已创建'
+  if (view.value?.action_type?.endsWith('_task')) return '定时任务操作'
+  if (view.value?.general_answer) return '通用回答'
+  if (view.value?.clarify_question) return '待补充'
+  if (view.value?.invalid_question) return '待确认'
   if (intent.value === 'out_of_scope') return '超出范围'
   return '投放数据查询'
 })
+const intentTitle = computed(
+  () => view.value?.intent_title || '问题超出投放分析范围',
+)
+
+const pad2 = (value: number) => String(value).padStart(2, '0')
+
+/** 回复时间：任务报告优先用运行时间，普通回答用消息创建时间 */
+const replyTime = computed(() => {
+  let timestamp = Number(props.message.ts) || 0
+  if (props.message.task && props.message.taskRunAt) {
+    const runAt = Date.parse(props.message.taskRunAt)
+    if (!Number.isNaN(runAt)) timestamp = runAt
+  }
+  if (!timestamp) return null
+  const date = new Date(timestamp)
+  const now = new Date()
+  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  const label = sameDay
+    ? time
+    : date.getFullYear() === now.getFullYear()
+      ? `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${time}`
+      : `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${time}`
+  return {
+    label,
+    iso: date.toISOString(),
+    title: `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${time}`,
+  }
+})
+
+/** 打字机渐进展示：回答就绪后按字符流出，而不是整段一次性跳出 */
+const revealing = computed(() => props.message.streamOn === true)
+const displayReport = computed(() => {
+  if (!revealing.value) return report.value
+  const shown = Math.max(0, props.message.revealLen ?? 0)
+  const text = report.value.slice(0, shown)
+  // 渐进期间末尾跟一个光标块，完成后自动消失
+  return shown < report.value.length ? `${text} ▍` : text
+})
+
+/** 表格、异常、建议等扩展区块：正文打完后分步淡入，避免整卡一次性弹出 */
+const wasStreamed = ref(false)
+const extrasReady = computed(() => !revealing.value)
+
+let revealTimer: number | undefined
+
+function startReveal(): void {
+  const total = report.value.length
+  window.clearInterval(revealTimer)
+  wasStreamed.value = true
+  if (!total) {
+    props.message.streamOn = false
+    return
+  }
+  // 长短自适应：总时长约 1.5~3 秒，长报告每帧多放几个字符
+  const step = Math.max(2, Math.ceil(total / 140))
+  props.message.revealLen = 0
+  revealTimer = window.setInterval(() => {
+    const next = Math.min(total, (props.message.revealLen ?? 0) + step)
+    props.message.revealLen = next
+    if (next >= total) {
+      window.clearInterval(revealTimer)
+      revealTimer = undefined
+      props.message.streamOn = false
+    }
+  }, 20)
+}
+
+watch(
+  () => props.message.streamOn,
+  (on) => {
+    if (on) startReveal()
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
   <article class="answer-card" :class="{ pending: message.status === 'pending', failed: message.status === 'error' }">
     <template v-if="message.status === 'pending'">
-      <div class="thinking-state">
-        <div class="thinking-row idle">
-          <svg class="brain-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
-            <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
-            <path d="M12 5v13" />
-          </svg>
-          <span>正在思考</span>
-        </div>
-        <div class="thinking-row working">
-          <svg class="working-spinner" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="9" stroke-dasharray="40 20" />
-          </svg>
-          <span>工作中 {{ elapsed }} 秒</span>
-          <el-button link size="small" class="stop-btn" @click="emit('stop')">停止</el-button>
-        </div>
+      <ThinkingProcess
+        :steps="progressSteps"
+        pending
+        :elapsed="elapsed"
+        :stoppable="!message.task"
+        @stop="emit('stop')"
+      />
+      <div v-if="message.reconnecting" class="reconnect-state" role="status">
+        <span class="reconnect-dot" />
+        连接中断，正在自动重连<template v-if="message.reconnectAttempt">（第 {{ message.reconnectAttempt }} 次）</template>…
       </div>
-      <ul class="pipeline">
-        <template v-if="progressSteps.length">
-          <li
-            v-for="step in progressSteps"
-            :key="step.id"
-            :class="step.failed ? 'failed' : 'done'"
-          >
-            {{ step.label }}
-            <span v-if="step.duration" class="pipeline-ms">{{ step.duration }}</span>
-          </li>
-          <li class="running">处理中…</li>
-        </template>
-        <template v-else>
-          <li v-for="(step, index) in PIPELINE_STEPS" :key="step" :style="{ animationDelay: `${index * 120}ms` }">
-            {{ step }}
-          </li>
-        </template>
-      </ul>
     </template>
 
     <template v-else-if="message.status === 'error'">
@@ -293,13 +503,35 @@ const intentLabel = computed(() => {
         <span class="status-dot" :class="intent" />
         <span class="head-meta">{{ intentLabel }}</span>
         <span
+          v-if="message.task"
+          class="range-chip task-chip"
+          :title="message.task.question"
+        >{{ message.task.code }} {{ message.task.name }}</span>
+        <span
           v-if="dateRangeText"
           class="range-chip"
           :title="`实际统计区间 ${view?.date_start} ~ ${view?.date_end}`"
         >{{ dateRangeText }}</span>
+        <span
+          v-if="view?.mcp_server"
+          class="range-chip mcp-chip"
+          :title="`通过 MCP 外部工具 ${view.mcp_server} / ${view.mcp_tool} 取数`"
+        >外部工具 · {{ view.mcp_server }}</span>
         <span v-if="skillLabel" class="skill-chip">技能 · {{ skillLabel }}</span>
         <span v-if="skillInfo?.auto" class="skill-chip auto">自动学习</span>
+        <time
+          v-if="replyTime"
+          class="answer-time"
+          :datetime="replyTime.iso"
+          :title="`回复时间 ${replyTime.title}`"
+        >{{ replyTime.label }}</time>
       </div>
+
+      <ThinkingProcess
+        v-if="completedSteps.length"
+        :steps="completedSteps"
+        :total-text="traceTotalText"
+      />
 
       <template v-if="intent === 'unsafe'">
         <div class="callout danger">
@@ -307,27 +539,16 @@ const intentLabel = computed(() => {
           <p>{{ validateMsg || '检测到危险操作，已拦截且未执行。' }}</p>
         </div>
         <div v-if="view?.sql" class="blocked-sql">
+          <p class="blocked-label">被拦截的 SQL（未执行）</p>
           <SqlBlock :sql="view.sql" invalid />
         </div>
       </template>
 
       <template v-else-if="intent === 'out_of_scope'">
-        <div class="callout warning">
-          <strong>问题超出投放分析范围</strong>
+        <ReportMarkdown v-if="view?.general_answer && displayReport" :markdown="displayReport" />
+        <div v-else class="callout warning">
+          <strong>{{ intentTitle }}</strong>
           <p>{{ intentReason }}</p>
-        </div>
-        <div class="suggest">
-          <span class="muted">试试这样问：</span>
-          <el-tag
-            v-for="item in suggestions"
-            :key="item.question"
-            size="small"
-            effect="plain"
-            class="suggest-tag"
-            @click="emit('ask', item.question)"
-          >
-            {{ item.label }}
-          </el-tag>
         </div>
       </template>
 
@@ -349,6 +570,11 @@ const intentLabel = computed(() => {
           </div>
         </div>
 
+        <div v-if="dataWarning" class="callout time-note">
+          <strong>数据新鲜度提醒</strong>
+          <p>{{ dataWarning }}</p>
+        </div>
+
         <!-- 仅在真正生成过 SQL 且未通过时提示；附件问答与能力边界说明由报告本身解释 -->
         <div v-if="!sqlValid && view?.sql" class="callout danger">
           <strong>{{ validateMsg || 'SQL 校验未通过' }}</strong>
@@ -361,11 +587,34 @@ const intentLabel = computed(() => {
           </p>
         </div>
 
-        <ReportMarkdown v-if="report" :markdown="report" />
+        <ReportMarkdown v-if="displayReport" :markdown="displayReport" />
+
+        <div
+          v-if="extrasReady"
+          class="answer-extras"
+          :class="{ 'stream-stage': wasStreamed }"
+        >
+        <div v-if="dimensionOptions.length" class="dimension-actions">
+          <span class="dimension-hint">点维度填入输入框</span>
+          <button
+            v-for="item in dimensionOptions"
+            :key="item.label"
+            type="button"
+            class="dimension-chip"
+            :title="`填入：${item.question}`"
+            @click="emit('drill', item.question)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
 
         <PeriodChanges v-if="periodChanges.length" :items="periodChanges" />
 
-        <AnomalyList :anomalies="anomalies" @ask="emit('ask', $event)" />
+        <AnomalyList
+          v-if="anomalies.length || (sqlValid && view?.sql)"
+          :anomalies="anomalies"
+          @drill="emit('drill', $event)"
+        />
 
         <p v-if="truncated" class="truncated-note">
           结果已按最大行数截断，仅展示前 {{ rows.length }} 行；完整数据请缩小时间范围或加过滤条件。
@@ -377,12 +626,17 @@ const intentLabel = computed(() => {
           :column-meta="columnMeta"
           :rows="rows"
           :filename="filename"
-          @ask="emit('ask', $event)"
+          :period="drillPeriod"
+          :title="exportTitle"
+          :question="message.question || message.text"
+          :report="report"
+          :date-start="view?.date_start"
+          :date-end="view?.date_end"
+          @drill="emit('drill', $event)"
         />
 
-        <div v-if="(view?.sql && sqlValid) || trace.length" class="detail-links">
+        <div v-if="view?.sql && sqlValid" class="detail-links">
           <button
-            v-if="view?.sql && sqlValid"
             type="button"
             class="detail-link"
             :class="{ open: showSql }"
@@ -394,43 +648,30 @@ const intentLabel = computed(() => {
           <div v-if="showSql && view?.sql" class="detail-panel">
             <SqlBlock :sql="view.sql" />
           </div>
-
-          <button
-            v-if="trace.length"
-            type="button"
-            class="detail-link"
-            :class="{ open: showTrace }"
-            @click="showTrace = !showTrace"
-          >
-            <el-icon :size="13"><ArrowDown /></el-icon>
-            执行链路 · {{ trace.length }} 步 · {{ (traceTotal / 1000).toFixed(2) }} s
-          </button>
-          <div v-if="showTrace" class="detail-panel">
-            <TraceTimeline :steps="trace" />
-          </div>
         </div>
 
         <div v-if="execMeta.length" class="exec-meta">
           <span v-for="item in execMeta" :key="item.label">{{ item.label }} {{ item.value }}</span>
         </div>
-      </template>
-
-      <template v-if="intent !== 'in_scope' && trace.length">
-        <div class="detail-links">
-          <button
-            type="button"
-            class="detail-link"
-            :class="{ open: showTrace }"
-            @click="showTrace = !showTrace"
-          >
-            <el-icon :size="13"><ArrowDown /></el-icon>
-            执行链路 · {{ trace.length }} 步
-          </button>
-          <div v-if="showTrace" class="detail-panel">
-            <TraceTimeline :steps="trace" />
-          </div>
         </div>
       </template>
+
+      <div v-if="showFollowUp && extrasReady" class="follow-up">
+        <p v-if="showFollowUpPrompt" class="follow-up-question">{{ followUp }}</p>
+        <div v-if="suggestions.length" class="suggest">
+          <span class="muted">试试这样问：</span>
+          <el-tag
+            v-for="item in suggestions"
+            :key="item.question"
+            size="small"
+            effect="plain"
+            class="suggest-tag"
+            @click="emit('ask', item.question)"
+          >
+            {{ item.label }}
+          </el-tag>
+        </div>
+      </div>
 
       <div class="answer-toolbar">
         <el-tooltip content="复制报告" placement="top" :show-after="150" :hide-after="0">
@@ -443,10 +684,9 @@ const intentLabel = computed(() => {
             <el-icon :size="15"><RefreshRight /></el-icon>
           </el-button>
         </el-tooltip>
-        <el-tooltip :content="speaking ? '停止朗读' : '朗读报告'" placement="top" :show-after="150" :hide-after="0">
-          <el-button text class="tool-btn" aria-label="朗读报告" @click="toggleSpeak">
-            <el-icon v-if="speaking" :size="15" class="is-loading"><Loading /></el-icon>
-            <el-icon v-else :size="15"><VideoPlay /></el-icon>
+        <el-tooltip content="引用这条问答继续追问" placement="top" :show-after="150" :hide-after="0">
+          <el-button text class="tool-btn" aria-label="引用这条问答" @click="quoteAnswer">
+            <el-icon :size="15"><ChatLineSquare /></el-icon>
           </el-button>
         </el-tooltip>
         <el-tooltip content="有用" placement="top" :show-after="150" :hide-after="0">
@@ -469,6 +709,32 @@ const intentLabel = computed(() => {
           </el-button>
         </el-tooltip>
       </div>
+
+      <div v-if="requestId" class="trace-footer">
+        <el-tooltip
+          :content="`追踪码 ${requestId}（点击复制，用于定位问题）`"
+          placement="top"
+          :show-after="150"
+          :hide-after="0"
+        >
+          <button type="button" class="trace-code" @click="copyRequestId">
+            追踪码 {{ shortRequestId }}
+          </button>
+        </el-tooltip>
+      </div>
     </template>
+
+    <div v-if="requestId && message.status === 'error'" class="trace-footer">
+      <el-tooltip
+        :content="`追踪码 ${requestId}（点击复制，用于定位问题）`"
+        placement="top"
+        :show-after="150"
+        :hide-after="0"
+      >
+        <button type="button" class="trace-code" @click="copyRequestId">
+          追踪码 {{ shortRequestId }}
+        </button>
+      </el-tooltip>
+    </div>
   </article>
 </template>

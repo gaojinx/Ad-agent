@@ -1,6 +1,11 @@
 from datetime import date, timedelta
 
-from app.core.time_range import resolve_date_range, resolve_date_range_detail, to_sql_filter
+from app.core.time_range import (
+    find_reversed_date_range,
+    resolve_date_range,
+    resolve_date_range_detail,
+    to_sql_filter,
+)
 
 
 def test_default_last_7_days():
@@ -119,6 +124,20 @@ def test_month_day_range_and_cross_year():
         date(2025, 11, 20),
         date(2025, 11, 20),
     )
+
+
+def test_reversed_date_range_detection():
+    base = date(2026, 12, 9)
+    assert find_reversed_date_range("算一下12/8到10/7号的消耗", base) == (
+        date(2026, 12, 8),
+        date(2026, 10, 7),
+    )
+    assert find_reversed_date_range("算一下10/7到12/8号的消耗", base) is None
+    assert find_reversed_date_range("2026-12-08 到 2026-10-07 的消耗", base) == (
+        date(2026, 12, 8),
+        date(2026, 10, 7),
+    )
+    assert find_reversed_date_range("12/1-12/7的消耗", base) is None
 
 
 def test_yesterday_and_today_combined():

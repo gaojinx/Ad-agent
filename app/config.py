@@ -1,10 +1,16 @@
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 本地 BGE 已缓存在 ~/.cache/huggingface：在 huggingface_hub 首次导入前关闭其
+# 在线检查（该库导入时读取此常量），网络抖动时的重试曾把首个请求拖慢 85~125s。
+# 换新 embedding 模型需临时清掉该变量让其联网下载。
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUNTIME_SETTINGS_FILE = BASE_DIR / "config" / "runtime_settings.json"
@@ -23,10 +29,13 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "LongCat-2.5"
     llm_timeout_sec: int = 60
-    # 多模型配置：[{name, base_url, model, api_key, timeout_sec, thinking}]；
+    # 多模型配置：[{name, base_url, model, api_key, timeout_sec, thinking, context_window}]；
     # thinking 取 "enabled"/"disabled" 控制思考模型（如 LongCat），缺省不传该参数
+    # context_window 为该模型的上下文窗口（tokens），自动压缩按当前模型预算执行
     llm_models: list[dict[str, Any]] = []
     llm_active_model: str = ""
+    # 当前模型未单独配置 context_window 时的兜底窗口（tokens）
+    llm_context_window: int = 128000
     # 环境级思考开关兜底：模型档位未配置 thinking 时生效；
     # 留空则 LongCat 系模型默认 disabled（其 API 默认开思考，reasoning 计入 max_tokens）
     llm_thinking: str = ""
@@ -76,10 +85,20 @@ class Settings(BaseSettings):
 
     # 上下文管理（结构化多轮 + 历史注入 + 摘要）
     context_enabled: bool = True
-    context_history_turns: int = 3  # 注入 LLM 的最近轮数
-    context_history_chars: int = 4000  # 历史消息 + 摘要的字符预算
-    context_summary_turns: int = 12  # 超过该轮数开始摘要压缩
-    context_memory_turns: int = 12  # 内存保留的最近轮数
+    context_history_turns: int = 200  # 注入 LLM 的最近轮数上限（实际由模型 token 预算裁剪）
+    context_history_chars: int = 60000  # 历史消息的字符安全上限（默认由模型窗口决定）
+    context_summary_turns: int = 12  # 旧版按轮数触发摘要；保留兼容，现优先按模型预算
+    context_memory_turns: int = 200  # 内存/DB 读取保留的最近轮数
+    # 按需问题理解：仅引用续问、短句指代、省略追问等场景触发
+    understanding_enabled: bool = True
+
+    # 账户自适应基线：查询区间向前推 N 天的自身分布（叠加在固定阈值之上）
+    baseline_days: int = 30
+    # 行业知识库（config/knowledge/*.md），注入报告阶段的 [行业参考]
+    knowledge_enabled: bool = True
+    knowledge_top_k: int = 2
+    # 从成功取数对话中自动沉淀行业知识（KNOWLEDGE_AUTOLEARN=0 可关闭）
+    knowledge_autolearn: bool = True
 
     # 可观测
     langfuse_enabled: bool = False
@@ -148,6 +167,7 @@ def model_profiles(settings: Settings) -> list[dict[str, Any]]:
                 "model": settings.llm_model,
                 "api_key": settings.llm_api_key,
                 "timeout_sec": settings.llm_timeout_sec,
+                "context_window": settings.llm_context_window,
             }
         ]
     return profiles
@@ -157,6 +177,43 @@ def active_model_profile(settings: Settings) -> dict[str, Any]:
     profiles = model_profiles(settings)
     name = settings.llm_active_model
     return next((item for item in profiles if item.get("name") == name), profiles[0])
+
+
+def _positive_int(value: Any, default: int) -> int:
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def active_context_window(settings: Settings | None = None) -> int:
+    """当前模型的上下文窗口（tokens）：模型档位优先，其次全局兜底。"""
+    settings = settings or get_settings()
+    profile = active_model_profile(settings)
+    return _positive_int(
+        profile.get("context_window") or settings.llm_context_window,
+        128000,
+    )
+
+
+def context_budget(settings: Settings | None = None) -> dict[str, int]:
+    """按当前模型窗口计算上下文预算，历史与摘要都随模型一起缩放。"""
+    settings = settings or get_settings()
+    window = max(active_context_window(settings), 2048)
+    # 给系统提示、SQL 表结构、本轮问题与输出留出固定余量；小窗口按比例收缩。
+    reserve = min(12000, max(1024, int(window * 0.25)))
+    available = max(window - reserve, 1024)
+    history_tokens = min(30000, max(600, int(available * 0.35)))
+    summary_tokens = min(3000, max(220, int(available * 0.08)))
+    return {
+        "window": window,
+        "reserve": reserve,
+        "history_tokens": history_tokens,
+        "summary_tokens": summary_tokens,
+        "history_chars": max(1200, int(history_tokens * 1.25)),
+        "summary_chars": max(400, int(summary_tokens * 1.25)),
+    }
 
 
 def sync_active_profile(settings: Settings) -> None:

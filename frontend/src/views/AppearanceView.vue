@@ -21,12 +21,12 @@ const systemPrefersDark = computed(
 <template>
   <div class="settings-view">
     <div class="settings-inner wide">
-      <header class="settings-head">
-        <div>
+      <header class="page-head">
+        <div class="page-title">
           <h1>外观设置</h1>
           <p>选择界面主题，当前生效：{{ themeStore.resolved === 'dark' ? '暗色' : '亮色' }}。</p>
         </div>
-        <div class="settings-head-actions">
+        <div class="page-actions">
           <el-tag size="small" effect="plain">
             当前：{{ options.find((item) => item.value === themeStore.mode)?.label }}
           </el-tag>

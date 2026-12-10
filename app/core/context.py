@@ -4,7 +4,7 @@
 1. 槽位继承 + 追问改写（"那快手呢"/"换成最近30天" -> 独立完整问题）；
 2. 历史消息构建（最近 K 轮 user/assistant 对，字符预算内裁剪）；
 3. MySQL 持久化（内存 L1 + 库表 L2 读穿透，重启/多 worker 不丢上下文）；
-4. 长会话摘要（旧轮次后台线程 LLM 压缩为背景段）。
+4. 长会话摘要（按当前模型的 context_window 计算预算，旧轮次自动压缩为背景段）。
 
 所有正则解析（时间/维度/异常词）仍以本轮原句为准（nodes._current_question），
 本模块只负责"把上下文补全成模型好理解的形式"，不改写解析输入。
@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,28 +22,53 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.config import get_settings
+from app.config import context_budget, get_settings
 from app.core import db, nodes
 from app.core.llm import llm_client, render_prompt
 from app.core.meta_store import load_metrics_config
-from app.core.time_range import find_time_expression, resolve_date_range_detail
+from app.core.time_range import (
+    find_time_expression,
+    is_calendar_question,
+    resolve_date_range_detail,
+)
 
 _TTL_SECONDS = 3600
 _MAX_MEMORY_SESSIONS = 500
 
-# 追问标记：开头命中或"短句且无指标词"时视为追问（沿用 session.py 口径）
-FOLLOWUP_MARKERS = ("那", "呢", "这个", "它", "换成", "再看", "还有", "继续", "如果", "改看", "只看")
-METRIC_HINTS = (
-    "消耗", "花费", "成本", "线索", "曝光", "点击", "转化", "成交",
-    "roi", "cpl", "ctr", "cvr", "cpm", "日报", "异常", "预算", "素材", "创意",
+# 追问标记：开头命中的短句通常是在上一轮基础上调整
+FOLLOWUP_MARKERS = (
+    "那", "呢", "这个", "它", "换成", "再看", "还有", "继续", "如果", "改看", "只看",
+    "重新", "重来", "重算", "重判", "再判断", "再分析", "再算",
+    "改成", "改为", "按",
+    "按产品线", "按投放目标", "按地域", "按人群", "按渠道",
+)
+# 时间表达之外常见的口语交付/查看填充词：剥掉后不剩实词即视为追问
+_TIME_DELIVERY_FILLERS = (
+    "发一下", "发我", "给我发", "发一份", "来一份", "来一份", "看下", "看看",
+    "看一下", "查下", "查一下", "调下", "调一下", "请", "帮我", "发", "给",
+    "来", "下", "一下", "的", "了",
+)
+# 单独出现时明确是在接上一轮结论的极短句
+_ANALYSIS_FOLLOWUPS = (
+    "为什么", "为啥", "原因", "原因呢", "怎么回事", "怎么办", "然后呢",
+    "看下", "看一下", "看看", "分析下", "分析一下", "详细说说", "展开说说",
+    "对比一下", "总结一下", "建议呢", "重新判断", "重新分析", "重新算一下",
+    "再判断", "再分析", "重新生成", "重算一下",
+)
+# 短句里出现这些分析动作，才视为投放追问
+_ANALYSIS_HINTS = (
+    "环比", "同比", "趋势", "走势", "异常", "排名", "对比", "占比", "差距",
+    "优化", "诊断", "下降", "上升", "增长", "减少", "波动", "变化",
+)
+
+# 只表达“重来/纠正”的短句，没有新的业务对象；直接回放上一轮的独立问题。
+_CORRECTION_ONLY = re.compile(
+    r"^(?:请)?(?:重新|重来|重算|重判|再|从新)?"
+    r"(?:判断|分析|算|看|回答|生成|处理|来)(?:一下|下|一遍|一次)?$"
 )
 
 # 渠道中文 <-> 代码（与模板口径同源）
 _CHANNEL_LABEL = {code: name for name, code in nodes.CHANNELS}
-
-# 摘要触发：老化轮次每次至少积累这么多才调一次 LLM
-_SUMMARY_BATCH = 4
-
 
 @dataclass
 class Turn:
@@ -82,6 +108,10 @@ class ResolvedQuestion:
 
 
 _memory: dict[str, tuple[float, SessionContext]] = {}
+# 最近一次附件：同会话的“重新判断/按维度”应继续基于原表，而不是只看上一轮摘要
+_attachment_memory: dict[str, tuple[float, list[str]]] = {}
+# 与附件解析结果的有效期保持一致：会话在，附件追问就能续上，不再半小时失效
+_ATTACHMENT_MEMORY_TTL = 7 * 24 * 3600
 _lock = threading.RLock()
 
 
@@ -135,18 +165,77 @@ def extract_slots(question: str, base_date: date | None = None) -> dict[str, Any
 
 
 def _is_followup(text: str) -> bool:
+    """只有带明确投放锚点或分析动作的短句才继承上一轮槽位。
+
+    旧规则是“长度 <= 12 且不含指标词就算追问”，会把“在吗 / 你几岁 /
+    1+1 等于几 / 写一首诗 / 推荐个餐厅 / 北京怎么走”这类通用问题也
+    改写成上一轮投放查询。这里改为按锚点判断，避免固定词表漏项。
+    """
     stripped = (text or "").strip()
     if not stripped:
         return False
+    # “重新算一下/再分析”是明确的纠正动作，优先于数学/通用问题判定
+    if _CORRECTION_ONLY.fullmatch(stripped):
+        return True
+    # “今天几号 / 现在几点”是独立日历问题，不能继承上一轮投放数据槽位
+    if is_calendar_question(stripped) or nodes.is_general_question(stripped):
+        return False
+
+    slots = extract_slots(stripped)
+    # 时间 + 渠道/指标/维度都给全了，本身已是完整问句，不应继承旧槽位
+    if slots.get("time") and any(slots.get(key) for key in ("channel", "metrics", "dimension")):
+        return False
+
     if stripped.startswith(FOLLOWUP_MARKERS):
         return True
-    return len(stripped) <= 12 and not any(hint in stripped.lower() for hint in METRIC_HINTS)
+
+    # 纯时间/数字片段，如“昨天呢 / 最近7天呢 / 12/7 / 12”
+    expression = find_time_expression(stripped)
+    if expression:
+        remainder = re.sub(
+            r"[\s\W_]+", "", stripped.replace(expression, "", 1), flags=re.UNICODE
+        )
+        if remainder in ("", "呢", "啊", "呀", "吧"):
+            return True
+        # 时间 + 口语交付/查看动词，如“发一下前天的 / 给我发昨天的 / 看看上周的”——
+        # 也是在接上一轮的对象（追踪码 ebcf8e96：交付动词不在分析词表，追问漏判）
+        residue = remainder
+        for filler in sorted(_TIME_DELIVERY_FILLERS, key=len, reverse=True):
+            residue = residue.replace(filler, "")
+        if not residue:
+            return True
+    if re.fullmatch(r"\d{1,2}", stripped):
+        return True
+
+    # 只给了渠道/指标/维度，没给时间，通常是在沿用上一轮时间范围
+    if any(slots.get(key) for key in ("channel", "metrics", "dimension")):
+        return True
+
+    # 极短的“看下 / 为什么 / 分析一下”等，明确是在接着上一轮说
+    if stripped in _ANALYSIS_FOLLOWUPS:
+        return True
+    return any(hint in stripped.lower() for hint in _ANALYSIS_HINTS)
+
+
+def _correction_base(context: SessionContext, original: str) -> str | None:
+    """“重新判断/再分析”这类纯纠正句没有业务对象，取最近一轮有效问题回放。"""
+    if not _CORRECTION_ONLY.fullmatch((original or "").strip()):
+        return None
+    for turn in reversed(context.turns[-6:]):
+        base = (turn.rewritten or turn.question or "").strip()
+        if not base or base == original.strip() or _CORRECTION_ONLY.fullmatch(base):
+            continue
+        return base
+    return None
+
 
 
 def _swap_base(context: SessionContext) -> str | None:
-    """最近一条可作为改写基底的问题（完整问句，跳过 hint 模式的短追问）。"""
+    """最近一条可作为改写基底的问题（完整问句，跳过 hint 模式和通用问答）。"""
     for turn in reversed(context.turns):
         if turn.mode == "hint":
+            continue
+        if turn.intent and turn.intent != "in_scope":
             continue
         if len(turn.rewritten) >= 8:
             return turn.rewritten
@@ -194,9 +283,13 @@ def _metric_labels(keys: list[str]) -> list[str]:
     return [str(metrics.get(key, {}).get("display_name", key)) for key in keys]
 
 
-def _context_hint(context: SessionContext) -> str:
-    """模式 B：把上一轮已知信息整理成结构化提示。"""
-    slots = context.slots or {}
+def _context_hint(context: SessionContext, merged_slots: dict[str, Any] | None = None) -> str:
+    """模式 B：把上一轮与本轮已知的槽位信息整理成结构化提示。
+
+    merged_slots 优先（含本轮显式槽位如“前天”）；上一轮槽位为空
+    （动作轮/通用轮）时也能把本轮时间带进提示。
+    """
+    slots = {**(context.slots or {}), **(merged_slots or {})}
     parts: list[str] = []
     time_info = slots.get("time") or {}
     if time_info.get("expr"):
@@ -222,10 +315,13 @@ def resolve_question(context: SessionContext | None, original: str) -> ResolvedQ
         return ResolvedQuestion(original, "standalone", "", explicit)
 
     merged = {**(context.slots or {}), **explicit}
+    corrected = _correction_base(context, original)
+    if corrected:
+        return ResolvedQuestion(corrected, "swap", "", merged)
     swapped = _try_slot_swap(original, context) if explicit else None
     if swapped:
         return ResolvedQuestion(swapped, "swap", "", merged)
-    return ResolvedQuestion(original, "hint", _context_hint(context), merged)
+    return ResolvedQuestion(original, "hint", _context_hint(context, merged), merged)
 
 
 # ---------------------------------------------------------------- 历史构建
@@ -234,30 +330,285 @@ def build_history(
     *,
     max_turns: int | None = None,
     max_chars: int | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[list[dict[str, str]], str]:
-    """最近 K 轮转 messages（字符预算内从旧到新裁剪）+ 旧轮次摘要。"""
+    """最近 K 轮转 messages（模型预算内从旧到新裁剪）+ 旧轮次摘要。
+
+    默认预算来自当前模型的 context_window；显式传入参数时按调用方预算执行，
+    便于测试和特殊链路覆写。
+    """
     if context is None or not get_settings().context_enabled:
         return [], ""
     settings = get_settings()
+    limits = context_budget(settings)
+    explicit = max_turns is not None or max_chars is not None or max_tokens is not None
     max_turns = max_turns or settings.context_history_turns
-    max_chars = max_chars or settings.context_history_chars
-    summary = (context.summary or "").strip()[:600]
-    budget = max(max_chars - len(summary), 0)
+    max_tokens = max_tokens or min(limits["history_tokens"], settings.context_history_chars)
+    if max_chars is not None:
+        # 兼容旧的字符预算参数：按 1 字≈1 token 参与同一套裁剪。
+        max_tokens = min(max_tokens, max_chars)
+    summary_limit = 600 if explicit and max_chars is not None else limits["summary_chars"]
+    summary = (context.summary or "").strip()[:summary_limit]
+    budget = max(max_tokens - estimate_tokens(summary), 0)
 
     messages: list[dict[str, str]] = []
     used = 0
     for turn in reversed(context.turns[-max_turns:]):
-        question = (turn.question or "").strip()[:200]
-        answer = (turn.answer or turn.sql or turn.intent or "").strip()[:300]
+        question = (turn.question or "").strip()[:400]
+        answer = (turn.answer or turn.sql or turn.intent or "").strip()[:800]
         if not question or not answer:
             continue
-        cost = len(question) + len(answer) + 24
-        if used + cost > budget:
+        cost = estimate_tokens(question) + estimate_tokens(answer) + 8
+        if used + cost > budget and messages:
             break
         messages.insert(0, {"role": "assistant", "content": answer})
         messages.insert(0, {"role": "user", "content": question})
         used += cost
     return messages, summary
+
+
+def estimate_tokens(text: str) -> int:
+    """轻量 token 估算：中文按 1 字 1 token，其他字符按 3 字 1 token。"""
+    value = str(text or "")
+    if not value:
+        return 0
+    cjk = sum(1 for char in value if "\u4e00" <= char <= "\u9fff")
+    other = len(value) - cjk
+    return cjk + (other + 2) // 3
+
+
+def _turn_tokens(turn: Turn) -> int:
+    body = turn.answer or turn.sql or turn.intent or ""
+    return estimate_tokens(turn.question) + estimate_tokens(body) + 8
+
+
+def _context_meta(context: SessionContext | None, *, compressed: bool = False) -> dict[str, Any]:
+    settings = get_settings()
+    limits = context_budget(settings)
+    turns = context.turns if context else []
+    summary = (context.summary if context else "") or ""
+    used = sum(_turn_tokens(turn) for turn in turns) + estimate_tokens(summary)
+    return {
+        "window": limits["window"],
+        "used_tokens": used,
+        "history_tokens": limits["history_tokens"],
+        "summary_tokens": limits["summary_tokens"],
+        "ratio": round(min(used / max(limits["window"], 1), 1.0), 4),
+        "turns": len(turns),
+        "compressed": compressed,
+        "auto": True,
+        "model": str(settings.llm_model or ""),
+    }
+
+
+def _context_usage(context: SessionContext) -> int:
+    return sum(_turn_tokens(turn) for turn in context.turns) + estimate_tokens(context.summary)
+
+
+def _needs_compaction(context: SessionContext | None) -> bool:
+    if context is None or not context.turns:
+        return False
+    limits = context_budget()
+    used = _context_usage(context)
+    budget = limits["history_tokens"] + limits["summary_tokens"]
+    # 在预算 75% 处提前压缩，等历史真正溢出时摘要已经就绪。
+    return used > int(budget * 0.75)
+
+
+def _over_budget(context: SessionContext | None) -> bool:
+    if context is None or not context.turns:
+        return False
+    limits = context_budget()
+    return _context_usage(context) > limits["history_tokens"] + limits["summary_tokens"]
+
+
+def _aged_turns(context: SessionContext, keep: int) -> list[Turn]:
+    if len(context.turns) <= keep:
+        return []
+    cutoff = context.turns[-keep].seq - 1
+    return [
+        turn
+        for turn in context.turns
+        if turn.seq <= cutoff and turn.seq > context.summarized_seq
+    ]
+
+
+def _summarize_turns(context: SessionContext, aged: list[Turn]) -> tuple[str, str]:
+    """旧轮次压缩：优先当前模型，失败时用抽取式摘要兜底。"""
+    limits = context_budget()
+    max_chars = limits["summary_chars"]
+    turns_text = "\n".join(
+        f"问:{turn.question[:300]} 答:{(turn.answer or turn.sql or '')[:500]}"
+        for turn in aged[-40:]
+    )[:16000]
+    if llm_client.available:
+        try:
+            raw = llm_client.chat(
+                "你是会话摘要助手，只输出纯文本摘要。",
+                render_prompt(
+                    "summarize_session",
+                    old_summary=(context.summary or "无")[:max_chars],
+                    turns=turns_text or "无",
+                    max_chars=str(max_chars),
+                ),
+                temperature=0.1,
+                max_tokens=min(4000, max(300, max_chars)),
+            )
+            summary = (raw or "").strip()[:max_chars]
+            if summary:
+                return summary, "llm"
+        except Exception:
+            pass
+    lines = [
+        f"{turn.question[:80]} → {(turn.answer or turn.sql or '')[:120]}"
+        for turn in aged[-12:]
+        if turn.question
+    ]
+    fallback = "；".join(lines)
+    if context.summary:
+        fallback = f"{context.summary[: max_chars // 2]}；{fallback}"
+    return fallback[:max_chars], "extractive"
+
+
+def _apply_summary(context: SessionContext, summary: str, cutoff: int) -> None:
+    context.summary = summary
+    context.summarized_seq = max(context.summarized_seq, cutoff)
+    try:
+        _db_update_summary(context.session_id, summary, context.summarized_seq)
+    except Exception:
+        pass
+    _memory_put(context.session_id, context)
+
+
+def compact_context(session_id: str | None, *, keep: int = 4) -> bool:
+    """同步压缩一个会话的旧轮次；返回是否产生了新摘要。"""
+    context = load(session_id)
+    if context is None:
+        return False
+    aged = _aged_turns(context, max(2, keep))
+    if not aged:
+        return False
+    summary, _source = _summarize_turns(context, aged)
+    if not summary:
+        return False
+    _apply_summary(context, summary, aged[-1].seq)
+    return True
+
+
+_compacting: set[str] = set()
+
+
+def _compact_async(context: SessionContext) -> bool:
+    """超过模型窗口预算时后台压缩；同一会话只允许一个压缩任务。"""
+    if not _needs_compaction(context):
+        return False
+    aged = _aged_turns(context, 4)
+    if not aged:
+        return False
+    session_id = context.session_id
+    with _lock:
+        if session_id in _compacting:
+            return True
+        _compacting.add(session_id)
+
+    def worker() -> None:
+        try:
+            current = load(session_id)
+            if current is None:
+                return
+            batch = _aged_turns(current, 4)
+            if not batch:
+                return
+            summary, _source = _summarize_turns(current, batch)
+            if summary:
+                _apply_summary(current, summary, batch[-1].seq)
+        finally:
+            with _lock:
+                _compacting.discard(session_id)
+
+    thread = threading.Thread(
+        target=worker,
+        daemon=True,
+        name=f"ctx-compact-{session_id[:8]}",
+    )
+    thread.start()
+    return True
+
+
+def prepare_for_prompt(
+    session_id: str | None,
+) -> tuple[SessionContext | None, list[dict[str, str]], str, dict[str, Any]]:
+    """加载并自动压缩上下文，返回当前模型预算下的历史与摘要。"""
+    context = load(session_id)
+    compacted = False
+    compacting = False
+    if context is not None:
+        if _over_budget(context) and _aged_turns(context, 4):
+            # 已经硬溢出：先同步压缩，避免本轮直接丢掉旧轮次。
+            compacted = compact_context(session_id, keep=4)
+            context = load(session_id) or context
+        else:
+            compacting = _compact_async(context)
+    history, summary = build_history(context)
+    meta = _context_meta(context, compressed=compacted)
+    meta["compacting"] = compacting
+    return context, history, summary, meta
+
+
+def compact_messages(
+    messages: list[dict[str, str]],
+    *,
+    task_name: str = "",
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """把任务对话的最近消息压成可续开的上下文摘要（模型优先）。"""
+    settings = get_settings()
+    limits = context_budget(settings)
+    limit = max(400, min(max_chars or 1800, limits["summary_chars"], 2400))
+    recent = [
+        (str(item.get("role") or ""), str(item.get("text") or "").strip())
+        for item in messages
+        if str(item.get("text") or "").strip()
+    ][-12:]
+    if not recent:
+        return {"summary": "", "count": 0, "model": settings.llm_model, "compressed": False}
+    lines = [
+        f"{'用户' if role == 'user' else '助手'}：{text[:1200]}"
+        for role, text in recent
+    ]
+    prompt = render_prompt(
+        "summarize_session",
+        old_summary="无",
+        turns=f"任务：{task_name or '定时任务'}\n" + "\n".join(lines),
+        max_chars=str(limit),
+    )
+    if llm_client.available:
+        try:
+            raw = llm_client.chat(
+                "你是会话摘要助手，只输出纯文本摘要。",
+                prompt,
+                temperature=0.1,
+                max_tokens=min(4000, max(300, limit)),
+            )
+            summary = (raw or "").strip()[:limit]
+            if summary:
+                return {
+                    "summary": summary,
+                    "count": len(recent),
+                    "model": settings.llm_model,
+                    "compressed": True,
+                }
+        except Exception:
+            pass
+    fallback = "\n".join(
+        f"- {'用户' if role == 'user' else '助手'}：{text[:280]}" for role, text in recent
+    )
+    return {
+        "summary": fallback[:limit],
+        "count": len(recent),
+        "model": settings.llm_model,
+        "compressed": False,
+    }
 
 
 # ---------------------------------------------------------------- 内存 L1
@@ -492,6 +843,49 @@ def load_turns(session_id: str, limit: int = 50) -> list[dict[str, Any]] | None:
 
 
 # ---------------------------------------------------------------- 对外入口
+def remember_attachments(session_id: str | None, attachment_ids: list[str] | None) -> None:
+    """记住会话最近一次成功解析的附件，供后续短追问/维度切换复用。"""
+    if not session_id or not attachment_ids:
+        return
+    clean = [str(item) for item in attachment_ids if item]
+    if not clean:
+        return
+    now = time.time()
+    with _lock:
+        _attachment_memory[session_id] = (now, clean[-4:])
+        if len(_attachment_memory) > _MAX_MEMORY_SESSIONS:
+            for key in list(_attachment_memory)[: len(_attachment_memory) - _MAX_MEMORY_SESSIONS]:
+                _attachment_memory.pop(key, None)
+
+
+def last_attachments(session_id: str | None) -> list[str]:
+    """取最近一次附件；内存过期后回退到会话 slots，重启后也能续上。"""
+    if not session_id:
+        return []
+    now = time.time()
+    with _lock:
+        item = _attachment_memory.get(session_id)
+        if item:
+            created, ids = item
+            if now - created <= _ATTACHMENT_MEMORY_TTL:
+                return list(ids)
+            _attachment_memory.pop(session_id, None)
+    context = load(session_id)
+    slot = (context.slots or {}).get("_attachments") if context else None
+    if not isinstance(slot, dict):
+        return []
+    try:
+        created = float(slot.get("ts") or 0)
+        ids = [str(item) for item in slot.get("ids") or [] if item]
+    except (TypeError, ValueError):
+        return []
+    if not ids or now - created > _ATTACHMENT_MEMORY_TTL:
+        return []
+    with _lock:
+        _attachment_memory[session_id] = (created, ids)
+    return ids
+
+
 def load(session_id: str | None) -> SessionContext | None:
     """读穿透：内存优先，未命中从 MySQL 恢复。"""
     if not session_id or not get_settings().context_enabled:
@@ -515,6 +909,7 @@ def record_turn(
     intent: str = "",
     slots: dict[str, Any] | None = None,
     mode: str = "standalone",
+    preserve_slots: bool = False,
 ) -> None:
     """请求结束后记录一轮；DB 不可用时降级纯内存，不阻断主流程。"""
     if not session_id or not get_settings().context_enabled:
@@ -536,7 +931,15 @@ def record_turn(
         )
         context.turns.append(turn)
         context.turns = context.turns[-get_settings().context_memory_turns:]
-        context.slots = slots or {}
+        # 通用问答 / 闲聊不携带投放槽位，也不应清掉上一轮的投放上下文
+        if not preserve_slots:
+            context.slots = slots or {}
+        remembered = _attachment_memory.get(session_id)
+        if remembered and time.time() - remembered[0] <= _ATTACHMENT_MEMORY_TTL:
+            context.slots = {
+                **(context.slots or {}),
+                "_attachments": {"ids": remembered[1], "ts": remembered[0]},
+            }
         context.turn_count = seq
         try:
             _db_upsert_session(context)
@@ -549,59 +952,42 @@ def record_turn(
 
 # ---------------------------------------------------------------- 摘要
 def _summarize_maybe(context: SessionContext) -> None:
-    settings = get_settings()
-    if context.turn_count <= settings.context_summary_turns:
-        return
-    threshold_seq = context.turn_count - settings.context_summary_turns
-    if threshold_seq - context.summarized_seq < _SUMMARY_BATCH:
-        return
-    if not llm_client.available:
-        return
-    thread = threading.Thread(
-        target=_summarize_worker,
-        args=(context.session_id,),
-        daemon=True,
-        name=f"ctx-summary-{context.session_id[:8]}",
-    )
-    thread.start()
+    """兼容旧入口：摘要已改为按当前模型窗口预算自动触发。"""
+    _compact_async(context)
 
 
-def _summarize_worker(session_id: str) -> None:
-    """后台压缩旧轮次；失败静默跳过，下次达到阈值自动重试。"""
-    try:
-        settings = get_settings()
-        context = load(session_id)
-        if context is None:
-            return
-        threshold_seq = context.turn_count - settings.context_summary_turns
-        if threshold_seq <= context.summarized_seq:
-            return
-        aged = _db_turns_between(session_id, context.summarized_seq + 1, threshold_seq)
-        if not aged and not context.summary:
-            return
-        turns_text = "\n".join(
-            f"问:{turn.question[:120]} 答:{(turn.answer or '')[:160]}" for turn in aged
+def search_turns(
+    keyword: str, limit: int = 50, *, engine=None
+) -> list[dict[str, Any]]:
+    """跨会话搜索历史问题/回答（LIKE 匹配，量级小可接受；量大再上 FULLTEXT）。"""
+    keyword_clean = (keyword or "").strip()
+    if not keyword_clean:
+        return []
+    conn_engine = engine or _ro_engine()
+    pattern = f"%{keyword_clean}%"
+    with conn_engine.connect() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT t.session_id AS session_id, s.title AS title, t.seq AS seq, "
+                    "t.question AS question, t.answer AS answer, t.created_at AS created_at "
+                    "FROM chat_turn t JOIN chat_session s ON s.session_id = t.session_id "
+                    "WHERE t.question LIKE :kw OR t.answer LIKE :kw "
+                    "ORDER BY t.created_at DESC LIMIT :n"
+                ),
+                {"kw": pattern, "n": limit},
+            )
+            .mappings()
+            .all()
         )
-        raw = llm_client.chat(
-            "你是会话摘要助手，只输出纯文本摘要。",
-            render_prompt(
-                "summarize_session",
-                old_summary=context.summary or "无",
-                turns=turns_text or "无",
-            ),
-            temperature=0.1,
-            max_tokens=600,
-        )
-        summary = (raw or "").strip()[:600]
-        if not summary:
-            return
-        with _lock:
-            context.summary = summary
-            context.summarized_seq = threshold_seq
-            try:
-                _db_update_summary(session_id, summary, threshold_seq)
-            except Exception:
-                return  # 落库失败则不推进 summarized_seq，下次重试
-            _memory_put(session_id, context)
-    except Exception:
-        pass
+    return [
+        {
+            "session_id": str(item["session_id"]),
+            "title": str(item["title"] or ""),
+            "seq": int(item["seq"] or 0),
+            "question": str(item["question"] or ""),
+            "answer": (str(item["answer"] or ""))[:160],
+            "created_at": str(item["created_at"] or ""),
+        }
+        for item in rows
+    ]

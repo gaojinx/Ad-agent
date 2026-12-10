@@ -6,16 +6,19 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text
@@ -27,6 +30,7 @@ logger = logging.getLogger("ad_agent.scheduler")
 
 TASKS_FILE = BASE_DIR / "config" / "scheduled_tasks.json"
 RUNS_FILE = BASE_DIR / "config" / "task_runs.json"
+TASK_SCRIPTS_DIR = BASE_DIR / "config" / "task_scripts"
 FREQUENCIES = {"daily", "weekdays", "weekly"}
 DEFAULT_QUESTION = "生成昨日投放日报"
 # 删除的任务在回收站保留天数，到期自动清理
@@ -34,6 +38,33 @@ TRASH_RETENTION_DAYS = 30
 # 单次执行最多尝试次数与执行历史保留条数
 MAX_ATTEMPTS = 3
 MAX_RUNS = 200
+SCRIPT_VERSION = 2
+EXECUTION_MODES = {"smart", "script"}
+MAX_SCRIPT_CHARS = 40000
+_FORBIDDEN_SCRIPT_NAMES = {
+    "__import__",
+    "breakpoint",
+    "compile",
+    "delattr",
+    "dir",
+    "eval",
+    "exec",
+    "exit",
+    "getattr",
+    "globals",
+    "help",
+    "input",
+    "locals",
+    "memoryview",
+    "object",
+    "open",
+    "quit",
+    "setattr",
+    "super",
+    "type",
+    "vars",
+}
+_FORBIDDEN_SCRIPT_ATTRS = {"format", "format_map", "mro"}
 
 _LOCK = threading.Lock()
 _LOOP_TASK: asyncio.Task | None = None
@@ -113,6 +144,60 @@ def compute_next_run(task: dict[str, Any], now: datetime | None = None) -> str:
     return candidate.isoformat(timespec="seconds")
 
 
+def _script_path(task_id: str):
+    return TASK_SCRIPTS_DIR / f"{task_id}.py"
+
+
+def _script_rel_path(task_id: str) -> str:
+    return f"config/task_scripts/{task_id}.py"
+
+
+def _read_script_file(task_id: str) -> str:
+    path = _script_path(task_id)
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _write_script_file(task_id: str, code: str) -> None:
+    TASK_SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = _script_path(task_id)
+    temp_path = path.with_name(f"{path.name}.tmp")
+    temp_path.write_text(code, encoding="utf-8")
+    temp_path.replace(path)
+
+
+def _normalize_script(raw: Any, task_id: str = "") -> dict[str, Any] | None:
+    """任务脚本：模型生成的 Python run(ctx)，不是任意可执行文件。"""
+    if not isinstance(raw, dict):
+        return None
+    code = str(raw.get("code") or "").strip()
+    if not code and task_id:
+        code = _read_script_file(task_id).strip()
+    if not code:
+        return None
+    date_rule = str(raw.get("date_rule") or "question").strip().lower()
+    if date_rule not in {"question", "fixed"}:
+        date_rule = "question"
+    columns = [str(item) for item in (raw.get("columns") or []) if str(item).strip()]
+    return {
+        "version": int(raw.get("version") or SCRIPT_VERSION),
+        "language": "python",
+        "code": code[:MAX_SCRIPT_CHARS],
+        "file": _script_rel_path(task_id) if task_id else str(raw.get("file") or "")[:200],
+        "date_rule": date_rule,
+        "date_start": str(raw.get("date_start") or "")[:10],
+        "date_end": str(raw.get("date_end") or "")[:10],
+        "columns": columns[:60],
+        "source_question": str(raw.get("source_question") or "")[:500],
+        "created_at": str(raw.get("created_at") or "")[:32],
+        "validated_at": str(raw.get("validated_at") or "")[:32],
+        "sample_rows": int(raw.get("sample_rows") or 0),
+        "sample_report": str(raw.get("sample_report") or "")[:2000],
+    }
+
+
 def normalize_task(
     payload: dict[str, Any], existing: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -129,19 +214,56 @@ def normalize_task(
         weekday = int(payload.get("weekday", base.get("weekday", 0)))
     except (TypeError, ValueError):
         weekday = 0
+    script = _normalize_script(
+        payload.get("script") if "script" in payload else base.get("script"),
+        task_id=str(base.get("id") or ""),
+    )
+    question_text = str(
+        payload.get("question") or base.get("question") or DEFAULT_QUESTION
+    ).strip()[:500]
+    question_changed = bool(existing) and question_text != str(base.get("question") or "")
+    execution_mode = str(
+        payload.get("execution_mode") or base.get("execution_mode") or "smart"
+    ).strip().lower()
+    if execution_mode not in EXECUTION_MODES:
+        execution_mode = "smart"
+    if execution_mode == "script" and script is None:
+        execution_mode = "smart"
+    # 任务问题变了，旧脚本和旧 SQL 不再代表同一口径，强制回到智能模式重新生成
+    if question_changed:
+        script = None
+        execution_mode = "smart"
     task = {
         "id": base.get("id") or uuid.uuid4().hex[:12],
+        "seq": base.get("seq"),
         "name": str(payload.get("name") or base.get("name") or "未命名任务").strip()[:64],
-        "question": str(payload.get("question") or base.get("question") or DEFAULT_QUESTION).strip()[:500],
+        "question": question_text,
         "frequency": frequency,
         "weekday": weekday if 0 <= weekday <= 6 else 0,
         "time": time_text,
         "enabled": bool(payload.get("enabled", base.get("enabled", True))),
         "last_run_at": base.get("last_run_at", ""),
+        # 每次任务运行的追踪码，与 trace 日志 / 运行记录使用同一个 ID
+        "last_request_id": str(base.get("last_request_id") or "")[:64],
         "last_status": base.get("last_status", ""),
         "last_error": base.get("last_error", ""),
         "last_report": base.get("last_report", ""),
         "last_latency_ms": base.get("last_latency_ms", 0),
+        "last_sql": "" if question_changed else str(base.get("last_sql") or "")[:20000],
+        "last_columns": []
+        if question_changed
+        else [str(item) for item in (base.get("last_columns") or []) if str(item)][:60],
+        "last_date_start": "" if question_changed else str(base.get("last_date_start") or "")[:10],
+        "last_date_end": "" if question_changed else str(base.get("last_date_end") or "")[:10],
+        "last_execution": base.get("last_execution", ""),
+        "execution_mode": execution_mode,
+        "script": script,
+        "script_status": ""
+        if question_changed
+        else str(base.get("script_status") or "")[:16],
+        "script_error": ""
+        if question_changed
+        else str(base.get("script_error") or "")[:300],
         # 单任务 webhook 优先于全局 TASK_WEBHOOK_URL
         "webhook": str(payload.get("webhook") or base.get("webhook") or "").strip()[:500],
     }
@@ -149,9 +271,76 @@ def normalize_task(
     return task
 
 
+def _assign_task_numbers(tasks: list[dict[str, Any]]) -> bool:
+    """为任务补齐稳定的顺序号，对话里展示为 #1、#2。"""
+    used: set[int] = set()
+    pending: list[dict[str, Any]] = []
+    for task in tasks:
+        try:
+            seq = int(task.get("seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq > 0 and seq not in used:
+            used.add(seq)
+            task["seq"] = seq
+        else:
+            pending.append(task)
+
+    next_no = max(used, default=0) + 1
+    for task in pending:
+        while next_no in used:
+            next_no += 1
+        task["seq"] = next_no
+        used.add(next_no)
+        next_no += 1
+    return bool(pending)
+
+
+def _backfill_request_ids(tasks: list[dict[str, Any]]) -> bool:
+    """为历史任务补追踪码：优先用旧运行记录里的 request_id / run id。"""
+    targets = [
+        task
+        for task in tasks
+        if not task.get("last_request_id")
+        and task.get("last_status") in {"success", "failed"}
+        and (task.get("last_report") or task.get("last_status") == "failed")
+    ]
+    if not targets:
+        return False
+    try:
+        data = json.loads(RUNS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, list):
+        return False
+    runs = [item for item in data if isinstance(item, dict) and item.get("task_id")]
+    changed = False
+    for task in targets:
+        task_runs = [item for item in runs if item.get("task_id") == task.get("id")]
+        if not task_runs:
+            continue
+        last_run_at = str(task.get("last_run_at") or "")
+        matched = next(
+            (
+                item
+                for item in reversed(task_runs)
+                if last_run_at and str(item.get("finished_at") or "") == last_run_at
+            ),
+            None,
+        )
+        chosen = matched or task_runs[-1]
+        trace_id = str(chosen.get("request_id") or chosen.get("id") or "")[:64]
+        if trace_id:
+            task["last_request_id"] = trace_id
+            changed = True
+    return changed
+
+
 def list_tasks() -> list[dict[str, Any]]:
     tasks = load_tasks()
-    changed = False
+    changed = _assign_task_numbers(tasks)
+    if _backfill_request_ids(tasks):
+        changed = True
     for task in tasks:
         if task.get("enabled") and not task.get("next_run_at"):
             task["next_run_at"] = compute_next_run(task)
@@ -162,7 +351,47 @@ def list_tasks() -> list[dict[str, Any]]:
 
 
 def get_task(task_id: str) -> dict[str, Any] | None:
-    return next((item for item in load_tasks() if item.get("id") == task_id), None)
+    return next((item for item in list_tasks() if item.get("id") == task_id), None)
+
+
+def task_code(task_or_id: dict[str, Any] | str) -> str:
+    """任务在对话里使用的稳定短标识，例如 #1、#2。
+
+    顺序号在任务创建时分配并落盘，删除、重启、改名都不会变化。
+    """
+    if isinstance(task_or_id, dict):
+        try:
+            seq = int(task_or_id.get("seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq > 0:
+            return f"#{seq}"
+        raw = str(task_or_id.get("id", ""))
+    else:
+        raw = str(task_or_id or "")
+    clean = "".join(ch for ch in raw if ch.isalnum())
+    return f"T-{clean[:6].upper()}" if clean else "T-000000"
+
+
+def find_task_by_code(code: str) -> dict[str, Any] | None:
+    """按用户输入的标识查找任务，兼容 #1 / 任务1 / T-8F3A2C / 完整 id。"""
+    raw = str(code or "").strip().upper().replace("＃", "#")
+    raw = raw.replace("#", "").strip()
+    for prefix in ("任务编号", "任务标识", "任务码", "任务", "编号", "标识", "码", "NO.", "NO"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :].strip()
+            break
+    if raw.isdigit() and 0 < int(raw) <= 999:
+        seq = int(raw)
+        return next((item for item in list_tasks() if int(item.get("seq") or 0) == seq), None)
+
+    clean = "".join(ch for ch in raw if ch.isalnum())
+    if len(clean) < 4:
+        return None
+    for task in list_tasks():
+        if str(task.get("id", "")).upper().startswith(clean):
+            return task
+    return None
 
 
 def upsert_task(payload: dict[str, Any], task_id: str | None = None) -> dict[str, Any]:
@@ -173,7 +402,15 @@ def upsert_task(payload: dict[str, Any], task_id: str | None = None) -> dict[str
     if index >= 0:
         tasks[index] = task
     else:
+        all_numbers = []
+        for item in _read_all_locked():
+            try:
+                all_numbers.append(int(item.get("seq") or 0))
+            except (TypeError, ValueError):
+                continue
+        task["seq"] = max(all_numbers, default=0) + 1
         tasks.append(task)
+    _assign_task_numbers(tasks)
     save_tasks(tasks)
     return task
 
@@ -216,7 +453,8 @@ def list_trashed_tasks() -> list[dict[str, Any]]:
     """回收站任务列表；读取时顺带清理超过保留期的记录。"""
     with _LOCK:
         tasks, removed = _drop_expired_trash(_read_all_locked())
-        if removed:
+        changed = _assign_task_numbers(tasks) or removed > 0
+        if changed:
             _write_locked(tasks)
         trashed = [item for item in tasks if item.get("deleted_at")]
     return sorted(trashed, key=lambda item: str(item.get("deleted_at")), reverse=True)
@@ -250,6 +488,7 @@ def purge_task(task_id: str) -> bool:
         if len(remaining) == len(tasks):
             return False
         _write_locked(remaining)
+    _script_path(task_id).unlink(missing_ok=True)
     return True
 
 
@@ -258,9 +497,15 @@ def empty_trash() -> int:
     with _LOCK:
         tasks = _read_all_locked()
         remaining = [item for item in tasks if not item.get("deleted_at")]
+        removed_ids = [
+            str(item.get("id") or "") for item in tasks if item.get("deleted_at")
+        ]
         removed = len(tasks) - len(remaining)
         if removed:
             _write_locked(remaining)
+    for task_id in removed_ids:
+        if task_id:
+            _script_path(task_id).unlink(missing_ok=True)
     return removed
 
 
@@ -279,6 +524,356 @@ def _update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:
     return updated
 
 
+def _latest_stat_date() -> date:
+    """数据表最新统计日；脚本按相对日期执行时以它为基准，兼容 T+1。"""
+    try:
+        _columns, rows = db.execute_select("SELECT MAX(stat_date) AS latest FROM ad_stat", 1)
+        if rows:
+            raw = rows[0].get("latest")
+            if raw:
+                return date.fromisoformat(str(raw)[:10])
+    except Exception:
+        pass
+    return date.today()
+
+
+def _script_range(task: dict[str, Any], script: dict[str, Any]) -> tuple[date, date]:
+    if script.get("date_rule") == "fixed":
+        try:
+            start = date.fromisoformat(str(script.get("date_start") or ""))
+            end = date.fromisoformat(str(script.get("date_end") or "") or start.isoformat())
+        except ValueError as exc:
+            raise ValueError("脚本固定日期不合法") from exc
+        return start, end
+    from app.core.time_range import resolve_date_range_detail
+
+    start, end, _matched = resolve_date_range_detail(
+        str(task.get("question") or ""), _latest_stat_date()
+    )
+    return start, end
+
+
+def _validate_python_code(code: str) -> None:
+    """静态限制模型脚本：不能 import、读写文件、联网或使用反射逃逸。"""
+    if len(code) > MAX_SCRIPT_CHARS:
+        raise ValueError("脚本过长，请精简到 4 万字符以内")
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"脚本语法错误：{exc.msg}") from exc
+
+    if not any(isinstance(node, ast.FunctionDef) and node.name == "run" for node in tree.body):
+        raise ValueError("脚本必须定义顶层 run(ctx) 函数")
+
+    forbidden_nodes = (
+        ast.Import,
+        ast.ImportFrom,
+        ast.ClassDef,
+        ast.AsyncFunctionDef,
+        ast.AsyncFor,
+        ast.AsyncWith,
+        ast.Await,
+        ast.Yield,
+        ast.YieldFrom,
+        ast.Global,
+        ast.Nonlocal,
+        ast.Delete,
+        ast.With,
+    )
+    count = 0
+    for node in ast.walk(tree):
+        count += 1
+        if count > 5000:
+            raise ValueError("脚本结构过于复杂")
+        if isinstance(node, forbidden_nodes):
+            raise ValueError(f"脚本不允许使用 {type(node).__name__}")
+        if isinstance(node, ast.Attribute):
+            attr = str(node.attr)
+            if attr.startswith("_") or attr in _FORBIDDEN_SCRIPT_ATTRS:
+                raise ValueError(f"脚本不允许访问属性 {attr}")
+        if isinstance(node, ast.Name):
+            name = str(node.id)
+            if name.startswith("__") or name in _FORBIDDEN_SCRIPT_NAMES:
+                raise ValueError(f"脚本不允许使用 {name}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _FORBIDDEN_SCRIPT_NAMES:
+                raise ValueError(f"脚本不允许调用 {node.func.id}")
+
+
+def _sample_source(
+    task: dict[str, Any], source: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """取最近 SQL 的少量样例行，给脚本生成提供真实字段和值。"""
+    rows = source.get("rows")
+    if isinstance(rows, list) and rows:
+        return [dict(item) for item in rows[:5] if isinstance(item, dict)], [
+            str(item) for item in (source.get("columns") or [])
+        ]
+    sql = str(source.get("sql") or "").strip()
+    if not sql:
+        return [], [str(item) for item in (source.get("columns") or [])]
+    try:
+        start, end = _script_range(task, {"date_rule": "question"})
+        _columns, sample = db.execute_select(
+            sql,
+            min(5, get_settings().sql_max_rows),
+            params={"start": start.isoformat(), "end": end.isoformat()},
+        )
+        return [dict(item) for item in sample], [
+            str(item) for item in (source.get("columns") or [])
+        ]
+    except Exception as exc:  # noqa: BLE001 - 取样失败不阻塞脚本生成
+        logger.warning("task %s sample query failed: %s", task.get("id", ""), exc)
+        return [], [str(item) for item in (source.get("columns") or [])]
+
+
+def _parse_generated_script(raw: str) -> dict[str, Any]:
+    import re
+
+    from app.core.llm import extract_json_any
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I | re.S)
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError:
+            data = extract_json_any(raw)
+    if not isinstance(data, dict):
+        raise ValueError("模型没有返回脚本 JSON")
+    return data
+
+
+def _generate_python_script(
+    task: dict[str, Any], source: dict[str, Any]
+) -> dict[str, Any]:
+    """让模型根据任务问题和最近 SQL 生成 run(ctx) Python 脚本。"""
+    from app.core.llm import llm_client
+
+    if not llm_client.available:
+        raise ValueError("模型未配置，无法生成 Python 脚本")
+
+    start, end = _script_range(task, {"date_rule": "question"})
+    sample_rows, columns = _sample_source(task, source)
+    sample_text = json.dumps(sample_rows, ensure_ascii=False, default=str)[:5000]
+    sql_text = str(source.get("sql") or "")[:12000]
+    system = (
+        "你是 Ad-agent 的定时任务脚本工程师。"
+        "把中文投放分析任务固化成可重复执行的 Python 脚本。"
+        "只输出一个 JSON 对象，不要 Markdown 或解释。"
+    )
+    user = f"""任务名称：{task.get("name", "")}
+任务问题：{task.get("question", "")}
+本次执行日期：{start.isoformat()} 至 {end.isoformat()}
+最近一次成功 SQL：
+{sql_text or "（无，请根据问题和输出列自行写 SQL）"}
+
+输出列：{", ".join(columns) or "（未记录）"}
+样例行（最多 5 行）：
+{sample_text}
+
+请写一个 Python 3 脚本，必须定义顶层函数：
+def run(ctx):
+    ...
+    return {{
+        "report": "中文 Markdown 报告",
+        "columns": ["列名"],
+        "rows": [{{"列名": "值"}}],
+        "truncated": False,
+        "date_start": ctx["start"],
+        "date_end": ctx["end"],
+    }}
+
+ctx 可用字段：
+- ctx["start"] / ctx["end"]：本次统计日期，YYYY-MM-DD
+- ctx["question"]：任务问题
+- ctx["query"](sql, params=None)：只允许单条 SELECT，返回 list[dict]；SQL 参数用 :start / :end，params 传 {{"start": ctx["start"], "end": ctx["end"]}}
+
+硬性要求：
+1. 不能 import；不能读写文件、访问网络、调用 eval/exec/open/getattr/type/globals/locals；不能使用 __ 开头的名称或属性；不要使用 .format() / .format_map()，字符串拼接用 f-string 或 +。
+2. 不能依赖当前时间、CURDATE() 或数据库当前日期，必须用 ctx["start"]/ctx["end"]。
+3. SQL 只能查 ad_plan / ad_creative / ad_stat 等白名单表，不要 SELECT *。
+4. report 用中文 Markdown，包含结论、关键指标、异常或风险、建议；没有数据时明确说明“无数据”。
+5. 代码简洁可读，最多 150 行；不要 print；不要写测试。
+6. columns 必须和 rows 字段一致；rows 最多返回 200 行。
+
+只输出：
+{{"code": "完整 Python 代码", "columns": ["输出列"]}}"""
+    raw = llm_client.chat(
+        system,
+        user,
+        json_mode=True,
+        temperature=0.1,
+        max_tokens=4500,
+    )
+    data = _parse_generated_script(raw)
+    code = str(data.get("code") or "").strip()
+    if not code:
+        import re
+
+        fenced = re.search(r"```(?:python)?\s*(.*?)```", raw, flags=re.S | re.I)
+        code = fenced.group(1).strip() if fenced else ""
+    if not code:
+        raise ValueError("模型没有返回 Python 代码")
+    _validate_python_code(code)
+    generated_columns = [
+        str(item) for item in (data.get("columns") or []) if str(item).strip()
+    ] or columns
+    return {
+        "version": SCRIPT_VERSION,
+        "language": "python",
+        "code": code,
+        "date_rule": "question",
+        "date_start": start.isoformat(),
+        "date_end": end.isoformat(),
+        "columns": generated_columns[:60],
+        "source_question": str(task.get("question") or "")[:500],
+        "created_at": _now().isoformat(timespec="seconds"),
+        "validated_at": "",
+        "sample_rows": 0,
+        "sample_report": "",
+    }
+
+
+def _execute_script(
+    task: dict[str, Any], script: dict[str, Any]
+) -> tuple[str, list[str], list[dict[str, Any]], bool, date, date]:
+    """在独立受限进程里执行 Python 脚本；任何口径问题都抛错，由调用方决定回退。"""
+    code = str(script.get("code") or "").strip()
+    if not code:
+        raise ValueError("脚本代码为空")
+    _validate_python_code(code)
+
+    start, end = _script_range(task, script)
+    settings = get_settings()
+    runner = BASE_DIR / "app" / "core" / "task_script_runner.py"
+    payload = {
+        "code": code,
+        "context": {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "question": str(task.get("question") or ""),
+            "max_rows": settings.sql_max_rows,
+        },
+    }
+    timeout = max(10, int(settings.sql_timeout_sec or 30) + 10)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-I", str(runner)],
+            input=json.dumps(payload, ensure_ascii=False),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            cwd=str(BASE_DIR),
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"脚本执行超时（>{timeout}s）") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:500]
+        raise ValueError(f"脚本进程异常退出：{detail}")
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("脚本没有返回结果")
+    try:
+        data = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        raise ValueError("脚本返回结果不是合法 JSON") from exc
+    if not data.get("ok"):
+        raise ValueError(str(data.get("error") or "脚本执行失败")[:500])
+    result = data.get("result")
+    if not isinstance(result, dict):
+        raise ValueError("脚本结果格式不合法")
+    report = str(result.get("report") or "").strip()
+    if not report:
+        raise ValueError("脚本没有返回 report")
+    columns = [str(item) for item in (result.get("columns") or []) if str(item).strip()]
+    rows = [item for item in (result.get("rows") or []) if isinstance(item, dict)]
+    return (
+        report[:20000],
+        columns[:60],
+        rows[: settings.sql_max_rows],
+        bool(result.get("truncated")),
+        date.fromisoformat(str(result.get("date_start") or start.isoformat())[:10]),
+        date.fromisoformat(str(result.get("date_end") or end.isoformat())[:10]),
+    )
+
+
+def build_task_script(task_id: str) -> dict[str, Any]:
+    """让模型把任务固化成 Python 脚本草稿，不自动切换执行通道。"""
+    task = get_task(task_id)
+    if task is None:
+        raise ValueError("定时任务不存在")
+
+    last_sql = str(task.get("last_sql") or "").strip()
+    if last_sql and task.get("last_status") == "success":
+        source = {
+            "sql": last_sql,
+            "columns": task.get("last_columns") or [],
+            "date_start": task.get("last_date_start") or "",
+            "date_end": task.get("last_date_end") or "",
+            "exec_error": False,
+        }
+    else:
+        from app.core.graph import run_agent
+
+        source = run_agent(str(task.get("question") or DEFAULT_QUESTION))
+
+    script = _generate_python_script(task, source)
+    # 先按当前周期实跑一次，确认脚本、SQL 和报告都能生成；失败则不落草稿
+    report, columns, rows, _truncated, start, end = _execute_script(task, script)
+    script.update(
+        {
+            "columns": columns or script.get("columns") or [],
+            "validated_at": _now().isoformat(timespec="seconds"),
+            "sample_rows": len(rows),
+            "sample_report": report[:1600],
+            "date_start": start.isoformat(),
+            "date_end": end.isoformat(),
+        }
+    )
+    _write_script_file(task_id, str(script["code"]))
+    updated = _update_task(
+        task_id,
+        script=script,
+        script_status="ready",
+        script_error="",
+        execution_mode=task.get("execution_mode") or "smart",
+        last_sql=str(source.get("sql") or "")[:20000],
+        last_columns=[str(item) for item in (source.get("columns") or [])][:60],
+        last_date_start=str(source.get("date_start") or "")[:10],
+        last_date_end=str(source.get("date_end") or "")[:10],
+    )
+    if updated is None:
+        raise ValueError("脚本保存失败")
+    logger.info("任务 Python 脚本已生成：%s rows=%s", task_id, len(rows))
+    return updated
+
+
+def set_task_mode(task_id: str, mode: str) -> dict[str, Any]:
+    """切换执行通道；脚本模式必须先有已校验的脚本。"""
+    if mode not in EXECUTION_MODES:
+        raise ValueError("执行通道不合法")
+    task = get_task(task_id)
+    if task is None:
+        raise ValueError("定时任务不存在")
+    if mode == "script" and not _normalize_script(
+        task.get("script"), task_id=task_id
+    ):
+        raise ValueError("该任务还没有脚本，请先在对话里脚本化")
+    script = _normalize_script(task.get("script"), task_id=task_id)
+    if mode == "script" and script is not None:
+        if task.get("script_status") != "ready":
+            raise ValueError("脚本尚未通过校验，请重新生成")
+        _validate_python_code(str(script.get("code") or ""))
+    updated = _update_task(task_id, execution_mode=mode)
+    if updated is None:
+        raise ValueError("任务不存在")
+    return updated
+
+
 def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | None:
     from app.core.graph import run_agent  # 延迟导入，避免循环依赖
 
@@ -287,24 +882,86 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
         return None
     _update_task(task_id, last_status="running", last_error="")
     started = time.perf_counter()
+    request_id = uuid.uuid4().hex[:12]
     last_error = ""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    script_fallback = False
+
+    script = _normalize_script(task.get("script"), task_id=task_id)
+    if task.get("execution_mode") == "script" and script is not None:
         try:
-            result = run_agent(str(task.get("question") or DEFAULT_QUESTION))
-            report = str(result.get("report") or "")
-            if result.get("exec_error"):
-                last_error = str(result.get("validate_msg") or "查询执行失败")
-                raise RuntimeError(last_error)
+            report, columns, rows, _truncated, start, end = _execute_script(task, script)
             latency_ms = int((time.perf_counter() - started) * 1000)
             updated = _update_task(
                 task_id,
                 last_status="success",
                 last_report=report[:8000],
                 last_error="",
+                last_request_id=request_id,
                 last_latency_ms=latency_ms,
                 last_run_at=_now().isoformat(timespec="seconds"),
+                last_execution="script",
+                last_columns=columns[:60],
+                last_date_start=start.isoformat(),
+                last_date_end=end.isoformat(),
+                script_status="ready",
+                script_error="",
             )
-            _record_run(task, trigger, "success", latency_ms, attempt, report, "")
+            _record_run(
+                task,
+                trigger,
+                "success",
+                latency_ms,
+                1,
+                report,
+                "",
+                execution="script",
+                request_id=request_id,
+            )
+            _notify(updated or task, "success", report, "")
+            return updated
+        except Exception as exc:  # noqa: BLE001 - 脚本失败要回退并留下原因
+            script_fallback = True
+            last_error = f"脚本执行失败：{str(exc)[:260]}"
+            _update_task(task_id, script_status="failed", script_error=str(exc)[:300])
+            logger.warning("task %s script failed, fallback to agent: %s", task_id, exc)
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            result = run_agent(
+                str(task.get("question") or DEFAULT_QUESTION),
+                request_id=request_id,
+            )
+            report = str(result.get("report") or "")
+            if result.get("exec_error"):
+                last_error = str(result.get("validate_msg") or "查询执行失败")
+                raise RuntimeError(last_error)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            execution = "script_fallback" if script_fallback else "agent"
+            updated = _update_task(
+                task_id,
+                last_status="success",
+                last_report=report[:8000],
+                last_error="",
+                last_request_id=request_id,
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+                last_sql=str(result.get("sql") or "")[:20000],
+                last_columns=[str(item) for item in (result.get("columns") or [])][:60],
+                last_date_start=str(result.get("date_start") or "")[:10],
+                last_date_end=str(result.get("date_end") or "")[:10],
+                last_execution=execution,
+            )
+            _record_run(
+                task,
+                trigger,
+                "success",
+                latency_ms,
+                attempt,
+                report,
+                "",
+                execution,
+                request_id,
+            )
             _notify(updated or task, "success", report, "")
             return updated
         except Exception as exc:  # noqa: BLE001 - 执行失败需要落历史并通知
@@ -317,10 +974,22 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
                 task_id,
                 last_status="failed",
                 last_error=last_error,
+                last_request_id=request_id,
                 last_latency_ms=latency_ms,
                 last_run_at=_now().isoformat(timespec="seconds"),
+                last_execution="script_fallback" if script_fallback else "agent",
             )
-            _record_run(task, trigger, "failed", latency_ms, attempt, "", last_error)
+            _record_run(
+                task,
+                trigger,
+                "failed",
+                latency_ms,
+                attempt,
+                "",
+                last_error,
+                execution="script_fallback" if script_fallback else "agent",
+                request_id=request_id,
+            )
             _notify(updated or task, "failed", "", last_error)
             return updated
     return None
@@ -334,12 +1003,16 @@ def _record_run(
     attempts: int,
     report: str,
     error: str,
+    execution: str = "agent",
+    request_id: str = "",
 ) -> None:
     record = {
         "id": uuid.uuid4().hex[:12],
         "task_id": task.get("id", ""),
         "task_name": task.get("name", ""),
         "trigger": trigger,
+        "execution": execution,
+        "request_id": request_id,
         "status": status,
         "attempts": attempts,
         "latency_ms": latency_ms,
@@ -375,7 +1048,11 @@ def list_runs(task_id: str | None = None, limit: int = 20) -> list[dict[str, Any
 
 
 def _notify(task: dict[str, Any], status: str, report: str, error: str) -> None:
-    """把执行结果推到 webhook；失败只记日志，不影响任务状态。"""
+    """把执行结果推到 webhook；失败只记日志，不影响任务状态。
+
+    支持三种 webhook：企业微信（qyapi.weixin.qq.com，markdown 格式）、
+    飞书（text 格式）、通用 JSON（自建接收端）。
+    """
     url = str(task.get("webhook") or get_settings().task_webhook_url or "").strip()
     if not url:
         return
@@ -384,10 +1061,13 @@ def _notify(task: dict[str, Any], status: str, report: str, error: str) -> None:
         f"【投放分析任务】{task.get('name', '未命名任务')} {label}\n"
         f"时间：{_now().isoformat(timespec='seconds')}\n"
     )
-    text += report[:800] if status == "success" else f"错误：{error}"
+    text += report[:800] if status == "success" else f"错误：{error[:300]}"
     lowered = url.lower()
-    if "feishu" in lowered or "larksuite" in lowered or "/open-apis/bot" in lowered:
-        payload: dict[str, Any] = {"msg_type": "text", "content": {"text": text}}
+    if "qyapi.weixin.qq.com" in lowered:
+        # 企业微信群机器人：markdown 消息（正文上限 4096 字节）
+        payload: dict[str, Any] = {"msgtype": "markdown", "markdown": {"content": text[:4096]}}
+    elif "feishu" in lowered or "larksuite" in lowered or "/open-apis/bot" in lowered:
+        payload = {"msg_type": "text", "content": {"text": text}}
     else:
         payload = {
             "event": "scheduled_task",

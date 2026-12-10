@@ -12,6 +12,7 @@ import importlib.util
 import json
 import logging
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -291,6 +292,9 @@ class Embedder:
             try:
                 from sentence_transformers import SentenceTransformer
 
+                # 模型已缓存在本地：禁用 HF Hub 在线检查，
+                # 避免网络抖动时的重试把首个请求拖慢数十秒
+                os.environ.setdefault("HF_HUB_OFFLINE", "1")
                 self._model = SentenceTransformer(settings.embedding_model)
             except Exception:
                 # 没有 torch/模型权重时改用内置哈希向量，不阻断检索

@@ -15,7 +15,6 @@ export class ApiError extends Error {
 export const http = axios.create({
   baseURL: import.meta.env.VITE_API_BASE ?? '/api',
   timeout: 30_000,
-  headers: { 'Content-Type': 'application/json' },
 })
 
 const SETTINGS_TOKEN_KEY = 'ad-agent:settings-token'
@@ -67,6 +66,31 @@ interface RetriableConfig {
   __retried?: boolean
 }
 
+/** FastAPI 422 的 detail 是数组，直接塞进 Error 会变成 "[object Object]" */
+function detailText(detail: unknown): string {
+  if (typeof detail === 'string') return detail.trim()
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (!item || typeof item !== 'object') return ''
+        const record = item as { msg?: unknown; loc?: unknown }
+        const message = typeof record.msg === 'string' ? record.msg : ''
+        const location = Array.isArray(record.loc) ? record.loc.join('.') : ''
+        if (message && location) return `${location}: ${message}`
+        return message
+      })
+      .filter(Boolean)
+      .join('；')
+  }
+  if (detail && typeof detail === 'object') {
+    const record = detail as { msg?: unknown; detail?: unknown }
+    if (typeof record.msg === 'string') return record.msg
+    if (typeof record.detail === 'string') return record.detail
+  }
+  return ''
+}
+
 http.interceptors.response.use(
   (response) => response,
   (error: unknown) => {
@@ -79,10 +103,15 @@ http.interceptors.response.use(
       }
 
       const status = error.response?.status
-      const payload = error.response?.data as { detail?: string; code?: string } | undefined
-      const code = payload?.code ?? (status ? `HTTP_${status}` : 'NETWORK_ERROR')
+      const payload = error.response?.data as { detail?: unknown; code?: unknown } | undefined
+      const code =
+        typeof payload?.code === 'string'
+          ? payload.code
+          : status
+            ? `HTTP_${status}`
+            : 'NETWORK_ERROR'
       const message =
-        payload?.detail ??
+        detailText(payload?.detail) ||
         (error.code === 'ECONNABORTED'
           ? '请求超时，请稍后重试'
           : status

@@ -4,6 +4,8 @@ import type { TraceStep } from '@/api/types'
 defineProps<{ steps: TraceStep[] }>()
 
 const NODE_LABELS: Record<string, string> = {
+  understand: '问题理解',
+  clarify: '请求澄清',
   intent: '意图判定',
   retrieve_meta: '元信息检索',
   gen_sql: 'SQL 生成',

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 
 import { Plus } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -26,6 +27,8 @@ const testResult = ref<SettingsTestResult | null>(null)
 
 const models = ref<ModelProfile[]>([])
 const activeModel = ref('')
+/** 视觉模型名：图片解析用，留空表示未配置 */
+const visionModel = ref('')
 
 const editorVisible = ref(false)
 const editingIndex = ref(-1)
@@ -34,6 +37,7 @@ const draft = reactive<ModelProfile>({
   base_url: '',
   model: '',
   timeout_sec: 60,
+  context_window: 128000,
   api_key: '',
 })
 
@@ -45,9 +49,36 @@ const configuredCount = computed(
   () => models.value.filter((item) => item.configured || !!item.api_key?.trim()).length,
 )
 
+const baseline = ref('')
+
+function formSnapshot(): string {
+  return JSON.stringify({
+    models: models.value.map((item) => ({
+      name: item.name,
+      base_url: item.base_url,
+      model: item.model,
+      timeout_sec: item.timeout_sec,
+      context_window: item.context_window,
+      api_key: item.api_key ?? '',
+      api_key_masked: item.api_key_masked ?? '',
+      configured: item.configured ?? false,
+    })),
+    activeModel: activeModel.value,
+    visionModel: visionModel.value,
+  })
+}
+
+const dirty = computed(
+  () => !!settings.value && baseline.value !== '' && formSnapshot() !== baseline.value,
+)
+
 function applySettings(data: SettingsResponse): void {
   settings.value = data
-  models.value = (data.llm_models || []).map((item) => ({ ...item, api_key: '' }))
+  models.value = (data.llm_models || []).map((item) => ({
+    ...item,
+    context_window: Number(item.context_window) || data.llm_context_window || 128000,
+    api_key: '',
+  }))
   if (!models.value.length) {
     models.value = [
       {
@@ -55,12 +86,15 @@ function applySettings(data: SettingsResponse): void {
         base_url: data.llm_base_url,
         model: data.llm_model,
         timeout_sec: data.llm_timeout_sec,
+        context_window: data.llm_context_window || 128000,
         api_key: '',
         api_key_masked: data.llm_api_key_masked,
       },
     ]
   }
   activeModel.value = data.llm_active_model || models.value[0]?.name || ''
+  visionModel.value = data.vision_model ?? ''
+  baseline.value = formSnapshot()
 }
 
 async function load(): Promise<void> {
@@ -118,6 +152,9 @@ function validateModels(): string | null {
     if (item.timeout_sec < 5 || item.timeout_sec > 300) {
       return `模型「${name}」的超时需在 5~300 秒之间`
     }
+    if (item.context_window < 2048 || item.context_window > 2_000_000) {
+      return `模型「${name}」的上下文窗口需在 2,048~2,000,000 tokens 之间`
+    }
   }
   if (!names.has(activeModel.value)) return '请选择一个当前使用的模型'
   return null
@@ -148,11 +185,13 @@ async function save(): Promise<void> {
       base_url: item.base_url.trim(),
       model: item.model.trim(),
       timeout_sec: item.timeout_sec,
+      context_window: item.context_window,
       api_key: item.api_key?.trim() ? item.api_key.trim() : undefined,
       api_key_masked: item.api_key_masked,
       configured: item.configured,
     })),
     llm_active_model: activeModel.value,
+    vision_model: visionModel.value.trim(),
   }
 
   saving.value = true
@@ -179,6 +218,7 @@ function openAddModel(): void {
   draft.base_url = ''
   draft.model = ''
   draft.timeout_sec = 60
+  draft.context_window = 128000
   draft.api_key = ''
   editorVisible.value = true
 }
@@ -191,6 +231,7 @@ function openEditModel(index: number): void {
   draft.base_url = target.base_url
   draft.model = target.model
   draft.timeout_sec = target.timeout_sec
+  draft.context_window = target.context_window || settings.value?.llm_context_window || 128000
   draft.api_key = ''
   editorVisible.value = true
 }
@@ -204,6 +245,9 @@ function validateDraft(): string | null {
   if (!/^https?:\/\//i.test(draft.base_url.trim())) return 'Base URL 需以 http:// 或 https:// 开头'
   if (!draft.model.trim()) return '模型名不能为空'
   if (draft.timeout_sec < 5 || draft.timeout_sec > 300) return '超时需在 5~300 秒之间'
+  if (draft.context_window < 2048 || draft.context_window > 2_000_000) {
+    return '上下文窗口需在 2,048~2,000,000 tokens 之间'
+  }
   return null
 }
 
@@ -221,6 +265,7 @@ function saveModel(): void {
     target.base_url = draft.base_url.trim()
     target.model = draft.model.trim()
     target.timeout_sec = draft.timeout_sec
+    target.context_window = draft.context_window
     if (draft.api_key?.trim()) target.api_key = draft.api_key.trim()
     if (activeModel.value === oldName) activeModel.value = target.name
   } else {
@@ -229,6 +274,7 @@ function saveModel(): void {
       base_url: draft.base_url.trim(),
       model: draft.model.trim(),
       timeout_sec: draft.timeout_sec,
+      context_window: draft.context_window,
       api_key: draft.api_key?.trim() || '',
       api_key_masked: '',
       configured: false,
@@ -255,6 +301,20 @@ async function removeModel(index: number): Promise<void> {
   if (activeModel.value === removed?.name) activeModel.value = models.value[0]?.name || ''
 }
 
+onBeforeRouteLeave(async () => {
+  if (!dirty.value) return true
+  try {
+    await ElMessageBox.confirm(
+      '当前有未保存的模型配置，离开后修改会丢失。确定离开吗？',
+      '有未保存的修改',
+      { confirmButtonText: '离开', cancelButtonText: '继续编辑', type: 'warning' },
+    )
+    return true
+  } catch {
+    return false
+  }
+})
+
 onMounted(() => {
   void load()
 })
@@ -263,15 +323,18 @@ onMounted(() => {
 <template>
   <div class="settings-view" v-loading="loading">
     <div class="settings-inner wide">
-      <header class="settings-head">
-        <div>
+      <header class="page-head">
+        <div class="page-title">
           <h1>AI 模型配置</h1>
           <p>配置模型接入与当前使用模型，保存后对新请求生效。</p>
         </div>
-        <div class="settings-head-actions">
+        <div class="page-actions">
           <el-tag size="small" effect="plain">{{ sourceLabel }}</el-tag>
+          <el-tag v-if="dirty" size="small" type="warning" effect="light">未保存</el-tag>
           <el-button :loading="loading" @click="load">重置</el-button>
-          <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
+          <el-button type="primary" :loading="saving" :disabled="!dirty" @click="save">
+            保存设置
+          </el-button>
         </div>
       </header>
 
@@ -304,6 +367,7 @@ onMounted(() => {
           <div class="list-head model-head">
             <span>配置名称</span>
             <span>模型名</span>
+            <span>上下文窗口</span>
             <span>超时</span>
             <span>当前使用</span>
             <span>操作</span>
@@ -318,6 +382,10 @@ onMounted(() => {
             <div class="list-cell">
               <div class="list-cell-strong">{{ model.model }}</div>
               <div class="list-cell-sub">{{ model.api_key_masked || '未配置密钥' }}</div>
+            </div>
+
+            <div class="list-cell list-cell-sub">
+              {{ Math.round(model.context_window / 1000) }}K tokens
             </div>
 
             <div class="list-cell list-cell-sub">{{ model.timeout_sec }} 秒</div>
@@ -338,12 +406,32 @@ onMounted(() => {
           </div>
         </div>
       </div>
+
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <h2>视觉模型</h2>
+          <span class="muted">图片解析使用；留空表示未配置，上传图片会被前置拦截</span>
+        </div>
+        <el-form label-position="top">
+          <el-form-item label="视觉模型名">
+            <el-input
+              v-model="visionModel"
+              maxlength="128"
+              placeholder="如 LongCat-2.5（需支持图片输入），随「保存设置」一起生效"
+            />
+          </el-form-item>
+          <div class="field-hint">
+            <span>复用当前模型的 Base URL 与 API Key；如需独立视觉服务，请在 .env 配置 VISION_* 变量</span>
+          </div>
+        </el-form>
+      </section>
     </div>
 
     <el-dialog
       v-model="editorVisible"
       :title="editingIndex >= 0 ? '编辑模型' : '添加模型'"
       width="520px"
+      append-to-body
     >
       <el-form label-position="top">
         <el-form-item label="配置名称">
@@ -366,6 +454,19 @@ onMounted(() => {
             />
           </el-form-item>
         </div>
+        <el-form-item label="上下文窗口（tokens）">
+          <el-input-number
+            v-model="draft.context_window"
+            :min="2048"
+            :max="2000000"
+            :step="8192"
+            controls-position="right"
+            class="full-width"
+          />
+          <div class="field-hint">
+            <span>自动压缩按当前模型的窗口计算预算；按模型实际能力填写，如 128000 或 64000</span>
+          </div>
+        </el-form-item>
         <el-form-item label="API Key">
           <el-input
             v-model="draft.api_key"

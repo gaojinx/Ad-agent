@@ -10,10 +10,21 @@ from typing import Any
 
 from langgraph.graph import END, StateGraph
 
-from app.config import get_settings
-from app.core import attachments, meta_store, nodes
+from app.config import context_budget, get_settings
+from app.core import attachments, followups, mcp_hub, meta_store, nodes
 from app.core import context as context_store
 from app.core.state import AgentState
+
+
+def _out_of_scope_target(state: AgentState) -> str:
+    """域外问题的去向：配置了可用的 MCP 外部工具时先尝试工具路由，否则通用回答。
+
+    乱码/待澄清输入由 mcp_answer_node 内部退回拒答，这里不重复判断。
+    """
+    try:
+        return "mcp_answer" if mcp_hub.mcp_enabled() else "general_answer"
+    except Exception:
+        return "general_answer"
 
 
 def route_intent(state: AgentState) -> str:
@@ -23,11 +34,20 @@ def route_intent(state: AgentState) -> str:
     if state.get("action_type"):
         return "action"
     if intent == "out_of_scope":
+        # 理解节点已把引用/短句补全成明确问句时，直接走通用回答，
+        # 不再让外部工具路由改写这轮语义。
+        if state.get("understanding_applied"):
+            return "general_answer"
         # 乱码/缺指标/模型不可用时节点内部会退回拒答
-        return "general_answer"
+        return _out_of_scope_target(state)
     if state.get("attachment_context"):
         return "answer_attachment"
     return "retrieve_meta"
+
+
+def route_understand(state: AgentState) -> str:
+    """理解节点只负责“要不要先问清楚”，不需要澄清就继续意图判定。"""
+    return "clarify" if state.get("needs_clarification") else "intent"
 
 
 def route_validate(state: AgentState) -> str:
@@ -43,7 +63,7 @@ def route_validate(state: AgentState) -> str:
 def route_gen_sql(state: AgentState) -> str:
     """合并意图与生成后，域外/危险问题不再进入 SQL 校验链。"""
     if state.get("intent") == "out_of_scope" and not state.get("sql"):
-        return "general_answer"
+        return _out_of_scope_target(state)
     if state.get("intent") == "unsafe" and not state.get("sql"):
         return "reject"
     return "validate_sql"
@@ -65,9 +85,30 @@ def route_check(state: AgentState) -> str:
     return "gen_report"
 
 
+_STREAM_NODE_NAMES = {
+    "understand",
+    "clarify",
+    "intent",
+    "answer_attachment",
+    "retrieve_meta",
+    "gen_sql",
+    "validate_sql",
+    "execute_sql",
+    "check_result",
+    "gen_report",
+    "reject",
+    "general_answer",
+    "mcp_answer",
+    "action",
+    "trace_log",
+}
+
+
 def build_graph():
     builder = StateGraph(AgentState)
 
+    builder.add_node("understand", nodes.understand_node)
+    builder.add_node("clarify", nodes.clarify_node)
     builder.add_node("intent", nodes.intent_node)
     builder.add_node("answer_attachment", nodes.attachment_answer_node)
     builder.add_node("retrieve_meta", nodes.retrieve_meta_node)
@@ -78,16 +119,24 @@ def build_graph():
     builder.add_node("gen_report", nodes.gen_report_node)
     builder.add_node("reject", nodes.reject_node)
     builder.add_node("general_answer", nodes.general_answer_node)
+    builder.add_node("mcp_answer", nodes.mcp_answer_node)
     builder.add_node("action", nodes.action_node)
     builder.add_node("trace_log", nodes.trace_log_node)
 
-    builder.set_entry_point("intent")
+    builder.set_entry_point("understand")
+    builder.add_conditional_edges(
+        "understand",
+        route_understand,
+        {"intent": "intent", "clarify": "clarify"},
+    )
+    builder.add_edge("clarify", "trace_log")
     builder.add_conditional_edges(
         "intent",
         route_intent,
         {
             "reject": "reject",
             "general_answer": "general_answer",
+            "mcp_answer": "mcp_answer",
             "action": "action",
             "answer_attachment": "answer_attachment",
             "retrieve_meta": "retrieve_meta",
@@ -95,12 +144,18 @@ def build_graph():
     )
     builder.add_edge("answer_attachment", "trace_log")
     builder.add_edge("general_answer", "trace_log")
+    builder.add_edge("mcp_answer", "trace_log")
     builder.add_edge("action", "trace_log")
     builder.add_edge("retrieve_meta", "gen_sql")
     builder.add_conditional_edges(
         "gen_sql",
         route_gen_sql,
-        {"validate_sql": "validate_sql", "reject": "reject", "general_answer": "general_answer"},
+        {
+            "validate_sql": "validate_sql",
+            "reject": "reject",
+            "general_answer": "general_answer",
+            "mcp_answer": "mcp_answer",
+        },
     )
     builder.add_conditional_edges(
         "validate_sql",
@@ -140,16 +195,29 @@ def _initial_state(
     context_summary: str = "",
     context_hint: str = "",
     inherited_date_range: list[str] | None = None,
+    skill_override: str = "",
+    user_references: list[dict[str, Any]] | None = None,
+    question_source: str = "",
 ) -> AgentState:
     return {
         "request_id": request_id,
         "session_id": session_id,
         "question": question,
         "original_question": original_question or question,
+        "normalized_question": "",
+        "understanding_applied": False,
+        "understanding_reason": "",
+        "needs_clarification": False,
+        "clarification_question": "",
+        "question_source": question_source or "",
         "skill_name": "",
+        "skill_override": skill_override or "",
+        "user_references": user_references or [],
         "started_at": time.time(),
         "attachment_context": attachment_context,
         "attachment_names": attachment_names or [],
+        "mcp_server": "",
+        "mcp_tool": "",
         "intent": "",
         "meta_context": [],
         "sql": "",
@@ -222,8 +290,11 @@ def _public_anomalies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _intent_title(result: dict[str, Any]) -> str:
     """拒答场景的用户可见标题：由后端统一措辞，避免前端写死生硬文案。"""
+    if result.get("general_answer"):
+        # 通用问题已有正文，前端用「通用回答」徽标；导出标题回退到真实问句
+        return ""
     if result.get("invalid_question"):
-        return "没太看懂这个问题"
+        return "想确认一下你的意思"
     intent = result.get("intent")
     if intent == "out_of_scope":
         return "这个问题不在投放分析范围内"
@@ -235,6 +306,21 @@ def _intent_title(result: dict[str, Any]) -> str:
 def public_response(result: dict[str, Any]) -> dict[str, Any]:
     rows = result.get("rows", [])
     columns = result.get("columns", [])
+    if "follow_up" in result:
+        follow_up = {
+            "prompt": str(result.get("follow_up") or ""),
+            "suggestions": result.get("suggestions") or [],
+        }
+    elif result.get("invalid_question"):
+        follow_up = followups.for_invalid(str(result.get("question") or ""))
+    else:
+        follow_up = followups.build(
+            str(result.get("question") or ""),
+            intent=str(result.get("intent") or ""),
+            report=str(result.get("report") or ""),
+            anomalies=result.get("anomalies") or [],
+            action_type=str(result.get("action_type") or ""),
+        )
     return {
         "request_id": result.get("request_id"),
         "session_id": result.get("session_id"),
@@ -246,6 +332,8 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "invalid_question": bool(result.get("invalid_question", False)),
         "clarify_question": bool(result.get("clarify_question", False)),
         "general_answer": bool(result.get("general_answer", False)),
+        "mcp_server": result.get("mcp_server", ""),
+        "mcp_tool": result.get("mcp_tool", ""),
         "action_type": result.get("action_type", ""),
         "action_name": result.get("action_name", ""),
         "skill": result.get("skill_name", ""),
@@ -266,8 +354,11 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "date_start": result.get("date_start", ""),
         "date_end": result.get("date_end", ""),
         "report": result.get("report", ""),
+        "follow_up": follow_up.get("prompt", ""),
+        "suggestions": follow_up.get("suggestions", []),
         "latency_ms": result.get("latency_ms"),
         "model": get_settings().llm_model,
+        "context_meta": result.get("context_meta", {}),
         "created_at": result.get("created_at")
         or datetime.now().isoformat(timespec="seconds"),
         "trace": _public_trace(result.get("trace", [])),
@@ -275,13 +366,25 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _prepare_context(
-    original: str, session_id: str | None
-) -> tuple[context_store.ResolvedQuestion, list[dict[str, Any]], str]:
-    """加载会话上下文：追问改写 + 历史消息 + 摘要。"""
-    context = context_store.load(session_id)
+    original: str,
+    session_id: str | None,
+    context_seed: str = "",
+) -> tuple[context_store.ResolvedQuestion, list[dict[str, Any]], str, dict[str, Any]]:
+    """加载会话上下文：自动压缩 + 追问改写 + 历史消息 + 摘要。
+
+    context_seed 用于“任务对话续开”：新会话没有历史，但需要继承上一段
+    对话的最近上下文；将它并入摘要，供 SQL 生成提示词使用。
+    """
+    context, history, summary, context_meta = context_store.prepare_for_prompt(session_id)
     resolved = context_store.resolve_question(context, original)
-    history, summary = context_store.build_history(context)
-    return resolved, history, summary
+    limits = context_budget()
+    seed_limit = min(2000, max(400, limits["summary_chars"]))
+    seed = (context_seed or "").strip()[:seed_limit]
+    if seed:
+        total_limit = min(6000, seed_limit + limits["summary_chars"])
+        summary = f"{seed}\n\n{summary}".strip()[:total_limit]
+        context_meta = {**context_meta, "seeded": True, "seed_chars": len(seed)}
+    return resolved, history, summary, context_meta
 
 
 def _inherited_range(resolved: context_store.ResolvedQuestion) -> list[str]:
@@ -290,6 +393,19 @@ def _inherited_range(resolved: context_store.ResolvedQuestion) -> list[str]:
     if isinstance(slot, dict) and slot.get("start") and slot.get("end"):
         return [str(slot["start"]), str(slot["end"])]
     return []
+
+
+def _attachments_for_turn(
+    attachment_ids: list[str] | None,
+    session_id: str | None,
+    resolved: context_store.ResolvedQuestion,
+) -> list[str]:
+    """短追问/维度切换没重新上传时，沿用同会话最近一次附件。"""
+    if attachment_ids:
+        return list(attachment_ids)
+    if not session_id or resolved.mode == "standalone":
+        return []
+    return context_store.last_attachments(session_id)
 
 
 def _finalize(
@@ -327,6 +443,7 @@ def _finalize(
         intent=result.get("intent", ""),
         slots=slots,
         mode=resolved.mode if resolved else "standalone",
+        preserve_slots=bool(result.get("general_answer")),
     )
     # 后台从成功对话中沉淀技能，不阻塞本次响应
     try:
@@ -341,6 +458,18 @@ def _finalize(
         )
     except Exception:
         pass
+    # 后台从有数据结果的回答中沉淀行业知识，不阻塞本次响应
+    try:
+        from app.core.knowledge_learner import schedule_learn as schedule_knowledge_learn
+
+        schedule_knowledge_learn(
+            question=question,
+            sql=result.get("sql", ""),
+            report=result.get("report", ""),
+            rows=result.get("rows", []),
+        )
+    except Exception:
+        pass
     return result
 
 
@@ -349,6 +478,10 @@ def run_agent(
     request_id: str | None = None,
     session_id: str | None = None,
     attachment_ids: list[str] | None = None,
+    skill: str | None = None,
+    references: list[dict[str, Any]] | None = None,
+    source: str | None = None,
+    context_seed: str = "",
 ) -> dict[str, Any]:
     original = (question or "").strip()
     if not original:
@@ -356,10 +489,17 @@ def run_agent(
 
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
-    resolved, history, context_summary = _prepare_context(original, session_id)
-    attachment_context, attachment_names = (
-        attachments.build_attachment_context(attachment_ids) if attachment_ids else ("", [])
+    resolved, history, context_summary, context_meta = _prepare_context(
+        original, session_id, context_seed
     )
+    effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
+    attachment_context, attachment_names = (
+        attachments.build_attachment_context(effective_attachments)
+        if effective_attachments
+        else ("", [])
+    )
+    if effective_attachments and attachment_context:
+        context_store.remember_attachments(session_id, effective_attachments)
 
     started = time.perf_counter()
     result = get_graph().invoke(
@@ -374,8 +514,12 @@ def run_agent(
             context_summary=context_summary,
             context_hint=resolved.hint,
             inherited_date_range=_inherited_range(resolved),
+            skill_override=skill or "",
+            user_references=references or [],
+            question_source=(source or "").strip()[:16],
         )
     )
+    result["context_meta"] = context_meta
     return _finalize(result, original, request_id, session_id, started, resolved)
 
 
@@ -384,6 +528,10 @@ def stream_agent(
     request_id: str | None = None,
     session_id: str | None = None,
     attachment_ids: list[str] | None = None,
+    skill: str | None = None,
+    references: list[dict[str, Any]] | None = None,
+    source: str | None = None,
+    context_seed: str = "",
 ):
     """按节点流式产出事件，最后给出与 /chat 一致的完整响应。"""
     original = (question or "").strip()
@@ -392,10 +540,17 @@ def stream_agent(
 
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
-    resolved, history, context_summary = _prepare_context(original, session_id)
-    attachment_context, attachment_names = (
-        attachments.build_attachment_context(attachment_ids) if attachment_ids else ("", [])
+    resolved, history, context_summary, context_meta = _prepare_context(
+        original, session_id, context_seed
     )
+    effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
+    attachment_context, attachment_names = (
+        attachments.build_attachment_context(effective_attachments)
+        if effective_attachments
+        else ("", [])
+    )
+    if effective_attachments and attachment_context:
+        context_store.remember_attachments(session_id, effective_attachments)
 
     started = time.perf_counter()
     initial = _initial_state(
@@ -409,11 +564,39 @@ def stream_agent(
         context_summary=context_summary,
         context_hint=resolved.hint,
         inherited_date_range=_inherited_range(resolved),
+        skill_override=skill or "",
+        user_references=references or [],
+        question_source=(source or "").strip()[:16],
     )
+    initial["context_meta"] = context_meta
     final: dict[str, Any] = dict(initial)
     seen = 0
+    started_nodes: set[str] = set()
 
-    for snapshot in get_graph().stream(initial, stream_mode="values"):
+    # values 用于取最终业务状态；debug 的 task 事件让前端在节点真正开始时
+    # 就能切换“当前步骤”，而不是等节点跑完才一次性出现结果。
+    for item in get_graph().stream(initial, stream_mode=["values", "debug"]):
+        if isinstance(item, tuple) and len(item) == 2:
+            mode, chunk = item
+        else:
+            mode, chunk = "values", item
+        if mode == "debug":
+            if not isinstance(chunk, dict) or chunk.get("type") != "task":
+                continue
+            node_name = (chunk.get("payload") or {}).get("name")
+            if node_name in _STREAM_NODE_NAMES and node_name not in started_nodes:
+                started_nodes.add(node_name)
+                yield {
+                    "type": "node_start",
+                    "node": node_name,
+                    "status": "running",
+                    "duration_ms": 0,
+                    "summary": "",
+                }
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        snapshot = chunk
         final = dict(snapshot)
         trace = snapshot.get("trace", [])
         for entry in trace[seen:]:
@@ -426,6 +609,7 @@ def stream_agent(
             }
         seen = len(trace)
 
+    final["context_meta"] = context_meta
     yield {"type": "done", "response": public_response(
         _finalize(final, original, request_id, session_id, started, resolved)
     )}

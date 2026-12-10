@@ -136,17 +136,29 @@ def detect_anomalies(
     metrics: dict[str, dict[str, Any]] | None = None,
     *,
     thresholds: dict[str, dict[str, Any]] | None = None,
+    baselines: dict[str, Any] | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """按 yaml 阈值判定异常；用户显式指定的阈值优先。"""
+    """判定异常：固定 yaml 阈值兜底 + 账户自身基线偏离，用户显式阈值优先。
+
+    baselines 来自 app.core.baselines.compute_baselines：
+    - 命中 yaml 阈值的项会附带 baseline 分位数，供报告对照；
+    - 未命中 yaml 但显著偏离自身近 N 天分布（>P75 且 >1.25×中位，或 <P25 且 <0.75×中位）
+      的项补一条 kind=baseline 异常，避免"常年偏高对象漏报相对恶化"。
+    """
     if not rows:
         return []
 
     metrics = metrics or load_metrics_config()
     thresholds = thresholds or {}
+    dimension = str((baselines or {}).get("dimension") or "")
+    by_object = (baselines or {}).get("by_object") or {}
+    window = str((baselines or {}).get("window") or "")
     anomalies: list[dict[str, Any]] = []
 
     for row in rows:
+        object_key = str(row.get(dimension)) if dimension and row.get(dimension) is not None else ""
+        label = _object_label(row)
         for metric_key, metric in metrics.items():
             threshold = _to_float(metric.get("threshold"))
             # 只覆盖本身有异常阈值的指标（cost/leads 等过滤型指标不参与异常判定）
@@ -170,21 +182,64 @@ def detect_anomalies(
             else:
                 deviation = round(threshold / value, 2) if value > 0 else None
 
-            anomalies.append(
-                {
-                    "metric": metric_key,
-                    "metric_name": metric.get("display_name", metric_key),
-                    "object": _object_label(row),
-                    "value": round(value, 4),
-                    "threshold": threshold,
-                    "threshold_op": op,
-                    "level": metric.get("level", "high" if op == "gt" else "low"),
-                    "unit": metric.get("unit", ""),
-                    "deviation": deviation,
-                }
-            )
+            item = {
+                "metric": metric_key,
+                "metric_name": metric.get("display_name", metric_key),
+                "object": label,
+                "value": round(value, 4),
+                "threshold": threshold,
+                "threshold_op": op,
+                "level": metric.get("level", "high" if op == "gt" else "low"),
+                "unit": metric.get("unit", ""),
+                "deviation": deviation,
+            }
+            stats = by_object.get(object_key, {}).get(metric_key)
+            if stats:
+                item["baseline"] = {**stats, "window": window}
+            anomalies.append(item)
             if len(anomalies) >= limit:
                 return anomalies
+
+        # 自身基线偏离：补报"相对自己恶化/改善"的对象（yaml 未命中的才补）
+        if object_key:
+            own = by_object.get(object_key) or {}
+            for metric_key, stats in own.items():
+                if any(
+                    item.get("metric") == metric_key and item.get("object") == label
+                    for item in anomalies
+                ):
+                    continue
+                metric = metrics.get(metric_key, {})
+                op = metric.get("threshold_op") or "gt"
+                value = _metric_value(metric_key, row)
+                median = _to_float(stats.get("median"))
+                if value is None or not median:
+                    continue
+                if op == "gt":
+                    breached = value > _to_float(stats.get("p75")) and value > median * 1.25
+                    deviation = round(value / median, 2)
+                else:
+                    breached = value < _to_float(stats.get("p25")) and value < median * 0.75
+                    deviation = round(median / value, 2) if value > 0 else None
+                if not breached:
+                    continue
+                anomalies.append(
+                    {
+                        "kind": "baseline",
+                        "metric": metric_key,
+                        "metric_name": metric.get("display_name", metric_key),
+                        "object": label,
+                        "value": round(value, 4),
+                        "threshold": round(median, 4),
+                        "threshold_op": op,
+                        "level": metric.get("level", "high" if op == "gt" else "low"),
+                        "unit": metric.get("unit", ""),
+                        "deviation": deviation,
+                        "baseline": {**stats, "window": window},
+                    }
+                )
+                if len(anomalies) >= limit:
+                    return anomalies
 
         # 有消耗无线索，是典型投放事故
         cost = _to_float(row.get("cost"))

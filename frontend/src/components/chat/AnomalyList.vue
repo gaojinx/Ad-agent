@@ -2,7 +2,7 @@
 import type { Anomaly } from '@/api/types'
 
 defineProps<{ anomalies: Anomaly[] }>()
-const emit = defineEmits<{ (event: 'ask', question: string): void }>()
+const emit = defineEmits<{ (event: 'drill', question: string): void }>()
 
 const CHANNEL_LABELS: Record<string, string> = {
   douyin: '抖音',
@@ -12,6 +12,14 @@ const CHANNEL_LABELS: Record<string, string> = {
 
 function objectLabel(value: string): string {
   return CHANNEL_LABELS[value] ?? value
+}
+
+/** 后端未带 unit 时按指标名兜底，避免追问里出现没有单位的金额 */
+const CURRENCY_METRICS = new Set(['cost', 'cpl', 'cpa', 'cpc', 'cpm', 'spend', 'revenue', 'gmv', 'amount'])
+
+function resolveUnit(item: Anomaly): string | undefined {
+  if (item.unit) return item.unit
+  return CURRENCY_METRICS.has(item.metric) ? '元' : undefined
 }
 
 function formatValue(value: number, unit?: string): string {
@@ -25,14 +33,21 @@ function formatValue(value: number, unit?: string): string {
   return `${rounded}${unit}`
 }
 
-/** 点击异常项生成一个追查问题：阈值异常看走势，口径异常核对明细 */
+/** 点击异常项生成追问：异常更关心成因、修复建议与后续决策 */
 function followupQuestion(item: Anomaly): string {
   const label = item.metric_label || item.metric
   const object = objectLabel(item.object)
+  const unit = resolveUnit(item)
+  const value = formatValue(item.value, unit)
+  const threshold = formatValue(item.threshold, unit)
+  const facts: string[] = []
+  if (item.ratio) facts.push(`${item.ratio.toFixed(1)}x`)
+  if (item.date) facts.push(item.date)
+  const tail = facts.length ? `（${facts.join('，')}）` : ''
   if (item.kind === 'consistency') {
-    return `近 7 天「${object}」的${label}明细，帮我核对一下口径`
+    return `「${object}」的${label}口径异常：${value} / 阈值 ${threshold}${tail}，请核对口径差异，并给出修复建议和后续处理决策`
   }
-  return `近 7 天「${object}」的${label}走势怎么样`
+  return `「${object}」的${label}为 ${value}，超过阈值 ${threshold}${tail}，请分析原因，并给出具体的修复建议和投放决策`
 }
 </script>
 
@@ -52,9 +67,9 @@ function followupQuestion(item: Anomaly): string {
         class="anomaly-item"
         role="button"
         tabindex="0"
-        title="点击追查该对象的走势"
-        @click="emit('ask', followupQuestion(item))"
-        @keydown.enter.prevent="emit('ask', followupQuestion(item))"
+        title="点击生成异常追问（填入输入框，可修改后发送）"
+        @click="emit('drill', followupQuestion(item))"
+        @keydown.enter.prevent="emit('drill', followupQuestion(item))"
       >
         <el-tag
           v-if="item.kind === 'consistency'"
@@ -77,5 +92,14 @@ function followupQuestion(item: Anomaly): string {
         <span v-if="item.date" class="muted anomaly-date">{{ item.date }}</span>
       </div>
     </div>
+
+    <p v-if="anomalies.length" class="anomaly-hint muted">点击异常项生成追问问修复建议，可修改后发送</p>
   </section>
 </template>
+
+<style scoped>
+.anomaly-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+</style>

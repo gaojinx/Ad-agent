@@ -12,8 +12,21 @@ class AgentState(TypedDict, total=False):
     question: str
     # 本轮用户原句；多轮补全只用于提示词，时间/维度/异常解析一律看原句
     original_question: str
+    # 按需理解节点产出的独立问句；为空表示未触发/未改写
+    normalized_question: str
+    understanding_applied: bool
+    understanding_reason: str
+    needs_clarification: bool
+    clarification_question: str
+    # 问题来源：app 表示由软件内跳转/下钻产生（看板 KPI、评估试问等），
+    # 通用回答不附加投放域引导语；空表示用户手输
+    question_source: str
     # 命中的技能名（app/skills/library/*/SKILL.md），未命中为空
     skill_name: str
+    # 用户输入框显式引用的技能名，优先于关键词自动路由；空表示自动
+    skill_override: str
+    # 用户显式引用的指标 / 数据表：[{type,label,value}]
+    user_references: list[dict[str, Any]]
     started_at: float
     attachment_context: str
     attachment_names: list[str]
@@ -25,11 +38,15 @@ class AgentState(TypedDict, total=False):
     clarify_message: str  # 反问澄清的完整文案（reject 直接使用）
     reply_title: str  # 拒答/澄清场景的用户可见标题，优先于默认标题
     general_answer: bool  # 域外问题已由模型正常回答（末尾附投放分析引导）
-    action_type: str  # 对话动作：create_skill / create_task
+    mcp_server: str  # 域外问题命中的 MCP server 名（外部工具链路，空表示未走该链路）
+    mcp_tool: str  # 实际调用的工具名
+    action_type: str  # 对话动作：create_skill / create_task / run_task / enable_task / disable_task / view_task / update_task
     action_question: str  # 动作要求固化的数据问题（空表示沿用上一轮）
     action_frequency: str
     action_time: str
     action_weekday: int
+    action_task_id: str  # 任务操作的目标任务 id
+    action_task_code: str  # 用户在对话里使用的任务短标识，例如 T-8F3A2C
     action_name: str  # 已创建的技能名/任务名，供前端标识
     meta_context: list[str]
     sql: str
@@ -44,6 +61,8 @@ class AgentState(TypedDict, total=False):
     # 用户本轮显式指定的阈值：{metric: {"op": "gt"/"lt", "value": float}}
     user_thresholds: dict[str, dict[str, Any]]
     period_changes: list[dict[str, Any]]
+    # 账户自适应基线（baselines.compute_baselines 产物）：by_object/account/window
+    baselines: dict[str, Any]
     time_matched: bool  # 时间表达是否被明确识别
     date_start: str  # 实际解析出的统计区间（ISO 日期），供前端展示
     date_end: str
@@ -54,7 +73,10 @@ class AgentState(TypedDict, total=False):
     boundary_message: str  # 模板能力边界文案（对比类问题）
     # 多轮上下文：最近几轮 user/assistant 消息与旧轮次摘要，由 app/core/context.py 注入
     history: list[dict[str, Any]]
-    context_summary: str  # 长会话旧轮次的 LLM 摘要（≤600 字符，空表示无）
+    context_summary: str  # 旧轮次的模型摘要 + 任务续开摘要（长度随模型窗口缩放）
     context_hint: str  # 追问改写兜底模式的结构化上下文提示（空表示无需提示）
     report: str
+    # 回答末尾的上下文追问与下一步问题（由 followups.build 生成，随响应返回前端）
+    follow_up: str
+    suggestions: list[dict[str, str]]
     trace: list[dict[str, Any]]

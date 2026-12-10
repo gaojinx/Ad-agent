@@ -266,8 +266,8 @@ CREATE TABLE eval_run (
 | --- | --- | --- | --- |
 | 点击率 | ctr | click / impression | < 1.5% 低 |
 | 线索成本 | cpl | cost / leads | > 120 元 高（可按渠道覆盖） |
-| 转化率 | cvr | conversion / click | < 3% 低 |
-| 千次曝光成本 | cpm | cost / impression * 1000 | > 60 元 高 |
+| 转化率 | cvr | conversion / click | < 1.5% 低 |
+| 千次曝光成本 | cpm | cost / impression * 1000 | > 120 元 高 |
 | 投产比 | roi | revenue / cost | < 1.2 差 |
 
 > 这些口径必须进库、进向量，不能只写在 prompt 里。面试官问"大模型把 CPL 算成 cost/conversion 怎么办"，答案就是口径被元信息强约束 + 结果侧做公式一致性校验。

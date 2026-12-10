@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 
-import { Document, Fold, Picture, Search } from '@element-plus/icons-vue'
+import { Document, Download, Fold, Picture, Search } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 
+import { searchSessions } from '@/api'
+import type { SessionSearchItem } from '@/api/types'
 import { useChatStore } from '@/stores/chat'
 
 const props = defineProps<{ focusSection?: 'search' | 'files' | 'summary' | null }>()
@@ -66,6 +69,33 @@ const results = computed(() => {
   return out
 })
 
+/* 全库搜索：服务端 chat_turn 表 LIKE 匹配所有会话（含其他浏览器/重启前的历史） */
+const searchAll = ref(false)
+const remoteResults = ref<SessionSearchItem[]>([])
+const remoteSearching = ref(false)
+
+watch([keyword, searchAll], async ([kw, all]) => {
+  if (!all || !String(kw).trim()) {
+    remoteResults.value = []
+    return
+  }
+  remoteSearching.value = true
+  try {
+    remoteResults.value = (await searchSessions(String(kw).trim(), 20)).items
+  } catch {
+    remoteResults.value = []
+  } finally {
+    remoteSearching.value = false
+  }
+})
+
+/** 全库结果点击：切换到对应会话（消息按时间就近展示，不逐条高亮） */
+function openRemoteSession(item: SessionSearchItem): void {
+  if (store.activeConversationId !== item.session_id) {
+    store.openConversation(item.session_id)
+  }
+}
+
 const relatedFiles = computed<FileItem[]>(() => {
   const map = new Map<string, FileItem>()
   for (const message of store.messages) {
@@ -111,12 +141,31 @@ const summary = computed(() => {
     avgLatency: latencyCount ? Math.round(latencySum / latencyCount / 100) / 10 : 0,
   }
 })
+
+/** 本地最多保留最近 20 条消息，超过时提示去数据管理页从服务端补齐 */
+const PERSIST_LIMIT = 20
+const hitPersistLimit = computed(() => store.messages.length >= PERSIST_LIMIT)
+
+function exportCurrent(): void {
+  if (store.exportConversation(store.activeConversationId)) {
+    ElMessage.success('已导出为 Markdown 文件')
+  }
+}
 </script>
 
 <template>
   <aside ref="panelEl" class="conversation-panel">
     <header class="panel-head">
       <strong>对话面板</strong>
+      <el-button
+        v-if="store.messages.length"
+        text
+        size="small"
+        title="导出当前对话为 Markdown"
+        @click="exportCurrent"
+      >
+        <el-icon><Download /></el-icon>
+      </el-button>
       <el-button text size="small" title="收起面板" @click="emit('collapse')">
         <el-icon><Fold /></el-icon>
       </el-button>
@@ -128,15 +177,37 @@ const summary = computed(() => {
         <template #prefix>
           <el-icon><Search /></el-icon>
         </template>
+        <template #append>
+          <el-tooltip content="同时搜索服务端所有会话（含其他设备与重启前的历史）" placement="top">
+            <el-switch v-model="searchAll" size="small" />
+          </el-tooltip>
+        </template>
       </el-input>
-      <ul v-if="results.length" class="search-results">
-        <li v-for="item in results" :key="item.id" @click="store.highlightMessage(item.id)">
-          <span class="result-role" :class="item.role">{{ item.role === 'user' ? '提问' : '回答' }}</span>
-          <span class="result-snippet">{{ item.snippet }}</span>
-        </li>
-      </ul>
-      <p v-else-if="keyword.trim()" class="panel-empty">没有匹配的对话内容</p>
-      <p v-else class="panel-empty">输入关键词检索本轮对话</p>
+
+      <template v-if="searchAll">
+        <div v-loading="remoteSearching" class="remote-search-hint">
+          <span class="muted">全库模式：匹配所有会话的历史问答</span>
+        </div>
+        <ul v-if="remoteResults.length" class="search-results">
+          <li v-for="item in remoteResults" :key="`${item.session_id}-${item.seq}`" @click="openRemoteSession(item)">
+            <span class="result-role user">提问</span>
+            <span class="result-snippet">{{ item.question }}</span>
+            <span class="result-session muted">{{ item.title || item.session_id.slice(0, 8) }}</span>
+          </li>
+        </ul>
+        <p v-else-if="keyword.trim() && !remoteSearching" class="panel-empty">所有会话中没有匹配内容</p>
+      </template>
+
+      <template v-else>
+        <ul v-if="results.length" class="search-results">
+          <li v-for="item in results" :key="item.id" @click="store.highlightMessage(item.id)">
+            <span class="result-role" :class="item.role">{{ item.role === 'user' ? '提问' : '回答' }}</span>
+            <span class="result-snippet">{{ item.snippet }}</span>
+          </li>
+        </ul>
+        <p v-else-if="keyword.trim()" class="panel-empty">没有匹配的对话内容</p>
+        <p v-else class="panel-empty">输入关键词检索本轮对话</p>
+      </template>
     </section>
 
     <section class="panel-section" data-section="files">
@@ -152,6 +223,9 @@ const summary = computed(() => {
         </li>
       </ul>
       <p v-else class="panel-empty">本轮对话暂无附件</p>
+      <p v-if="hitPersistLimit" class="panel-limit">
+        本地仅保留最近 {{ PERSIST_LIMIT }} 条消息；更早内容可在「设置 → 数据管理」从服务端恢复。
+      </p>
     </section>
 
     <section class="panel-section" data-section="summary">

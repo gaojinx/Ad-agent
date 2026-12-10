@@ -5,6 +5,7 @@ import { defineStore } from 'pinia'
 
 import {
   createTask,
+  createTaskScript,
   deleteTask,
   emptyTaskTrash,
   getTaskTrash,
@@ -12,6 +13,7 @@ import {
   purgeTask,
   restoreTask,
   runTask,
+  setTaskMode,
   updateTask,
 } from '@/api'
 import type { ScheduledTask, ScheduledTaskPayload, TrashedTask } from '@/api/types'
@@ -22,9 +24,13 @@ export const useTasksStore = defineStore('tasks', () => {
   const loading = ref(false)
   const saving = ref(false)
   const runningId = ref('')
+  const togglingId = ref('')
+  const scriptingId = ref('')
+  const modeBusy = ref('')
   const loaded = ref(false)
   const trash = ref<TrashedTask[]>([])
   const trashLoading = ref(false)
+  const trashBusy = ref('')
 
   const activeCount = computed(() => tasks.value.filter((item) => item.enabled).length)
   const trashCount = computed(() => trash.value.length)
@@ -98,11 +104,65 @@ export const useTasksStore = defineStore('tasks', () => {
     }
   }
 
-  async function toggle(task: ScheduledTask): Promise<void> {
+  /** 对话脚本化完成后，任务页重新拉取草稿，避免只看到旧列表。 */
+  async function refreshTask(id: string): Promise<ScheduledTask | null> {
     try {
-      replace(await updateTask(task.id, { ...payloadOf(task), enabled: !task.enabled }))
+      const items = (await getTasks()).items
+      tasks.value = items
+      return items.find((item) => item.id === id) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  async function generateScript(task: ScheduledTask): Promise<ScheduledTask | null> {
+    if (scriptingId.value) return null
+    scriptingId.value = task.id
+    try {
+      const updated = await createTaskScript(task.id)
+      replace(updated)
+      ElMessage.success('脚本草稿已生成，请核对 SQL 后切换通道')
+      return updated
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '脚本生成失败')
+      return null
+    } finally {
+      scriptingId.value = ''
+    }
+  }
+
+  async function changeMode(
+    task: ScheduledTask,
+    mode: 'smart' | 'script',
+  ): Promise<ScheduledTask | null> {
+    if (modeBusy.value) return null
+    modeBusy.value = task.id
+    try {
+      const updated = await setTaskMode(task.id, mode)
+      replace(updated)
+      ElMessage.success(mode === 'script' ? '已切换为脚本通道' : '已切回智能模式')
+      return updated
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '切换执行通道失败')
+      return null
+    } finally {
+      modeBusy.value = ''
+    }
+  }
+
+  async function toggle(task: ScheduledTask): Promise<void> {    if (togglingId.value) return
+    togglingId.value = task.id
+    try {
+      const updated = await updateTask(task.id, {
+        ...payloadOf(task),
+        enabled: !task.enabled,
+      })
+      replace(updated)
+      ElMessage.success(updated.enabled ? '任务已启用' : '任务已停用')
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '切换任务状态失败')
+    } finally {
+      togglingId.value = ''
     }
   }
 
@@ -142,6 +202,8 @@ export const useTasksStore = defineStore('tasks', () => {
   }
 
   async function restoreFromTrash(task: TrashedTask): Promise<void> {
+    if (trashBusy.value) return
+    trashBusy.value = task.id
     try {
       const restored = await restoreTask(task.id)
       trash.value = trash.value.filter((item) => item.id !== task.id)
@@ -149,10 +211,13 @@ export const useTasksStore = defineStore('tasks', () => {
       ElMessage.success(`已恢复任务「${task.name}」`)
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '恢复任务失败')
+    } finally {
+      trashBusy.value = ''
     }
   }
 
   async function purgeFromTrash(task: TrashedTask): Promise<void> {
+    if (trashBusy.value) return
     try {
       await ElMessageBox.confirm(
         `彻底删除任务「${task.name}」？删除后不可恢复。`,
@@ -162,39 +227,52 @@ export const useTasksStore = defineStore('tasks', () => {
     } catch {
       return
     }
+    trashBusy.value = task.id
     try {
       await purgeTask(task.id)
       trash.value = trash.value.filter((item) => item.id !== task.id)
       ElMessage.success('已彻底删除')
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '彻底删除失败')
+    } finally {
+      trashBusy.value = ''
     }
   }
 
-  async function emptyTrash(): Promise<void> {
-    if (!trash.value.length) return
-    try {
-      await ElMessageBox.confirm(
-        `清空回收站中的 ${trash.value.length} 个任务？清空后不可恢复。`,
-        '清空任务回收站',
-        { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
-      return
+  async function emptyTrash(
+    options: { confirm?: boolean; silent?: boolean } = {},
+  ): Promise<number> {
+    const { confirm = true, silent = false } = options
+    if (!trash.value.length || trashBusy.value) return 0
+    if (confirm) {
+      try {
+        await ElMessageBox.confirm(
+          `清空回收站中的 ${trash.value.length} 个任务？清空后不可恢复。`,
+          '清空任务回收站',
+          { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        return 0
+      }
     }
+    trashBusy.value = '__all__'
     try {
       const count = await emptyTaskTrash()
       trash.value = []
-      ElMessage.success(`已清空 ${count} 个任务`)
+      if (!silent) ElMessage.success(`已清空 ${count} 个任务`)
+      return count
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '清空回收站失败')
+      return 0
+    } finally {
+      trashBusy.value = ''
     }
   }
 
-  /** 立即执行，返回报告文本与失败原因（供弹窗展示）。 */
+  /** 立即执行，返回报告文本、最新任务与失败原因。 */
   async function run(
     task: ScheduledTask,
-  ): Promise<{ ok: boolean; report: string; name: string; error: string }> {
+  ): Promise<{ ok: boolean; report: string; name: string; error: string; task: ScheduledTask }> {
     runningId.value = task.id
     try {
       const updated = await runTask(task.id)
@@ -206,15 +284,16 @@ export const useTasksStore = defineStore('tasks', () => {
           report: updated.last_report || '任务已完成，但未返回报告内容。',
           name: task.name,
           error: '',
+          task: updated,
         }
       }
       const error = updated.last_error || '任务执行失败'
       ElMessage.error(error)
-      return { ok: false, report: '', name: task.name, error }
+      return { ok: false, report: '', name: task.name, error, task: updated }
     } catch (error) {
       const message = error instanceof Error ? error.message : '执行任务失败'
       ElMessage.error(message)
-      return { ok: false, report: '', name: task.name, error: message }
+      return { ok: false, report: '', name: task.name, error: message, task }
     } finally {
       runningId.value = ''
     }
@@ -225,14 +304,21 @@ export const useTasksStore = defineStore('tasks', () => {
     loading,
     saving,
     runningId,
+    togglingId,
+    scriptingId,
+    modeBusy,
     loaded,
     activeCount,
     trash,
     trashLoading,
+    trashBusy,
     trashCount,
     load,
     create,
     update,
+    refreshTask,
+    generateScript,
+    changeMode,
     toggle,
     remove,
     run,

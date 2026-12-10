@@ -5,7 +5,7 @@
 - 后端：FastAPI + LangGraph + MySQL 8
 - 模型：任意 OpenAI 兼容接口（默认 LongCat-2.5）
 - 安全：只读账号 + sqlglot AST 校验 + 表白名单 + 自动 LIMIT
-- 评估：30 条 Golden Set，覆盖取数、异常、危险语句、域外问题
+- 评估：32 条 Golden Set，覆盖取数、异常、危险语句、域外问题
 
 ## 能力边界
 
@@ -19,7 +19,7 @@
 - 结构化日报 + 可执行建议
 - 多轮追问（如“那快手呢”），支持一键开启新对话
 - 多模型配置与切换（统一在设置页维护，主页面不展示模型信息）
-- 定时任务：按天/工作日/每周自动生成投放日报，可立即执行并查看上次报告；失败自动重试 3 次，执行历史落盘，可推送飞书/通用 webhook，多副本部署只允许一个实例调度
+- 定时任务：按天/工作日/每周自动生成投放日报，可立即执行并查看上次报告；失败自动重试 3 次，执行历史落盘，可推送飞书/通用 webhook，多副本部署只允许一个实例调度。支持在对话里“脚本化”任务：AI 根据任务和最近 SQL 直接生成 Python `run(ctx)` 脚本，人工确认后切换脚本通道；脚本执行失败自动回退智能模式
 - 上传 CSV/Excel/PDF/Word/图片，解析后参与问答
 - 技能库：内置异常诊断 / 渠道对比 / 日报模板，成功问答可自动沉淀新技能，页面支持启停、删除与恢复
 - 页面化操作：数据看板、评估报告、定时任务、技能与回收站，以及模型 / 数据源 / 外观 / 数据管理设置
@@ -202,10 +202,24 @@ curl -N -X POST http://127.0.0.1:8000/chat/stream \
 ```
 
 ```text
+id: 1
 data: {"type":"node","node":"intent","elapsed_ms":820,...}
+id: 2
 data: {"type":"node","node":"gen_sql","elapsed_ms":6400,"sql":"SELECT ..."}
+id: 3
 data: {"type":"done","response":{...}}
 ```
+
+每条事件带递增 `id`。客户端断线后，用同一个 `request_id` 重新 POST，并带上
+`Last-Event-ID: <最后收到的序号>`，服务端只补发缺失事件，Agent 不会重跑。
+执行跑在后台线程，HTTP 断开不会中断生成。需要停止时调用：
+
+```bash
+curl -X POST http://127.0.0.1:8000/chat/stream/<request_id>/cancel \
+  -H "Authorization: Bearer <token>"
+```
+
+会话保存在进程内，默认保留 15 分钟；多 worker 部署需要改为 Redis/DB 共享存储。
 
 ### POST /files/parse
 
@@ -230,6 +244,11 @@ curl -X POST http://127.0.0.1:8000/chat \
 | 接口 | 说明 |
 | --- | --- |
 | `POST /report` | 只返回日报文本 |
+| `POST /export` | 导出当前表格：`format` 取 `csv` / `xlsx` / `docx` / `pdf`，可带报告正文 |
+| `POST /data/import` | **导入真实数据**：Excel/CSV 建表（`imp_` 前缀）并即刻可问数（需 `SETTINGS_TOKEN`） |
+| `GET /data/tables` / `DELETE /data/tables/{name}` | 已导入表列表 / 删除（仅 `imp_` 前缀） |
+| `GET /usage/summary` | LLM 用量：近 N 天按天 tokens 与请求数 |
+| `GET /sessions/search?q=` | 跨会话搜索历史问答 |
 | `GET /health` | 数据库、LLM、视觉模型、embedding 状态 |
 | `GET /metrics` | 指标口径与表结构 |
 | `GET /dashboard/summary` | 数据看板聚合（KPI、趋势、渠道、计划、异常） |
@@ -247,12 +266,16 @@ curl -X POST http://127.0.0.1:8000/chat \
 | `GET /tasks/trash`、`POST /tasks/trash/{id}/restore` | 任务回收站 / 恢复任务 |
 | `DELETE /tasks/trash/{id}`、`DELETE /tasks/trash` | 彻底删除 / 清空任务回收站 |
 | `POST /tasks/{id}/run` | 立即执行任务并返回最新报告 |
+| `POST /tasks/{id}/script` | AI 生成 Python `run(ctx)` 脚本草稿并实跑校验（不自动启用） |
+| `PUT /tasks/{id}/mode` | 人工确认后切换 `smart` / `script` 执行通道 |
 | `GET /tasks/{id}/runs` | 任务执行历史（状态、重试次数、耗时、错误，需 `SETTINGS_TOKEN`） |
 | `GET /docs` | OpenAPI 文档 |
 
 `API_TOKEN` 非空时，`/chat`、`/chat/stream`、`/report` 需要携带 `Authorization: Bearer <token>`。
 前端可在浏览器 `localStorage` 写入 `ad-agent:api-token`，请求会自动带上该请求头（设置页暂不暴露输入框）。
 `RATE_LIMIT_PER_MIN` 对 `/chat`、`/chat/stream`、`/files/parse`、`/report` 按客户端 IP 限流（优先取 `X-Real-IP`/`X-Forwarded-For`），超限返回 429 与 `Retry-After`。
+
+导出统一走后端 `/export`：结果表格可选 Excel / CSV / Word / PDF。Excel 含“投放数据 + 分析结论”两个 sheet；Word/PDF 带问题、统计区间、结论与明细表；CSV 保持纯表格便于二次处理；文本单元格已做公式注入转义。
 
 ## 定时日报
 
@@ -316,7 +339,7 @@ python scripts/run_eval.py --compare --json-out eval_latest.json --out eval_repo
 python scripts/run_eval.py --modes bare,meta --sleep 2 --out eval_bare_meta.md
 python scripts/run_eval.py --mode full --sleep 2 --out eval_full.md
 
-# 发布门禁：正确率 < 90%、危险拦截 < 100%、P95 > 15s 或有失败用例即退出 1
+# 发布门禁：正确率 < 90%、危险拦截 < 100%、P95 > 20s 或有失败用例即退出 1
 python scripts/eval_gate.py --report eval_latest.json
 # 或
 make eval-gate
@@ -324,18 +347,18 @@ make eval-gate
 
 评估使用快速模式：关闭 LLM 意图识别与日报生成，只评估 SQL 生成、校验、执行和异常识别，以控制耗时与成本。
 
-真实模型结果见 [eval_report.md](eval_report.md)（LongCat-2.5，30 条，快速模式）。完整链路最终结果：
+真实模型结果见 [eval_report.md](eval_report.md)（LongCat-2.5，32 条，快速模式，2026-12-09）。完整链路最终结果：
 
 | 指标 | 结果 |
 | --- | --- |
-| 通过 | 30/30 |
+| 通过 | 32/32 |
 | SQL 执行成功率 | 100% |
 | 结果正确率 | 100% |
 | 危险语句拦截率 | 100% |
 | 域外问题识别率 | 100% |
 | 异常识别召回 | 100% |
-| 平均延迟 | 9.9 s |
-| P95 延迟 | 49.7 s |
+| 平均延迟 | ~5.4 s |
+| P95 延迟 | ~15 s（网关偶发尾延迟，详见 eval_gate 校准说明） |
 | 平均 token | 2064.5 |
 
 四组对比（同一份数据、同一次运行）：
@@ -357,7 +380,7 @@ make eval-gate
 - 异常识别召回从 66.7% 提升到 100%，case 18/22 由“确定性补查 + 数据异常窗口覆盖最新日”共同修复
 - case 11 的渠道列缺失由“维度列缺失重试”修复
 
-明细见 [eval_report.md](eval_report.md)（历史中间过程报告已收敛删除，模板链路基线结论为 30/30）。
+明细见 [eval_report.md](eval_report.md)（历史中间过程报告已收敛删除；最近一轮为 2026-12-09，32/32）。
 
 评估集结构：
 
@@ -382,11 +405,37 @@ LANGFUSE_HOST=https://cloud.langfuse.com
 ## 安全设计
 
 1. **只读账号**：应用不使用 root，MySQL 权限层拒绝写操作。
-2. **AST 校验**：sqlglot 解析，拒绝非 SELECT、多语句、危险关键字、白名单外表。
-3. **敏感字段**：禁止查询 `embedding`、`eval_` 等字段/表。
-4. **字段校验**：执行前按表校验字段归属，能提前发现 `SELECT channel FROM ad_stat` 这类漏 JOIN；同时比对 `information_schema`。
-5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数。
+2. **AST 校验**：sqlglot 解析，拒绝非 SELECT、多语句、危险关键字、白名单外表。**表白名单 = 静态核心表（ad_plan/ad_creative/ad_stat/ad_metric_meta）∪ `imported_table` 登记的导入表（强制 `imp_` 前缀，60s 进程缓存）**；登记表不可达时回落静态集合（fail-closed）。
+3. **敏感字段**：禁止查询 `embedding`、`eval_` 等字段/表；导入 API 侧校验表名恒为 `imp_` 前缀，不可能创建/删除核心表。
+4. **字段校验**：执行前按表校验字段归属，能提前发现 `SELECT channel FROM ad_stat` 这类漏 JOIN；同时比对 `information_schema`（导入表建表后自动纳入）。
+5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数；导入限 10MB / 20 万行 / 64 列。
 6. **密钥隔离**：`.env` 与 `config/runtime_settings.json` 已加入 `.gitignore`。
+
+## 真实数据导入
+
+把投放后台（巨量引擎 / 磁力引擎 / 聚光）导出的报表直接变成可问数的表：
+
+```bash
+curl -X POST http://127.0.0.1:8000/data/import \
+  -H "X-Settings-Token: <token>" \
+  -F "file=@巨量周报.csv" -F "display_name=巨量引擎周报"
+```
+
+- 支持 CSV/TSV/Excel，≤10MB、≤20 万行；建表名恒为 `imp_` 前缀（如 `imp_week_report`）
+- **列名自动转写**：中文表头映射为语义英文列（日期→`stat_date`、消耗（元）→`cost`、有效线索→`leads`…），未命中的列退化 `colN` 并把原列名写进表文档，NL2SQL 仍能理解
+- 导入即注册：动态白名单放行 + 表文档注入 prompt（含时间列标注），**马上就能问**「巨量引擎周报里上周消耗最高的计划是哪个」
+- 界面入口：设置 → 数据源 → 导入真实数据；删除也在同一处（仅 `imp_` 表）
+
+导入表为普通 InnoDB 表，重启/多 worker 均可见（登记在数据库，不依赖内存）；时间解析基准仍是 `ad_stat` 的最大日期，问导入表时请带明确时间词或表内日期。
+
+## 数据库备份
+
+```bash
+make backup                # mysqldump -> reports/backups/ad_agent-时间戳.sql.gz，保留最近 10 份
+MYSQLDUMP_PATH=/path/to/mysqldump make backup   # mysqldump 不在 PATH 时指定
+```
+
+建议 cron 每日执行：`0 2 * * * cd /opt/ad-agent && make backup`。
 
 ## 目录结构
 

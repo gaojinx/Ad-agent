@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import {
@@ -10,24 +10,95 @@ import {
   EditPen,
   Picture,
   Promotion,
+  UserFilled,
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import AnswerCard from '@/components/chat/AnswerCard.vue'
+import ContextCarryCard from '@/components/chat/ContextCarryCard.vue'
 import QuestionComposer from '@/components/chat/QuestionComposer.vue'
 import { WELCOME_GROUPS } from '@/constants/examples'
+import type { AttachmentMeta, ChatReference, QuoteRef } from '@/api/types'
 import type { ChatMessage, QueuedItem } from '@/stores/chat'
 import { useChatStore } from '@/stores/chat'
+import { useHealthStore } from '@/stores/health'
+import { useTasksStore } from '@/stores/tasks'
 
 const store = useChatStore()
+const tasksStore = useTasksStore()
 const router = useRouter()
+const healthStore = useHealthStore()
+
+/** 当前模型窗口占用，用于任务上下文条上的轻量提示 */
+const contextWindowLabel = computed(() => {
+  const meta = store.activeContextMeta
+  if (!meta?.window) return ''
+  const pct = (meta.ratio || 0) * 100
+  return `上下文 ${pct < 1 ? '<1' : Math.round(pct)}%`
+})
+const contextWindowTip = computed(() => {
+  const meta = store.activeContextMeta
+  if (!meta) return ''
+  const windowK = Math.round((meta.window || 0) / 1000)
+  const usedK = Math.max(1, Math.round((meta.used_tokens || 0) / 1000))
+  const compactNote = meta.compressed ? ' · 本轮已自动压缩' : ''
+  return `模型 ${meta.model || '-'} · 约 ${usedK}K / ${windowK}K tokens · 接近预算时自动压缩旧轮次${compactNote}`
+})
 
 /* 外部填充输入框：欢迎页文件示例 / 编辑重发 */
 const prefill = ref<{ text: string; ts: number } | null>(null)
 const composerRef = ref<{ focus: () => void } | null>(null)
+const quoted = ref<QuoteRef | null>(null)
 
 function fillComposer(question: string): void {
   prefill.value = { text: question, ts: Date.now() }
+}
+
+/** 任务报告和普通回答共用同一套操作栏；重新生成时按任务 ID 重跑，而不是重发文本。 */
+async function retryAnswer(message: ChatMessage): Promise<void> {
+  if (!message.task) {
+    store.resend(message.id)
+    return
+  }
+  const taskId = message.task.id
+  let task = tasksStore.tasks.find((item) => item.id === taskId)
+  if (!task) {
+    await tasksStore.load()
+    task = tasksStore.tasks.find((item) => item.id === taskId)
+  }
+  if (!task) {
+    ElMessage.error('任务不存在或已删除')
+    return
+  }
+  message.status = 'pending'
+  message.ts = Date.now()
+  message.error = undefined
+  message.progress = undefined
+  message.requestId = undefined
+  message.text = ''
+  const result = await tasksStore.run(task)
+  store.completeTaskRun(result.task, result)
+}
+
+/** 输入框引用随问题提交：技能走显式字段，指标/数据表/任务作为上下文提示 */
+function onSubmit(
+  question: string,
+  attachments?: AttachmentMeta[],
+  references?: ChatReference[],
+): void {
+  const refs = [...(references ?? [])]
+  const task = store.activeTask
+  if (task && !refs.some((item) => item.type === 'task') && refs.length < 6) {
+    refs.push({
+      type: 'task',
+      label: `${task.code} ${task.name}`.slice(0, 32),
+      value: task.id,
+    })
+  }
+  const skill = refs.find((item) => item.type === 'skill')?.value
+  const quote = quoted.value ?? undefined
+  quoted.value = null
+  void store.ask(question, attachments, { skill, references: refs, quote })
 }
 
 /** 欢迎页示例点击：prefill 项只填入输入框，其余直接发送 */
@@ -65,6 +136,22 @@ async function copyQuestion(message: ChatMessage): Promise<void> {
   }
 }
 
+async function copyTaskCode(): Promise<void> {
+  const task = store.activeTask
+  if (!task) return
+  try {
+    await navigator.clipboard.writeText(task.code)
+    ElMessage.success(`任务标识 ${task.code} 已复制`)
+  } catch {
+    ElMessage.error('复制失败，请手动选择任务标识')
+  }
+}
+
+function quoteAnswer(payload: QuoteRef): void {
+  quoted.value = payload
+  composerRef.value?.focus()
+}
+
 /** 编辑重发：移除该组问答，问题回到输入框供修改后重新发送 */
 function editQuestion(message: ChatMessage): void {
   const text = message.text
@@ -90,10 +177,16 @@ function scheduleFromQuestion(message: ChatMessage): void {
 // 切换对话后聚焦输入框
 watch(
   () => store.activeConversationId,
-  () => composerRef.value?.focus(),
+  () => {
+    quoted.value = null
+    composerRef.value?.focus()
+  },
 )
 
 const scroller = ref<HTMLElement | null>(null)
+const composerWrap = ref<HTMLElement | null>(null)
+const composerH = ref(150)
+let composerObserver: ResizeObserver | null = null
 const atBottom = ref(true)
 
 function onScroll(): void {
@@ -128,6 +221,14 @@ watch(
   },
 )
 
+// 打字机渐进输出期间持续贴底，避免文字变长把最新内容顶出可视区
+watch(
+  () => store.messages.map((message) => `${message.status}:${message.revealLen ?? ''}`).join('|'),
+  () => {
+    if (atBottom.value) void nextTick(scrollToBottom)
+  },
+)
+
 // 切换对话后回到最新消息
 watch(
   () => store.activeConversationId,
@@ -139,6 +240,33 @@ watch(
 
 onMounted(() => {
   void store.loadExamples()
+  // 其他页面（看板异常等）跳转过来只填输入框，不自动发送
+  const pending = store.takePendingPrefill()
+  if (pending) fillComposer(pending)
+  // 悬浮输入框高度会随多行输入 / 排队卡片变化：实时同步给正文留白，避免内容被压住
+  if (composerWrap.value) {
+    composerObserver = new ResizeObserver((entries) => {
+      const height = Math.round(entries[0]?.borderBoxSize?.[0]?.blockSize ?? composerWrap.value?.offsetHeight ?? 0)
+      if (height > 0) composerH.value = height
+      // 留白随 CSS 变量更新后，再贴底，避免输入框长高时遮住最后一屏内容
+      if (atBottom.value) void nextTick(scrollToBottom)
+    })
+    composerObserver.observe(composerWrap.value)
+    composerH.value = composerWrap.value.offsetHeight
+  }
+})
+
+onBeforeUnmount(() => {
+  composerObserver?.disconnect()
+  composerObserver = null
+})
+
+// KeepAlive 缓存实例后，切回本页不再触发 onMounted：这里负责恢复滚动和跨页预填
+onActivated(() => {
+  const pending = store.takePendingPrefill()
+  if (pending) fillComposer(pending)
+  atBottom.value = true
+  void nextTick(scrollToBottom)
 })
 
 // 右侧面板搜索结果点击后，滚动到对应消息并闪烁提示
@@ -160,10 +288,55 @@ watch(
 </script>
 
 <template>
-  <div class="chat-view">
+  <div class="chat-view" :style="{ '--composer-h': `${composerH}px` }">
     <div ref="scroller" class="chat-scroll" @scroll="onScroll">
       <div class="chat-inner">
-        <section v-if="!store.hasMessages" class="welcome">
+        <div v-if="store.activeTask" class="chat-task-context">
+          <el-tooltip content="复制任务标识" placement="top" :show-after="150">
+            <button type="button" class="chat-task-code" @click="copyTaskCode">
+              {{ store.activeTask.code }}
+            </button>
+          </el-tooltip>
+          <span class="chat-task-name" :title="store.activeTask.name">
+            {{ store.activeTask.name }}
+          </span>
+          <span class="chat-task-hint">
+            已在任务上下文中，直接说「运行」「停用」或继续追问
+          </span>
+          <el-tooltip v-if="contextWindowLabel" :content="contextWindowTip" placement="top">
+            <span class="chat-task-window">{{ contextWindowLabel }}</span>
+          </el-tooltip>
+          <button type="button" class="chat-task-exit" @click="store.newTaskConversation()">
+            新建对话
+          </button>
+        </div>
+
+        <ContextCarryCard
+          v-if="store.activeContextCarry"
+          :summary="store.activeContextCarry.summary"
+          :count="store.activeContextCarry.count"
+          :from="store.activeContextCarry.from"
+          :model="store.activeContextCarry.model"
+          :compressed="store.activeContextCarry.compressed"
+        />
+        <p v-if="store.activeContextCarry && !store.hasMessages" class="context-carry-hint">
+          上下文已接手，直接输入下一个问题即可。
+        </p>
+
+        <el-alert
+          v-if="healthStore.loaded && !healthStore.llmReady"
+          class="mode-banner"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="当前为模板模式：未配置模型 API Key，只能回答有限的固定问法"
+        >
+          <el-button text type="primary" @click="router.push('/settings/model')">
+            去配置模型
+          </el-button>
+        </el-alert>
+
+        <section v-if="!store.hasMessages && !store.activeContextCarry" class="welcome">
           <div class="welcome-card">
             <div class="welcome-badge">NL2SQL · 安全执行</div>
             <h1>问一句话，拿到投放日报</h1>
@@ -206,6 +379,10 @@ watch(
         >
           <div v-if="message.role === 'user'" class="user-bubble-wrap">
             <div class="user-bubble">
+              <div v-if="message.quote" class="bubble-quote" :title="message.quote.text">
+                <span class="bubble-quote-label">引用</span>
+                <span class="bubble-quote-text">{{ message.quote.label }}</span>
+              </div>
               <span v-if="message.text" class="bubble-text">{{ message.text }}</span>
               <div v-if="message.attachments?.length" class="bubble-attach">
                 <span
@@ -223,7 +400,7 @@ watch(
                 </span>
               </div>
             </div>
-            <div class="bubble-actions">
+            <div v-if="!message.taskPrompt" class="bubble-actions">
               <el-tooltip content="复制问题" placement="top" :show-after="200" :hide-after="0">
                 <button type="button" aria-label="复制问题" @click="copyQuestion(message)">
                   <el-icon :size="13"><CopyDocument /></el-icon>
@@ -246,6 +423,9 @@ watch(
               </el-tooltip>
             </div>
           </div>
+          <div v-if="message.role === 'user'" class="user-avatar" aria-hidden="true">
+            <el-icon :size="17"><UserFilled /></el-icon>
+          </div>
           <template v-else>
             <div class="ai-avatar" aria-hidden="true">
               <svg viewBox="0 0 32 32" width="32" height="32" role="img">
@@ -257,8 +437,10 @@ watch(
             </div>
             <AnswerCard
               :message="message"
-              @retry="store.resend(message.id)"
+              @retry="retryAnswer(message)"
               @ask="store.ask"
+              @drill="fillComposer"
+              @quote="quoteAnswer"
               @stop="store.stop(message.id)"
             />
           </template>
@@ -266,11 +448,14 @@ watch(
       </div>
     </div>
 
-    <Transition name="fade-up">
-      <el-button v-if="!atBottom" class="back-latest" round @click="scrollToLatest">回到最新</el-button>
-    </Transition>
+    <div ref="composerWrap" class="composer-wrap">
+      <!-- 回到最新：跟随输入框顶部，不遮挡正文 -->
+      <Transition name="fade-up">
+        <el-button v-if="!atBottom" class="back-latest" round @click="scrollToLatest">
+          回到最新
+        </el-button>
+      </Transition>
 
-    <div class="composer-wrap">
       <!-- 排队中的问题：停留在输入框上方，可编辑 / 直接发送 / 删除 -->
       <TransitionGroup name="queue" tag="div" class="queue-list">
         <div v-for="item in store.queue" :key="item.id" class="queue-card">
@@ -314,14 +499,10 @@ watch(
         ref="composerRef"
         :loading="store.loading"
         :prefill="prefill"
-        @submit="store.ask"
+        :quote="quoted"
+        @remove-quote="quoted = null"
+        @submit="onSubmit"
       />
-      <p class="composer-tip">
-        <template v-if="store.queueCount > 0">
-          <span class="queue-tip">已排队 {{ store.queueCount }} 条，将依次自动发送 · </span>
-        </template>
-        Enter 发送 · Ctrl + Enter 换行
-      </p>
     </div>
   </div>
 </template>

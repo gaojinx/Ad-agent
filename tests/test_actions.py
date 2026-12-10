@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from app.core import nodes, scheduler
-from app.core.actions import detect_action, parse_schedule
+from app.core.actions import detect_action, parse_schedule, task_name
 
 
 def test_parse_schedule_daily_and_chinese_time():
@@ -31,6 +31,17 @@ def test_detect_task_cleans_question():
     assert action.question == "昨日投放日报"
 
 
+def test_create_task_question_and_name_do_not_keep_creation_leftover():
+    action = detect_action("帮我创建一个定时任务，每天早上10点生成一个笑话")
+    assert action is not None and action.type == "create_task"
+    assert action.question == "生成一个笑话"
+    assert task_name(action.question) == "笑话"
+
+    action = detect_action("每天10点生成一段文案")
+    assert action is not None and action.question == "生成一段文案"
+    assert task_name(action.question) == "文案"
+
+
 def test_detect_task_pronoun_falls_back_to_last_turn():
     action = detect_action("每天9点把这个发给我")
     assert action is not None and action.type == "create_task"
@@ -50,6 +61,55 @@ def test_detect_skill_and_quoted_question():
     assert action is not None and action.question == "上周各渠道消耗"
 
 
+def test_detect_task_commands_by_code_or_reference():
+    run = detect_action("运行 T-8F3A2C")
+    assert run is not None and run.type == "run_task"
+    assert run.task_code == "8F3A2C"
+
+    simple = detect_action("查看 #1")
+    assert simple is not None and simple.type == "view_task"
+    assert simple.task_code == "#1"
+
+    disable = detect_action("停用这个任务", task_id="8f3a2c123456")
+    assert disable is not None and disable.type == "disable_task"
+    assert disable.task_id == "8f3a2c123456"
+
+    view = detect_action("T-8F3A2C 下次几点跑")
+    assert view is not None and view.type == "view_task"
+
+    update = detect_action("改成每周五下午6点", task_id="8f3a2c123456")
+    assert update is not None and update.type == "update_task"
+    assert update.frequency == "weekly" and update.weekday == 4 and update.time == "18:00"
+
+
+def test_task_code_does_not_hijack_data_question():
+    assert detect_action("昨天各渠道消耗") is None
+    assert detect_action("每天各渠道的消耗") is None
+    assert detect_action("这个任务上周各渠道消耗", task_id="8f3a2c123456") is None
+    assert detect_action("这个任务", task_id="8f3a2c123456").type == "view_task"
+
+
+def test_task_action_disable_and_view(monkeypatch, tmp_path):
+    monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
+    task = scheduler.upsert_task({"name": "日报", "question": "生成昨日投放日报"})
+    code = scheduler.task_code(task)
+    assert code == "#1"
+
+    disabled = nodes.action_node(
+        {"action_type": "disable_task", "action_task_id": task["id"], "trace": []}
+    )
+    assert "已停用" in disabled["report"]
+    assert scheduler.get_task(task["id"])["enabled"] is False
+
+    viewed = nodes.action_node(
+        {"action_type": "view_task", "action_task_code": code, "trace": []}
+    )
+    assert code in viewed["report"]
+    assert "停用" in viewed["report"]
+    assert scheduler.find_task_by_code(code.lower())["id"] == task["id"]
+
+
+
 def test_action_creates_task(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
     result = nodes.action_node(
@@ -66,7 +126,27 @@ def test_action_creates_task(monkeypatch, tmp_path):
     assert "已创建定时任务" in result["report"]
     tasks = scheduler.load_tasks()
     assert tasks[0]["question"] == "昨日投放日报"
+    assert tasks[0]["name"] == "昨日投放日报"
     assert tasks[0]["time"] == "09:00"
+
+
+def test_action_creates_content_task_with_clean_name(monkeypatch, tmp_path):
+    monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
+    result = nodes.action_node(
+        {
+            "question": "帮我创建一个定时任务，每天早上10点生成一个笑话",
+            "action_type": "create_task",
+            "action_question": "生成一个笑话",
+            "action_frequency": "daily",
+            "action_time": "10:00",
+            "action_weekday": 0,
+            "trace": [],
+        }
+    )
+    assert "已创建定时任务「笑话」" in result["report"]
+    tasks = scheduler.load_tasks()
+    assert tasks[0]["name"] == "笑话"
+    assert tasks[0]["question"] == "生成一个笑话"
 
 
 def test_action_creates_skill_confirmation(monkeypatch):

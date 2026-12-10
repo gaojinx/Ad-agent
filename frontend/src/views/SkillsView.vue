@@ -40,16 +40,18 @@ onMounted(() => {
 <template>
   <div class="settings-view" v-loading="store.loading">
     <div class="settings-inner wide">
-      <header class="settings-head">
-        <div>
+      <header class="page-head">
+        <div class="page-title">
           <h1>技能</h1>
           <p>
             共 {{ store.skills.length }} 个技能，启用 {{ store.activeCount }} 个；停用后保留定义但不参与关键词路由。
           </p>
         </div>
-        <el-button type="primary" :icon="Refresh" :loading="store.reloading" @click="store.reload">
-          重新加载
-        </el-button>
+        <div class="page-actions">
+          <el-button type="primary" :icon="Refresh" :loading="store.reloading" @click="store.reload">
+            重新加载
+          </el-button>
+        </div>
       </header>
 
       <div class="list-toolbar">
@@ -80,7 +82,12 @@ onMounted(() => {
 
           <div v-for="skill in filteredSkills" :key="skill.name" class="list-row skill-row">
             <div class="list-cell">
-              <div class="list-cell-strong" :title="skill.title">{{ skill.title }}</div>
+              <div class="list-cell-strong" :title="skill.title">
+                {{ skill.title }}
+                <el-tag v-if="skill.auto" size="small" effect="plain" round class="skill-auto-tag">
+                  自动学习
+                </el-tag>
+              </div>
               <div class="list-cell-sub">{{ skill.name }} · {{ skill.source }}</div>
             </div>
 
@@ -94,8 +101,7 @@ onMounted(() => {
 
             <div class="list-cell">
               <span class="state-badge" :class="{ off: !skill.enabled }">
-                <span>{{ skill.enabled ? '启' : '停' }}</span>
-                <span>用</span>
+                {{ skill.enabled ? '启用' : '停用' }}
               </span>
             </div>
 
@@ -121,17 +127,34 @@ onMounted(() => {
           </div>
 
           <p v-if="!filteredSkills.length" class="list-empty">
-            {{ store.skills.length ? '没有匹配的技能，试试调整搜索或筛选' : '暂无技能，可在 app/skills/library 下新增 SKILL.md 后重新加载。' }}
+            {{
+              store.skills.length
+                ? '没有匹配的技能，试试调整搜索或筛选'
+                : '暂无技能。配置模型并多问几轮后，Agent 会自动把常见分析沉淀为技能；也可在回收站恢复误删的技能。'
+            }}
           </p>
         </div>
       </div>
     </div>
 
-    <el-dialog v-model="detailVisible" :title="detail?.title" width="640px">
+    <el-dialog
+      v-model="detailVisible"
+      :title="detail?.title"
+      width="640px"
+      append-to-body
+      destroy-on-close
+      class="skill-detail-dialog"
+    >
       <div v-if="detail" class="skill-detail">
-        <p class="skill-desc">{{ detail.description }}</p>
+        <p class="skill-desc" :title="detail.description">{{ detail.description }}</p>
         <div class="skill-keywords">
-          <el-tag v-for="word in detail.keywords" :key="word" size="small" effect="plain" round>
+          <el-tag
+            v-for="word in detail.keywords"
+            :key="`${detail.name}-${word}`"
+            size="small"
+            effect="plain"
+            round
+          >
             {{ word }}
           </el-tag>
         </div>

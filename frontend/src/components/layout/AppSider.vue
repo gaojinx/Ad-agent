@@ -1,22 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   AlarmClock,
   ChatDotRound,
   DataAnalysis,
   Delete,
+  Document,
   DocumentChecked,
+  EditPen,
   Expand,
   Fold,
   MagicStick,
   Plus,
   Search,
   Setting,
+  Star,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 
+import { getPendingKnowledge } from '@/api'
 import { useChatStore } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import { useTasksStore } from '@/stores/tasks'
@@ -30,13 +34,36 @@ const chatStore = useChatStore()
 const tasksStore = useTasksStore()
 const skillsStore = useSkillsStore()
 const active = computed(() => route.path)
+const pendingKnowledgeCount = ref(0)
+/** 刚点开的会话：短暂上浮（阴影/轻微放大），配合排序位移动画 */
+const liftingId = ref('')
+let liftTimer: number | undefined
+
+onBeforeUnmount(() => {
+  if (liftTimer) window.clearTimeout(liftTimer)
+  window.removeEventListener('knowledge-pending-changed', refreshPendingKnowledge)
+})
 const trashCount = computed(
   () => chatStore.trashCount + tasksStore.trashCount + skillsStore.trashCount,
 )
 
+function refreshPendingKnowledge(): void {
+  void getPendingKnowledge()
+    .then((result) => {
+      pendingKnowledgeCount.value = result.items.length
+    })
+    .catch(() => {
+      // 知识库接口不可用时不影响导航
+    })
+}
+
 onMounted(() => {
   void tasksStore.loadTrash()
+  // 任务列表带回最近运行追踪码，用于补齐历史任务对话
+  void tasksStore.load().then(() => chatStore.syncTaskTraces(tasksStore.tasks))
   void skillsStore.loadTrash()
+  refreshPendingKnowledge()
+  window.addEventListener('knowledge-pending-changed', refreshPendingKnowledge)
 })
 
 /** 批量管理态：显示搜索框、复选框与批量删除栏 */
@@ -95,13 +122,85 @@ function toggleAll(): void {
 }
 
 function openConversation(id: string): void {
+  const beforeTop = new Map<string, number>()
+  document.querySelectorAll<HTMLElement>('.sider-conv-item').forEach((el) => {
+    if (el.dataset.convId) beforeTop.set(el.dataset.convId, el.getBoundingClientRect().top)
+  })
   chatStore.openConversation(id)
+  liftingId.value = id
+  if (liftTimer) window.clearTimeout(liftTimer)
+  liftTimer = window.setTimeout(() => {
+    liftingId.value = ''
+  }, 500)
   if (route.path !== '/chat') void router.push('/chat')
+
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  // FLIP：点击项快速上浮（先快后慢），其余被挤开的会话同步下滑
+  void nextTick(() => {
+    document.querySelectorAll<HTMLElement>('.sider-conv-item').forEach((el) => {
+      const convId = el.dataset.convId
+      if (!convId) return
+      const oldTop = beforeTop.get(convId)
+      if (oldTop === undefined) return
+      const delta = oldTop - el.getBoundingClientRect().top
+      if (Math.abs(delta) < 1) return
+      const isSource = convId === id
+      el.animate(
+        [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
+        {
+          duration: isSource ? 440 : 320,
+          easing: isSource ? 'cubic-bezier(0.16, 1, 0.3, 1)' : 'cubic-bezier(0.22, 1, 0.36, 1)',
+          fill: 'none',
+        },
+      )
+    })
+  })
 }
 
 function newConversation(): void {
+  const beforeId = chatStore.activeConversationId
   chatStore.newConversation()
+  // 已有空白会话时 store 会早退，此时给一次明确提示，避免“点了没反应”
+  if (chatStore.activeConversationId === beforeId) {
+    ElMessage({ message: '当前已是新对话，直接输入即可', type: 'info', duration: 1600 })
+  }
   if (route.path !== '/chat') void router.push('/chat')
+  // 路由切换后把焦点交给输入框
+  window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus(), 80)
+}
+
+/** 悬停即预取目标页 chunk，点击时无需等待网络，也不在后台空转解析大依赖 */
+const PREFETCH_VIEWS: Record<string, () => Promise<unknown>> = {
+  '/dashboard': () => import('@/views/DashboardView.vue'),
+  '/eval': () => import('@/views/EvalView.vue'),
+  '/tasks': () => import('@/views/TasksView.vue'),
+  '/skills': () => import('@/views/SkillsView.vue'),
+  '/knowledge': () => import('@/views/KnowledgeView.vue'),
+  '/trash': () => import('@/views/TrashView.vue'),
+  '/settings/model': () => import('@/views/SettingsView.vue'),
+  '/settings/datasource': () => import('@/views/DataSourceView.vue'),
+  '/settings/appearance': () => import('@/views/AppearanceView.vue'),
+  '/settings/data': () => import('@/views/DataView.vue'),
+}
+
+function prefetchView(path: string): void {
+  void PREFETCH_VIEWS[path]?.()
+}
+
+async function renameOne(id: string): Promise<void> {
+  const conv = chatStore.conversations.find((item) => item.id === id)
+  if (!conv) return
+  try {
+    const { value } = await ElMessageBox.prompt('修改对话名称', '重命名对话', {
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+      inputValue: conv.title,
+      inputValidator: (input: string) => Boolean(input.trim()) || '名称不能为空',
+    })
+    if (chatStore.renameConversation(id, value)) ElMessage.success('已重命名')
+  } catch {
+    /* 用户取消 */
+  }
 }
 
 async function deleteOne(id: string): Promise<void> {
@@ -170,32 +269,56 @@ async function deleteSelected(): Promise<void> {
       <el-icon><Expand /></el-icon>
     </el-button>
 
-    <el-menu :default-active="active" :collapse="collapsed" router class="sider-menu">
-      <el-menu-item index="/chat">
+    <el-menu
+      :default-active="active"
+      :collapse="collapsed"
+      :collapse-transition="false"
+      router
+      class="sider-menu sider-main-menu"
+    >
+      <el-menu-item index="/chat" @mouseenter="prefetchView('/chat')">
         <el-icon><ChatDotRound /></el-icon>
-        <template #title>智能问数</template>
+        <template #title>
+          <span class="menu-title">智能问数</span>
+          <button
+            type="button"
+            class="menu-new-btn"
+            title="新对话"
+            aria-label="新对话"
+            @click.stop.prevent="newConversation"
+          >
+            <el-icon :size="12"><Plus /></el-icon>
+          </button>
+        </template>
       </el-menu-item>
-      <el-menu-item index="/dashboard">
+      <el-menu-item index="/dashboard" @mouseenter="prefetchView('/dashboard')">
         <el-icon><DataAnalysis /></el-icon>
         <template #title>
           <span class="menu-title">数据看板</span>
         </template>
       </el-menu-item>
-      <el-menu-item index="/eval">
+      <el-menu-item index="/eval" @mouseenter="prefetchView('/eval')">
         <el-icon><DocumentChecked /></el-icon>
         <template #title>
           <span class="menu-title">评估报告</span>
         </template>
       </el-menu-item>
-      <el-menu-item index="/tasks">
+      <el-menu-item index="/tasks" @mouseenter="prefetchView('/tasks')">
         <el-icon><AlarmClock /></el-icon>
         <template #title>定时任务</template>
       </el-menu-item>
-      <el-menu-item index="/skills">
+      <el-menu-item index="/skills" @mouseenter="prefetchView('/skills')">
         <el-icon><MagicStick /></el-icon>
         <template #title>技能</template>
       </el-menu-item>
-      <el-menu-item index="/trash">
+      <el-menu-item index="/knowledge" @mouseenter="prefetchView('/knowledge')">
+        <el-icon><Document /></el-icon>
+        <template #title>
+          <span class="menu-title">知识库</span>
+          <span v-if="pendingKnowledgeCount" class="menu-badge">{{ pendingKnowledgeCount }}</span>
+        </template>
+      </el-menu-item>
+      <el-menu-item index="/trash" @mouseenter="prefetchView('/trash')">
         <el-icon><Delete /></el-icon>
         <template #title>
           <span class="menu-title">回收站</span>
@@ -204,19 +327,10 @@ async function deleteSelected(): Promise<void> {
       </el-menu-item>
     </el-menu>
 
-    <!-- 对话列表：一个对话一条入口，支持搜索与批量删除 -->
-    <div v-if="!collapsed" class="sider-history">
+    <!-- 对话列表：一个对话一条入口，支持搜索与批量删除；折叠时淡出但不销毁 DOM -->
+    <div class="sider-history" :class="{ 'is-hidden': collapsed }" :inert="collapsed">
       <div class="sider-history-head">
         <p class="sider-history-title">对话</p>
-        <el-button
-          text
-          size="small"
-          class="sider-new-btn"
-          :icon="Plus"
-          title="新对话"
-          aria-label="新对话"
-          @click="newConversation"
-        />
         <el-input
           v-model="keyword"
           size="small"
@@ -237,8 +351,9 @@ async function deleteSelected(): Promise<void> {
         <li
           v-for="conv in filteredConversations"
           :key="conv.id"
+          :data-conv-id="conv.id"
           class="sider-conv-item"
-          :class="{ active: conv.id === chatStore.activeConversationId, managing }"
+          :class="{ active: conv.id === chatStore.activeConversationId, managing, lifting: conv.id === liftingId }"
         >
           <el-checkbox
             v-if="managing"
@@ -252,19 +367,47 @@ async function deleteSelected(): Promise<void> {
             class="sider-conv-main"
             @click="managing ? toggleSelect(conv.id) : openConversation(conv.id)"
           >
-            <span class="sider-conv-title" :title="conv.title">{{ conv.title }}</span>
+            <span class="sider-conv-title" :title="conv.title">
+              <el-icon v-if="conv.pinned" :size="11" class="sider-conv-star">
+                <Star />
+              </el-icon>
+              <el-icon v-else-if="conv.taskId" :size="11" class="sider-conv-task">
+                <AlarmClock />
+              </el-icon>
+              {{ conv.title }}
+            </span>
             <span class="sider-conv-time">{{ relativeTime(conv.updatedAt) }}</span>
           </button>
-          <el-button
-            v-if="!managing"
-            text
-            size="small"
-            class="sider-conv-delete"
-            title="删除对话"
-            @click.stop="deleteOne(conv.id)"
-          >
-            <el-icon :size="13"><Delete /></el-icon>
-          </el-button>
+          <div v-if="!managing" class="sider-conv-actions">
+            <el-button
+              text
+              size="small"
+              class="sider-conv-pin"
+              :class="{ pinned: conv.pinned }"
+              :title="conv.pinned ? '取消置顶' : '置顶'"
+              @click.stop="chatStore.togglePinned(conv.id)"
+            >
+              <el-icon :size="13"><Star /></el-icon>
+            </el-button>
+            <el-button
+              text
+              size="small"
+              class="sider-conv-rename"
+              title="重命名"
+              @click.stop="renameOne(conv.id)"
+            >
+              <el-icon :size="13"><EditPen /></el-icon>
+            </el-button>
+            <el-button
+              text
+              size="small"
+              class="sider-conv-delete"
+              title="删除对话"
+              @click.stop="deleteOne(conv.id)"
+            >
+              <el-icon :size="13"><Delete /></el-icon>
+            </el-button>
+          </div>
         </li>
       </ul>
       <p v-else class="sider-conv-empty">{{ keyword ? '没有匹配的对话' : '暂无对话' }}</p>
@@ -284,17 +427,24 @@ async function deleteSelected(): Promise<void> {
     </div>
 
     <!-- 设置（置底，点击展开二级菜单） -->
-    <el-menu :default-active="active" :collapse="collapsed" router class="sider-menu sider-settings">
+    <el-menu
+      :default-active="active"
+      :collapse="collapsed"
+      :collapse-transition="false"
+      router
+      class="sider-menu sider-settings"
+    >
       <el-sub-menu index="settings-group">
         <template #title>
           <el-icon><Setting /></el-icon>
           <span>设置</span>
         </template>
-        <el-menu-item index="/settings/model">AI 模型</el-menu-item>
-        <el-menu-item index="/settings/datasource">数据源</el-menu-item>
-        <el-menu-item index="/settings/appearance">外观设置</el-menu-item>
-        <el-menu-item index="/settings/data">数据管理</el-menu-item>
+        <el-menu-item index="/settings/model" @mouseenter="prefetchView('/settings/model')">AI 模型</el-menu-item>
+        <el-menu-item index="/settings/datasource" @mouseenter="prefetchView('/settings/datasource')">数据源</el-menu-item>
+        <el-menu-item index="/settings/appearance" @mouseenter="prefetchView('/settings/appearance')">外观设置</el-menu-item>
+        <el-menu-item index="/settings/data" @mouseenter="prefetchView('/settings/data')">数据管理</el-menu-item>
       </el-sub-menu>
     </el-menu>
   </aside>
 </template>
+

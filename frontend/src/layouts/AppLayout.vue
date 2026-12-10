@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { useRoute } from 'vue-router'
 
@@ -9,7 +9,25 @@ import AppHeader from '@/components/layout/AppHeader.vue'
 import AppSider from '@/components/layout/AppSider.vue'
 import ConversationPanel from '@/components/layout/ConversationPanel.vue'
 
-const collapsed = ref(false)
+/** 侧栏折叠状态持久化，刷新后保持 */
+const COLLAPSE_KEY = 'ad-agent:sider-collapsed'
+
+function loadCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(COLLAPSE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+const collapsed = ref(loadCollapsed())
+watch(collapsed, (value) => {
+  try {
+    window.localStorage.setItem(COLLAPSE_KEY, value ? '1' : '0')
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+})
 const panelCollapsed = ref(true)
 const focusSection = ref<'search' | 'files' | 'summary' | null>(null)
 const route = useRoute()
@@ -85,11 +103,18 @@ function onCapsulePointerUp(): void {
       <AppHeader />
       <div ref="bodyEl" class="app-body">
         <main class="app-main">
-          <RouterView v-slot="{ Component }">
-            <Transition name="page" mode="out-in">
-              <component :is="Component" />
-            </Transition>
-          </RouterView>
+          <div class="page-stage">
+            <RouterView v-slot="{ Component, route: currentRoute }">
+              <Transition name="page-fade">
+                <!-- 智能问数页缓存实例：历史消息的 AG Grid / Markdown 解析
+                     只在首次挂载执行，切换页面回来瞬时恢复，不再整页重建。
+                     实测（10 组历史消息，dev）：切回 732ms -> 90ms -->
+                <KeepAlive :include="['ChatView']">
+                  <component :is="Component" :key="currentRoute.path" />
+                </KeepAlive>
+              </Transition>
+            </RouterView>
+          </div>
         </main>
         <aside v-if="showPanel" class="app-panel" :class="{ collapsed: panelCollapsed }">
           <ConversationPanel

@@ -11,6 +11,8 @@ export default defineConfig({
     },
   },
   server: {
+    // 固定 IPv4：否则 localhost 会解析到 ::1，浏览器走 127.0.0.1 时连不上
+    host: '127.0.0.1',
     port: 5173,
     proxy: {
       '/api': {

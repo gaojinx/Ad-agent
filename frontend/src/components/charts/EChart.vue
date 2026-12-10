@@ -17,9 +17,13 @@ echarts.use([
   CanvasRenderer,
 ])
 
-const props = withDefaults(defineProps<{ option: EChartsCoreOption; height?: string }>(), {
-  height: '280px',
-})
+const props = withDefaults(
+  defineProps<{ option: EChartsCoreOption; height?: string; mergeOnUpdate?: boolean }>(),
+  {
+    height: '280px',
+    mergeOnUpdate: false,
+  },
+)
 
 const container = ref<HTMLElement | null>(null)
 let chart: echarts.ECharts | null = null
@@ -31,9 +35,9 @@ onMounted(() => {
   chart = echarts.init(container.value)
   chart.setOption(props.option)
   observer = new ResizeObserver(() => {
-    // 防抖后再 resize，避免在 ResizeObserver 回调内同步改布局触发循环
+    // 防抖后再 resize；关闭动画，避免侧栏折叠后图表重绘再拖一帧
     window.clearTimeout(resizeTimer)
-    resizeTimer = window.setTimeout(() => chart?.resize(), 120)
+    resizeTimer = window.setTimeout(() => chart?.resize({ animation: { duration: 0 } }), 120)
   })
   observer.observe(container.value)
 })
@@ -41,6 +45,11 @@ onMounted(() => {
 watch(
   () => props.option,
   (option) => {
+    // merge 更新复用已有组件与坐标系，避免整图重建导致切换区间时明显卡顿
+    if (props.mergeOnUpdate) {
+      chart?.setOption(option, { notMerge: false, replaceMerge: ['series'] })
+      return
+    }
     chart?.setOption(option, true)
   },
   { deep: true },

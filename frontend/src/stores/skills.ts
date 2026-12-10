@@ -14,6 +14,43 @@ import {
   updateSkill,
 } from '@/api'
 import type { SkillItem, TrashedSkill } from '@/api/types'
+import { useChatStore } from '@/stores/chat'
+
+/** 已知自动技能名单：新出现的推送到通知中心；首次访问只记录不打扰 */
+const KNOWN_AUTO_SKILLS_KEY = 'ad-agent:known-auto-skills'
+
+function notifyAutoLearned(items: SkillItem[]): void {
+  const autoItems = items.filter((item) => item.auto)
+  if (!autoItems.length) return
+  let known: string[] | null = null
+  try {
+    const raw = window.localStorage.getItem(KNOWN_AUTO_SKILLS_KEY)
+    known = raw ? (JSON.parse(raw) as string[]) : null
+  } catch {
+    known = null
+  }
+  if (known) {
+    const fresh = autoItems.filter((item) => !known!.includes(item.name))
+    if (fresh.length) {
+      const chatStore = useChatStore()
+      for (const skill of fresh.slice(0, 3)) {
+        chatStore.pushNotice(
+          'skill',
+          `自动学习了新技能「${skill.title}」`,
+          skill.description || '来自近期对话的沉淀，可在技能页查看或停用',
+        )
+      }
+    }
+  }
+  try {
+    window.localStorage.setItem(
+      KNOWN_AUTO_SKILLS_KEY,
+      JSON.stringify(autoItems.map((item) => item.name)),
+    )
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
 
 /** 技能注册表与技能回收站，供技能页、回收站与侧边栏共用 */
 export const useSkillsStore = defineStore('skills', () => {
@@ -25,6 +62,7 @@ export const useSkillsStore = defineStore('skills', () => {
   const trash = ref<TrashedSkill[]>([])
   const trashLoading = ref(false)
   const trashLoaded = ref(false)
+  const trashBusy = ref('')
 
   const activeCount = computed(() => skills.value.filter((item) => item.enabled).length)
   const trashCount = computed(() => trash.value.length)
@@ -33,8 +71,10 @@ export const useSkillsStore = defineStore('skills', () => {
     if (loaded.value && !force) return
     loading.value = true
     try {
-      skills.value = (await getSkills()).items
+      const items = (await getSkills()).items
+      skills.value = items
       loaded.value = true
+      notifyAutoLearned(items)
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '技能加载失败')
     } finally {
@@ -45,7 +85,9 @@ export const useSkillsStore = defineStore('skills', () => {
   async function reload(): Promise<void> {
     reloading.value = true
     try {
-      skills.value = (await reloadSkills()).items
+      const items = (await reloadSkills()).items
+      skills.value = items
+      notifyAutoLearned(items)
       ElMessage.success('技能注册表已重新加载')
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '重新加载失败')
@@ -99,6 +141,8 @@ export const useSkillsStore = defineStore('skills', () => {
   }
 
   async function restoreFromTrash(skill: TrashedSkill): Promise<void> {
+    if (trashBusy.value) return
+    trashBusy.value = skill.name
     try {
       const restored = await restoreSkill(skill.name)
       trash.value = trash.value.filter((item) => item.name !== skill.name)
@@ -106,10 +150,13 @@ export const useSkillsStore = defineStore('skills', () => {
       ElMessage.success(`已恢复技能「${skill.title}」`)
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '恢复技能失败')
+    } finally {
+      trashBusy.value = ''
     }
   }
 
   async function purgeFromTrash(skill: TrashedSkill): Promise<void> {
+    if (trashBusy.value) return
     try {
       await ElMessageBox.confirm(
         `彻底删除技能「${skill.title}」？删除后不可恢复。`,
@@ -119,32 +166,45 @@ export const useSkillsStore = defineStore('skills', () => {
     } catch {
       return
     }
+    trashBusy.value = skill.name
     try {
       await purgeSkill(skill.name)
       trash.value = trash.value.filter((item) => item.name !== skill.name)
       ElMessage.success('已彻底删除')
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '彻底删除失败')
+    } finally {
+      trashBusy.value = ''
     }
   }
 
-  async function emptyTrash(): Promise<void> {
-    if (!trash.value.length) return
-    try {
-      await ElMessageBox.confirm(
-        `清空技能回收站中的 ${trash.value.length} 个技能？清空后不可恢复。`,
-        '清空技能回收站',
-        { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
-      return
+  async function emptyTrash(
+    options: { confirm?: boolean; silent?: boolean } = {},
+  ): Promise<number> {
+    const { confirm = true, silent = false } = options
+    if (!trash.value.length || trashBusy.value) return 0
+    if (confirm) {
+      try {
+        await ElMessageBox.confirm(
+          `清空技能回收站中的 ${trash.value.length} 个技能？清空后不可恢复。`,
+          '清空技能回收站',
+          { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        return 0
+      }
     }
+    trashBusy.value = '__all__'
     try {
       const count = await emptySkillTrash()
       trash.value = []
-      ElMessage.success(`已清空 ${count} 个技能`)
+      if (!silent) ElMessage.success(`已清空 ${count} 个技能`)
+      return count
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '清空技能回收站失败')
+      return 0
+    } finally {
+      trashBusy.value = ''
     }
   }
 
@@ -156,6 +216,7 @@ export const useSkillsStore = defineStore('skills', () => {
     loaded,
     trash,
     trashLoading,
+    trashBusy,
     trashCount,
     activeCount,
     load,

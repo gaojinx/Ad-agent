@@ -17,6 +17,19 @@ _CN_DIGITS = {
 _NUM_PATTERN = r"(\d+|[一二两三四五六七八九十]+)"
 _MONTH_NUM = r"(\d{1,2}|[一二三四五六七八九十]{1,3})"
 
+# 问“今天几号 / 现在几点”这类日历问题，不是投放取数，也不能被多轮追问改写。
+_CALENDAR_QUESTION = re.compile(
+    r"^(?:请问|问一下)?(?:今天|今日|现在|当前|此刻)?(?:是)?(?:的)?"
+    r"(?:几号|几月几[日号]?|多少号|星期几|礼拜几|周几|几点(?:钟)?|几时|"
+    r"什么日期|什么时间|多少点|日期|时间)"
+    r"[了呀啊呢钟?？。！!\s]*$"
+)
+
+
+def is_calendar_question(text: str) -> bool:
+    """是否在问日期 / 星期 / 当前时间等日历信息。"""
+    return _CALENDAR_QUESTION.fullmatch((text or "").strip()) is not None
+
 
 def _to_int(value: str) -> int | None:
     if value.isdigit():
@@ -199,6 +212,47 @@ def find_time_expression(text: str) -> str | None:
 def resolve_date_range(question: str, base_date: date | None = None) -> tuple[date, date]:
     start, end, _ = resolve_date_range_detail(question, base_date)
     return start, end
+
+
+def find_reversed_date_range(
+    question: str, base_date: date | None = None
+) -> tuple[date, date] | None:
+    """找出写反的起止日期，如「12/8到10/7」。
+
+    只处理问句里恰好两个日期、且第一个晚于第二个的情况。返回值保留
+    用户原始顺序（first, second），调用方可用 sorted 得到实际查询区间。
+    """
+    text = question or ""
+    base = base_date or date.today()
+
+    absolute = re.findall(
+        r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})", text
+    )
+    if len(absolute) == 2:
+        try:
+            first = date(int(absolute[0][0]), int(absolute[0][1]), int(absolute[0][2]))
+            second = date(int(absolute[1][0]), int(absolute[1][1]), int(absolute[1][2]))
+        except ValueError:
+            return None
+        return (first, second) if first > second else None
+
+    day_matches = re.findall(
+        r"(?<!\d)(\d{1,2})\s*[/\-月]\s*(\d{1,2})\s*[日号]?(?!\d)", text
+    )
+    if len(day_matches) != 2:
+        return None
+
+    parsed: list[date] = []
+    for month_text, day_text in day_matches:
+        month, day = int(month_text), int(day_text)
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            return None
+        year = base.year if month <= base.month else base.year - 1
+        try:
+            parsed.append(date(year, month, day))
+        except ValueError:
+            return None
+    return (parsed[0], parsed[1]) if parsed[0] > parsed[1] else None
 
 
 def to_sql_filter(start: date, end: date, alias: str = "s") -> str:

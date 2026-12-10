@@ -57,7 +57,9 @@ def check(date_end: str | None = None, *, force: bool = False) -> dict[str, Any]
     max_lag = max(int(get_settings().data_max_lag_days), 0)
     messages: list[str] = []
 
-    if lag_days > max_lag:
+    # 达到阈值即提示（含等于）：滞后恰为 DATA_MAX_LAG_DAYS 天时，“前天/昨天”这类
+    # 数据锚定的相对时间已和自然日错位 1~2 天，静默回答会误导（追踪码 ebcf8e96）
+    if lag_days and lag_days >= max_lag:
         messages.append(
             f"数据只更新到 {latest.isoformat()}，已滞后 {lag_days} 天，结论可能不代表最新投放情况。"
         )

@@ -11,7 +11,11 @@ const props = defineProps<{ markdown: string }>()
 marked.setOptions({ gfm: true, breaks: true })
 
 const html = computed(() => {
-  const markdown = translateMarkdownTables(props.markdown)
+  // 数字区间用全角波浪线，避免被 Markdown 当成删除线吃到数字
+  const markdown = translateMarkdownTables(props.markdown).replace(
+    /(\d)\s*~\s*(\d)/g,
+    '$1～$2',
+  )
   return DOMPurify.sanitize(marked.parse(markdown, { async: false }) as string)
 })
 </script>
