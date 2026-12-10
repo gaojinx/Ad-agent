@@ -1,4 +1,4 @@
-.PHONY: help install init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push
+.PHONY: help install init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push backup
 
 help:
 	@echo "make install  安装依赖"
@@ -14,6 +14,7 @@ help:
 	@echo "make eval-gate 用最近一次指标做发布门禁"
 	@echo "make daily    生成当日投放日报到 reports/"
 	@echo "make daily-push 生成日报并推送企业微信"
+	@echo "make backup   备份数据库到 reports/backups（保留最近 10 份）"
 
 install:
 	python -m pip install -r requirements.txt
@@ -60,6 +61,9 @@ test:
 
 lint:
 	ruff check .
+
+backup:
+	python scripts/backup_db.py
 
 daily:
 	python scripts/daily_report.py
