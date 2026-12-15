@@ -258,7 +258,7 @@ onMounted(load)
       </el-table>
 
       <p class="users-tip">
-        共 {{ items.length }} 个账号，其中启用状态的管理员 {{ adminCount }} 个。
+        共 {{ items.length }} 个账号 · 管理员 {{ adminCount }} 个
       </p>
     </div>
 

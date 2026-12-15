@@ -220,7 +220,7 @@ function exportCurrent(): void {
       </ul>
       <p v-else class="panel-empty">本轮对话暂无附件</p>
       <p v-if="hitPersistLimit" class="panel-limit">
-        本地仅保留最近 {{ PERSIST_LIMIT }} 条消息；更早内容可在「设置 → 数据管理」从服务端恢复。
+        仅保留最近 {{ PERSIST_LIMIT }} 条，更早可在「数据管理」恢复。
       </p>
     </section>
 

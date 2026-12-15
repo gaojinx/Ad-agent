@@ -809,7 +809,11 @@ function normalizeTask(raw: RawObject): ScheduledTask {
     last_report: String(raw.last_report ?? ''),
     last_latency_ms: Number(raw.last_latency_ms ?? 0),
     last_execution: String(raw.last_execution ?? '') as ScheduledTask['last_execution'],
-    execution_mode: raw.execution_mode === 'script' ? 'script' : 'smart',
+    execution_mode: (['script', 'sync', 'demo'] as const).includes(
+      raw.execution_mode as 'script' | 'sync' | 'demo',
+    )
+      ? (raw.execution_mode as 'script' | 'sync' | 'demo')
+      : 'smart',
     script: rawScript
       ? {
           version: Number(rawScript.version ?? 2),
@@ -1030,6 +1034,23 @@ export async function importData(
       type: String(col.type ?? ''),
       original: String(col.original ?? ''),
     })),
+  }
+}
+
+/** 立即重建模拟投放数据（仅 ad_* 核心表；imp_* 导入表不受影响） */
+export async function generateDemoData(append = false): Promise<DemoDataResult> {
+  const form = new FormData()
+  if (append) form.append('append', 'true')
+  const { data } = await http.post<RawObject>('/demo-data/generate', form, {
+    timeout: 120_000,
+  })
+  return {
+    plans: Number(data.plans ?? 0),
+    creatives: Number(data.creatives ?? 0),
+    stats: Number(data.stats ?? 0),
+    date_start: String(data.date_start ?? ''),
+    date_end: String(data.date_end ?? ''),
+    anomalies: String(data.anomalies ?? ''),
   }
 }
 

@@ -147,12 +147,10 @@ const filteredEntries = computed(() => {
 })
 
 const emptyText = computed(() => {
-  if (keyword.value.trim()) return '没有匹配的内容，换个关键词或类型试试'
-  if (activeFilter.value === 'all') {
-    return '回收站是空的，删除的对话、定时任务和技能会暂存在这里'
-  }
+  if (keyword.value.trim()) return '没有匹配的内容'
+  if (activeFilter.value === 'all') return '回收站是空的'
   const label = kindMeta[activeFilter.value].label
-  return `回收站里没有${label}，删除的${label}会暂存在这里`
+  return `没有${label}`
 })
 
 const clearLabel = computed(() => {

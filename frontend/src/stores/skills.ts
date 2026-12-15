@@ -111,7 +111,7 @@ export const useSkillsStore = defineStore('skills', () => {
   async function remove(skill: SkillItem): Promise<void> {
     try {
       await ElMessageBox.confirm(
-        `删除技能「${skill.title}」？将移入回收站保留 30 天，期间可恢复，且不再参与关键词路由。`,
+        `删除技能「${skill.title}」？将移入回收站保留 30 天，期间可恢复。`,
         '删除技能',
         { type: 'warning', confirmButtonText: '移入回收站', cancelButtonText: '取消' },
       )

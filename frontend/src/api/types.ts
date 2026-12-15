@@ -452,7 +452,7 @@ export interface TaskScript {
   sample_report?: string
 }
 
-export type TaskExecutionMode = 'smart' | 'script' | 'sync'
+export type TaskExecutionMode = 'smart' | 'script' | 'sync' | 'demo'
 
 export interface ScheduledTask {
   id: string
@@ -474,7 +474,7 @@ export interface ScheduledTask {
   last_error: string
   last_report: string
   last_latency_ms: number
-  last_execution?: 'agent' | 'script' | 'script_fallback' | 'sync' | ''
+  last_execution?: 'agent' | 'script' | 'script_fallback' | 'sync' | 'demo' | ''
   execution_mode?: TaskExecutionMode
   /** 数据同步配置（execution_mode=sync 时使用） */
   sync?: TaskSyncConfig | null
@@ -813,6 +813,16 @@ export interface ImportPreview {
   columns: string[]
   labels: Record<string, string>
   rows: Record<string, unknown>[]
+}
+
+/** 模拟数据生成结果 */
+export interface DemoDataResult {
+  plans: number
+  creatives: number
+  stats: number
+  date_start: string
+  date_end: string
+  anomalies: string
 }
 
 /* ---------- LLM 用量统计 ---------- */

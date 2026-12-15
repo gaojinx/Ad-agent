@@ -408,7 +408,7 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
       class="drill-hint"
       :class="{ 'is-placeholder': viewMode !== 'table' }"
     >
-      双击单元格，按该行数据生成追问并填入输入框
+      双击单元格生成追问
     </p>
   </section>
 </template>

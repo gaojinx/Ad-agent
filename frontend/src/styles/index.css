@@ -1593,6 +1593,8 @@ body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* 滚到边界不把滚动传给外层（否则整页跟着回弹重绘） */
+  overscroll-behavior: contain;
   /* 底部按输入框实际高度预留，内容可完整滚动到悬浮框上方 */
   padding: 24px 16px calc(var(--composer-h, 150px) + 26px);
 }
@@ -1615,9 +1617,11 @@ body {
   padding: 9px 12px;
   border: 1px solid color-mix(in srgb, var(--brand) 24%, var(--border));
   border-radius: 9px;
-  background: color-mix(in srgb, var(--app-bg) 92%, transparent);
+  /* 这条上下文条是 position: sticky，跟着长会话一起滚。
+     92% 半透明 + backdrop-filter 会让浏览器每帧重新采样背景（滚动最明显的一处卡顿），
+     改成实色不透明：视觉几乎一致，滚动不再触发 backdrop 重采样 */
+  background: var(--app-bg);
   box-shadow: 0 6px 18px rgb(0 0 0 / 6%);
-  backdrop-filter: blur(10px);
 }
 
 .chat-task-code {
@@ -1736,7 +1740,12 @@ body {
 
 .example-tag {
   cursor: pointer;
-  transition: all 0.15s ease;
+  /* 只过渡真正会变的属性：transition: all 会连带触发布局属性的动画 */
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.15s ease;
 }
 
 .example-tag:hover {
@@ -1764,6 +1773,9 @@ body {
 .message-row {
   display: flex;
   margin-bottom: 20px;
+  /* 长会话只渲染视口内的消息，滚动时不再为几十条历史消息反复排版 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
 }
 
 .message-row.user {
@@ -2638,6 +2650,9 @@ body {
 /* ---------- 流式 Markdown：按块渲染，末尾块浅色过渡 ---------- */
 .stream-markdown .md-block {
   transition: opacity 0.16s ease;
+  /* 长报告的离屏段落跳过排版与绘制，长表格滚动更稳 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 /* 正在接收的最后一块：轻微淡化，避免半截内容抢注意力 */

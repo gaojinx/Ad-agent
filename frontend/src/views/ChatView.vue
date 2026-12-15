@@ -246,12 +246,21 @@ const atBottom = ref(true)
 function onScroll(): void {
   const element = scroller.value
   if (!element) return
-  atBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight < 80
+  // scroll 事件一秒能来上百次：值没变就别写响应式状态，否则每次滚动都在重算模板
+  const next = element.scrollHeight - element.scrollTop - element.clientHeight < 80
+  if (next !== atBottom.value) atBottom.value = next
 }
 
+let bottomFrame = 0
+
+/** 贴底合并到下一帧：流式期间多处同时要求贴底也只量一次 scrollHeight */
 function scrollToBottom(): void {
-  const element = scroller.value
-  if (element) element.scrollTop = element.scrollHeight
+  if (bottomFrame) return
+  bottomFrame = window.requestAnimationFrame(() => {
+    bottomFrame = 0
+    const element = scroller.value
+    if (element) element.scrollTop = element.scrollHeight
+  })
 }
 
 /** 「回到最新」点击时平滑滚动到底部 */
@@ -265,6 +274,14 @@ watch(
   () => {
     atBottom.value = true
     void nextTick(scrollToBottom)
+  },
+)
+
+// 流式正文增长时，只要用户仍贴在底部就继续跟到底（不再需要手动点「回到最新」）
+watch(
+  () => store.messages[store.messages.length - 1]?.streamText?.length ?? 0,
+  () => {
+    if (atBottom.value) scrollToBottom()
   },
 )
 
@@ -307,6 +324,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   composerObserver?.disconnect()
   composerObserver = null
+  if (bottomFrame) {
+    window.cancelAnimationFrame(bottomFrame)
+    bottomFrame = 0
+  }
 })
 
 // KeepAlive 缓存实例后，切回本页不再触发 onMounted：这里负责恢复滚动和跨页预填
@@ -389,7 +410,7 @@ watch(
           :compressed="store.activeContextCarry.compressed"
         />
         <p v-if="store.activeContextCarry && !store.hasMessages" class="context-carry-hint">
-          上下文已接手，直接输入下一个问题即可。
+          上下文已接手，直接输入下一个问题。
         </p>
 
         <el-alert

@@ -168,7 +168,7 @@ onMounted(load)
 
       <div class="sessions-foot">
         <span class="sessions-tip">
-          共 {{ filtered.length }} 个会话，来自 {{ userCount }} 个账号。
+          共 {{ filtered.length }} 个会话 · 来自 {{ userCount }} 个账号
         </span>
         <el-pagination
           v-model:current-page="page"

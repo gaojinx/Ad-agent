@@ -162,7 +162,7 @@ onMounted(() => {
         <div class="knowledge-section-head">
           <div>
             <h2>待审核</h2>
-            <p>只有通过审核的条目才会进入检索；丢弃后不会保留。</p>
+            <p>审核通过才进入检索；丢弃不可恢复。</p>
           </div>
           <el-tag v-if="pending.length" type="warning" effect="plain" round>
             {{ pending.length }} 条待处理
@@ -224,7 +224,7 @@ onMounted(() => {
         <div class="knowledge-section-head">
           <div>
             <h2>已启用</h2>
-            <p>报告阶段按问句关键词自动引用，最多取 2 条；带「自动学习」标记的条目可删除。</p>
+            <p>按问句关键词引用，最多 2 条。</p>
           </div>
         </div>
 

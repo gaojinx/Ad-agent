@@ -1360,6 +1360,46 @@ export const useChatStore = defineStore('chat', () => {
     // 附件只上传一次；401 重试时复用 file_id
     let attachmentIds: string[] | null = null
 
+    // 流式增量按帧合并：后端逐 token 推送，逐个 token 写响应式状态会让整页每 token 重排
+    // 一次；这里攒 ~40ms 再一次性写，视觉上仍是逐字出现，渲染次数降到 1/3 以内
+    const STREAM_FLUSH_MS = 40
+    let pendingThinking = ''
+    let pendingContent = ''
+    let flushTimer: number | null = null
+
+    const flushStream = (): void => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer)
+        flushTimer = null
+      }
+      if (pendingThinking) {
+        if (!target.streamThinking) target.thinkingStartedAt = Date.now()
+        target.streamThinking = (target.streamThinking ?? '') + pendingThinking
+        pendingThinking = ''
+      }
+      if (pendingContent) {
+        if (target.thinkingStartedAt && !target.thinkingMs) {
+          target.thinkingMs = Date.now() - target.thinkingStartedAt
+        }
+        target.streamText = (target.streamText ?? '') + pendingContent
+        pendingContent = ''
+      }
+    }
+
+    const scheduleFlush = (): void => {
+      if (flushTimer !== null) return
+      flushTimer = window.setTimeout(flushStream, STREAM_FLUSH_MS)
+    }
+
+    const dropPendingStream = (): void => {
+      pendingThinking = ''
+      pendingContent = ''
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer)
+        flushTimer = null
+      }
+    }
+
     const send = async (): Promise<void> => {
       if (attachmentIds === null) attachmentIds = await uploadAttachments(attachments, streamId)
       target.response = await postChatStream(
@@ -1397,17 +1437,15 @@ export const useChatStore = defineStore('chat', () => {
             target.reconnecting = true
             target.reconnectAttempt = attempt
           },
-          // 思考：首次到达时记开始时刻，正文开始后由 AnswerCard 折叠成一行
+          // 思考：先入缓冲，按帧合并写入
           onThinking: (text) => {
-            if (!target.streamThinking) target.thinkingStartedAt = Date.now()
-            target.streamThinking = (target.streamThinking ?? '') + text
+            pendingThinking += text
+            scheduleFlush()
           },
-          // 正文：首段正文到达即结束思考计时
+          // 正文：同样入缓冲；首段正文到达时在 flush 里结束思考计时
           onContent: (text) => {
-            if (target.thinkingStartedAt && !target.thinkingMs) {
-              target.thinkingMs = Date.now() - target.thinkingStartedAt
-            }
-            target.streamText = (target.streamText ?? '') + text
+            pendingContent += text
+            scheduleFlush()
           },
           // 工具调用：同名同参调用就地更新状态，不重复追加卡片
           onTool: (event) => {
@@ -1426,6 +1464,7 @@ export const useChatStore = defineStore('chat', () => {
           },
           // 后端重试/降级：丢掉已渲染的半截正文与思考，从头再来
           onReset: () => {
+            dropPendingStream()
             target.streamText = ''
             target.streamThinking = undefined
             target.thinkingStartedAt = undefined
@@ -1437,6 +1476,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const finishSuccess = (): void => {
+      flushStream()
       target.reconnecting = false
       target.reconnectAttempt = undefined
       target.status = 'success'
@@ -1463,6 +1503,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const fail = (message: string): void => {
+      flushStream()
       target.status = 'error'
       target.error = message
       target.reconnecting = false
@@ -1507,6 +1548,7 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
     } finally {
+      dropPendingStream()
       controllers.delete(id)
       streamIds.delete(id)
       if (conversation) conversation.updatedAt = Date.now()

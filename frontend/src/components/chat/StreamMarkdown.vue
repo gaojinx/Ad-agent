@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import DOMPurify from 'dompurify'
 import hljs from 'highlight.js/lib/common'
@@ -99,26 +99,79 @@ const blocks = computed<MDBlock[]>(() => {
 /** 已完成块的 HTML 缓存：同一段文本只解析一次 */
 const cache = new Map<string, string>()
 
-const rendered = computed(() =>
-  blocks.value.map((block, index) => {
-    const key = `${block.tail && props.streaming ? 'tail' : 'done'}|${block.text}`
+/**
+ * 末尾块（正在增长的那一段）解析成本最高：marked + DOMPurify 每次都要整段重跑。
+ * 流式时按 ~90ms 节拍重解析，中间的 token 直接沿用上一版 HTML，肉眼仍是连续输出，
+ * 但解析次数从「每个 token 一次」降到「每秒 10 次左右」。
+ */
+const TAIL_PARSE_MS = 90
+const tailTick = ref(0)
+let tailTimer: number | undefined
+let tailHtml = ''
+let tailHtmlAt = -1
+
+function startTailClock(): void {
+  if (tailTimer !== undefined) return
+  tailTimer = window.setInterval(() => {
+    tailTick.value += 1
+  }, TAIL_PARSE_MS)
+}
+
+function stopTailClock(): void {
+  if (tailTimer === undefined) return
+  window.clearInterval(tailTimer)
+  tailTimer = undefined
+}
+
+watch(
+  () => props.streaming,
+  (streaming) => {
+    if (streaming) {
+      startTailClock()
+      return
+    }
+    // 收流：停表并把末尾块强制重解析一次，保证落定后的 HTML 与最终正文一致
+    stopTailClock()
+    tailTick.value += 1
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(stopTailClock)
+
+const rendered = computed(() => {
+  const tick = tailTick.value
+  const streaming = props.streaming
+  return blocks.value.map((block, index) => {
+    const isTail = block.tail && streaming
+    if (isTail) {
+      if (tailHtmlAt !== tick) {
+        tailHtml = renderHtml(block.text)
+        tailHtmlAt = tick
+      }
+      return {
+        key: `tail-${index}`,
+        html: tailHtml,
+        pending: true,
+        openFence: block.openFence,
+      }
+    }
+    const key = `done|${block.text}`
     let html = cache.get(key)
     if (html === undefined) {
       html = renderHtml(block.text)
       // 缓存只放稳定块，避免流式过程中缓存无限增长
-      if (!block.tail || !props.streaming) {
-        if (cache.size > 64) cache.clear()
-        cache.set(key, html)
-      }
+      if (cache.size > 64) cache.clear()
+      cache.set(key, html)
     }
     return {
       key: `${index}-${block.text.length}`,
       html,
-      pending: block.tail && props.streaming,
+      pending: false,
       openFence: block.openFence,
     }
-  }),
-)
+  })
+})
 
 /** 未闭合代码块：给出明确的“正在生成”提示，而不是空白 */
 const hasOpenFence = computed(() => blocks.value.some((block) => block.tail && block.openFence))

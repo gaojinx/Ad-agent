@@ -139,7 +139,7 @@ onMounted(() => {
           <p v-if="!filteredSkills.length" class="list-empty">
             {{
               store.skills.length
-                ? '没有匹配的技能，试试调整搜索或筛选'
+                ? '没有匹配的技能'
                 : '暂无技能，回收站可恢复误删的技能。'
             }}
           </p>

@@ -512,7 +512,7 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
         <section class="chart-card">
           <div class="chart-head">
             <h2>业务能力表现</h2>
-            <span class="muted">按真实业务场景拆分，目标线来自业务验收要求</span>
+            <span class="muted">目标线来自验收要求</span>
           </div>
           <div class="capability-grid">
             <article

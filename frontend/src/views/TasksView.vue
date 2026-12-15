@@ -503,7 +503,7 @@ onActivated(() => {
           </div>
 
           <p v-if="!filteredTasks.length" class="list-empty">
-            {{ store.tasks.length ? '没有匹配的任务，试试调整筛选条件' : '暂无定时任务，点击右上角「新建任务」创建。' }}
+            {{ store.tasks.length ? '没有匹配的任务' : '暂无定时任务。' }}
           </p>
         </div>
       </div>

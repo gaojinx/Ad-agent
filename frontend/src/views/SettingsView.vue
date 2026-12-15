@@ -111,11 +111,12 @@ function contextLabel(tokens: number): string {
 }
 
 const CONTEXT_WINDOW_OPTIONS = [
+  { label: '128K', value: 128_000 },
   { label: '512K', value: 512_000 },
   { label: '1M', value: 1_000_000 },
 ]
 
-/** 保留旧配置的 128K 等历史值，避免编辑时被下拉框吞掉。 */
+/** 保留自定义值（含历史上的 64K 等）的显示，避免编辑时被下拉框吞掉。 */
 const contextWindowOptions = computed(() => {
   const options = [...CONTEXT_WINDOW_OPTIONS]
   const current = Number(draft.context_window) || 0
@@ -124,6 +125,30 @@ const contextWindowOptions = computed(() => {
   }
   return options
 })
+
+/** 把「200K」「1.5M」「300000」这类输入统一转换成 token 数。 */
+function parseContextWindow(raw: unknown): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? Math.round(raw) : 0
+  const text = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s,_]/g, '')
+  const matched = text.match(/^(\d+(?:\.\d+)?)([kmw])?$/)
+  if (!matched) return 0
+  const unit = matched[2]
+  const factor = unit === 'm' ? 1_000_000 : unit === 'k' ? 1000 : unit === 'w' ? 10_000 : 1
+  return Math.round(Number(matched[1]) * factor)
+}
+
+function onContextWindowChange(value: unknown): void {
+  const parsed = parseContextWindow(value)
+  if (!parsed) {
+    ElMessage.warning('请选择或填写上下文窗口，例如 128K、512K、1M 或 300000')
+    draft.context_window = 512_000
+    return
+  }
+  draft.context_window = parsed
+}
 
 /** 主模型切换时清掉同名的兜底，避免失败后调用同一个配置。 */
 watch(activeModel, (name) => {
@@ -451,6 +476,7 @@ async function fetchModelOptions(): Promise<void> {
 }
 
 function validateDraft(): string | null {
+  draft.context_window = parseContextWindow(draft.context_window)
   const name = draft.name.trim()
   if (!name) return '配置名称不能为空'
   if (models.value.some((item, index) => index !== editingIndex.value && item.name.trim() === name)) {
@@ -686,7 +712,7 @@ onMounted(() => {
                 </span>
                 <span v-else class="model-state-badge neutral">沿用现有配置</span>
               </div>
-              <div class="model-card-url">图片与表格识别；需要模型支持图片输入</div>
+              <div class="model-card-url">需模型支持图片输入</div>
               <div v-if="visionProfile" class="model-meta">
                 <span class="model-meta-item">
                   <span class="model-meta-label">模型</span>{{ profileByName(visionProfile)?.model || '—' }}
@@ -737,7 +763,7 @@ onMounted(() => {
                 </span>
                 <span v-else class="model-state-badge neutral">沿用主模型</span>
               </div>
-              <div class="model-card-url">天气、新闻、价格等实时问题优先使用该配置</div>
+              <div class="model-card-url">实时问题优先使用该配置</div>
               <div v-if="webProfile" class="model-meta">
                 <span class="model-meta-item">
                   <span class="model-meta-label">模型</span>{{ profileByName(webProfile)?.model || '—' }}
@@ -855,7 +881,6 @@ onMounted(() => {
     >
       <div class="model-dialog-lead">
         <span class="model-dialog-kicker">OpenAI 兼容接口</span>
-        <p>填写服务地址、密钥与模型参数，保存后可在列表中切换当前使用。</p>
       </div>
 
       <el-form label-position="top" class="model-dialog-form">
@@ -930,7 +955,16 @@ onMounted(() => {
               />
             </el-form-item>
             <el-form-item label="上下文窗口（tokens）">
-              <el-select v-model="draft.context_window" class="full-width">
+              <el-select
+                v-model="draft.context_window"
+                class="full-width"
+                filterable
+                allow-create
+                default-first-option
+                :reserve-keyword="false"
+                placeholder="选择或输入，如 128K / 300000"
+                @change="onContextWindowChange"
+              >
                 <el-option
                   v-for="item in contextWindowOptions"
                   :key="item.value"
@@ -941,7 +975,7 @@ onMounted(() => {
             </el-form-item>
           </div>
           <div class="field-hint">
-            <span>可选 512K 或 1M；自动压缩与上下文提醒按此计算</span>
+            <span>可选 128K / 512K / 1M，也可直接输入数值或带单位（如 300000、1.5M）</span>
           </div>
         </section>
       </el-form>

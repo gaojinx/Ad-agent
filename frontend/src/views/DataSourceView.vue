@@ -860,7 +860,7 @@ async function runAllTests(): Promise<void> {
           <span>将合并到已有表 <code>{{ autoMatchedTable.table_name }}</code>（{{ autoMatchedTable.row_count }} 行）</span>
         </div>
         <div v-if="selectedImportTarget && !selectedImportTarget.platform" class="field-hint import-warn-hint">
-          <span>该表尚未标记平台；首次合并会按上方平台归组，请确认平台选择正确。</span>
+          <span>该表未标记平台，将按上方平台归组。</span>
         </div>
 
         <div v-if="importResult" class="callout import-result">
@@ -1030,7 +1030,7 @@ async function runAllTests(): Promise<void> {
             </div>
           </div>
           <p v-if="!mcpServers.length && !mcpLoading" class="muted mcp-empty">
-            暂无 MCP 服务。添加后，问数时超出投放范围的问题（如「查飞书文档」）会自动尝试调用外部工具。
+            暂无 MCP 服务，添加后可调用外部工具取数。
           </p>
         </div>
 
