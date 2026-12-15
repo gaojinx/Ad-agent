@@ -144,6 +144,15 @@ class Settings(BaseSettings):
     # 导入表保留天数：超过后删表+登记（列表加载时机会性清理）；0 = 永久保留
     imported_table_retention_days: int = 0
 
+    # 数据源同步（拉式通道）：模拟巨量引擎契约服务的地址与令牌
+    mock_oe_base_url: str = "http://127.0.0.1:8021"
+    mock_oe_token: str = "demo-token"
+
+    # 文件夹半自动通道（推式）：后台导出的 CSV 丢进目录即自动入库
+    folder_watch_enabled: bool = True
+    folder_watch_dir: str = "config/import_drop"
+    folder_watch_interval_sec: int = 30
+
     # 可观测
     langfuse_enabled: bool = False
     langfuse_public_key: str = ""
