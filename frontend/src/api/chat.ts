@@ -1146,14 +1146,6 @@ export async function listMemories(): Promise<MemoryListResponse> {
   }
 }
 
-export async function createMemory(
-  content: string,
-  kind: MemoryItem['kind'] = 'fact',
-): Promise<MemoryItem> {
-  const { data } = await http.post<RawObject>('/memory', { content, kind })
-  return normalizeMemory(data)
-}
-
 export async function deleteMemory(id: string): Promise<void> {
   await http.delete(`/memory/${encodeURIComponent(id)}`)
 }

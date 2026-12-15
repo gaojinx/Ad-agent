@@ -66,10 +66,6 @@ def normalize_user_id(raw: str | None) -> str:
     return _USER_RE.sub("", (raw or "").strip())[:64]
 
 
-def user_id_or_local(raw: str | None) -> str:
-    """单机/演示模式兜底；生产多租户应开启 MEMORY_REQUIRE_USER。"""
-    return normalize_user_id(raw) or "local"
-
 
 def normalize_content(content: str) -> str:
     text = re.sub(r"^(请)?(帮我)?记住[：:，,\s]*", "", (content or "").strip())
@@ -605,33 +601,6 @@ def clear_memories(user_id: str) -> int:
                 count += 1
     return count
 
-
-def purge_expired() -> int:
-    """清理过期/软删除记录；可由定时任务调用。"""
-    if _ensure_table():
-        try:
-            with _rw_engine().begin() as conn:
-                result = conn.execute(
-                    text(
-                        f"DELETE FROM {_TABLE} WHERE "
-                        "deleted_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= NOW())"
-                    )
-                )
-            return int(result.rowcount or 0)
-        except Exception:
-            return 0
-    with _fallback_lock:
-        before = sum(len(items) for items in _fallback.values())
-        now = _now()
-        for uid, rows in list(_fallback.items()):
-            _fallback[uid] = [
-                item
-                for item in rows
-                if not item.get("deleted_at")
-                and (not item.get("expires_at") or item["expires_at"] > now)
-            ]
-        after = sum(len(items) for items in _fallback.values())
-        return before - after
 
 
 def clear() -> None:

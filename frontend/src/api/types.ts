@@ -911,10 +911,6 @@ export interface AuthMeResponse {
   user: AuthUser
 }
 
-export interface AuthUserListResponse {
-  items: AuthUser[]
-}
-
 export interface AuthUserCreatePayload {
   username: string
   password: string

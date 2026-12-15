@@ -178,7 +178,6 @@ html.dark {
   .answer-card,
   .settings-card,
   .anomaly-item,
-  .sql-block,
   .grid-box,
   .user-bubble,
   .summary-item,
@@ -3010,51 +3009,6 @@ body {
 .grid-box > div {
   width: 100%;
   height: 100%;
-}
-
-/* SQL 只用于安全拦截场景的展示，正常结果不再提供「查看 SQL」入口 */
-.sql-block {
-  border: 1px solid #30363d;
-  border-radius: 8px;
-  background: #0d1117;
-  overflow: hidden;
-}
-
-.sql-block.invalid {
-  border-color: var(--danger);
-}
-
-.sql-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 12px;
-  border-bottom: 1px solid #30363d;
-}
-
-.sql-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: #79c0ff;
-  letter-spacing: 0.5px;
-}
-
-.sql-block .sql-toolbar .el-button {
-  color: #8b949e;
-}
-
-.sql-block pre {
-  margin: 0;
-  padding: 12px 14px;
-  overflow-x: auto;
-}
-
-.sql-block code {
-  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: #e6edf3;
-  white-space: pre;
 }
 
 .blocked-sql {

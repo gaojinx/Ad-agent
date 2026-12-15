@@ -4,7 +4,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
-from app.core import auth, context as context_store
+from app.core import auth
+from app.core import context as context_store
 from app.main import app
 
 

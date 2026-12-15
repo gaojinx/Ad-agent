@@ -12,14 +12,6 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 
 
-def langfuse_configured() -> bool:
-    settings = get_settings()
-    return bool(
-        settings.langfuse_enabled
-        and settings.langfuse_public_key
-        and settings.langfuse_secret_key
-    )
-
 
 def send_langfuse_trace(record: dict[str, Any]) -> bool:
     """可选上报 Langfuse；未启用或失败时静默降级，JSONL 仍是主链路。"""

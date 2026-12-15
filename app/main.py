@@ -730,6 +730,14 @@ def root() -> dict[str, Any]:
     }
 
 
+@app.get("/usage/summary", dependencies=[Depends(require_settings_token)])
+def usage_summary(days: int = Query(default=7, ge=1, le=30)) -> dict[str, Any]:
+    """LLM 用量：近 N 天按天 tokens 与请求数（本地 trace 日志聚合）。"""
+    from app.core import usage as usage_stats
+
+    return usage_stats.summary(days)
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     settings = get_settings()

@@ -895,27 +895,6 @@ def _db_update_summary(session_id: str, summary: str, summarized_seq: int, *, en
         )
 
 
-def _db_turns_between(
-    session_id: str, start_seq: int, end_seq: int, *, engine=None
-) -> list[Turn]:
-    conn_engine = engine or _ro_engine()
-    with conn_engine.connect() as conn:
-        rows = (
-            conn.execute(
-                text(
-                    "SELECT seq, question, answer FROM chat_turn "
-                    "WHERE session_id = :sid AND seq >= :lo AND seq <= :hi ORDER BY seq"
-                ),
-                {"sid": session_id, "lo": start_seq, "hi": end_seq},
-            )
-            .mappings()
-            .all()
-        )
-    return [
-        Turn(seq=int(item["seq"]), question=str(item["question"] or ""), answer=str(item["answer"] or ""))
-        for item in rows
-    ]
-
 
 def claim_legacy_sessions(owner_id: str) -> int:
     """把登录体系上线前的历史会话归属给指定账号（默认初始管理员）。"""
