@@ -2004,9 +2004,9 @@ def retrieve_meta_node(state: AgentState) -> dict:
 
 
 # ---------------------------------------------------------------- gen_sql
-_PLAN_SQL = """
-SELECT p.plan_id, p.plan_name, p.channel,
-       ROUND(SUM(s.cost), 2) AS cost,
+# 指标列与 FROM 骨架在四张模板间共享：模板只声明维度列与分组，避免 77 行重复
+# 指标列与 FROM 骨架在四张模板间共享：模板只声明维度列与分组，避免 77 行重复
+_METRIC_COLS = """       ROUND(SUM(s.cost), 2) AS cost,
        SUM(s.impression) AS impression,
        SUM(s.click) AS click,
        SUM(s.leads) AS leads,
@@ -2016,72 +2016,30 @@ SELECT p.plan_id, p.plan_name, p.channel,
        ROUND(SUM(s.click) / NULLIF(SUM(s.impression), 0), 4) AS ctr,
        ROUND(SUM(s.conversion) / NULLIF(SUM(s.click), 0), 4) AS cvr,
        ROUND(SUM(s.cost) / NULLIF(SUM(s.impression), 0) * 1000, 2) AS cpm,
-       ROUND(SUM(s.revenue) / NULLIF(SUM(s.cost), 0), 2) AS roi
-FROM ad_stat s
-JOIN ad_plan p ON p.plan_id = s.plan_id
-WHERE {date_filter}
-GROUP BY p.plan_id, p.plan_name, p.channel
-ORDER BY cost DESC
-"""
+       ROUND(SUM(s.revenue) / NULLIF(SUM(s.cost), 0), 2) AS roi"""
 
-_CHANNEL_SQL = """
-SELECT p.channel,
-       ROUND(SUM(s.cost), 2) AS cost,
-       SUM(s.impression) AS impression,
-       SUM(s.click) AS click,
-       SUM(s.leads) AS leads,
-       SUM(s.conversion) AS conversion,
-       ROUND(SUM(s.revenue), 2) AS revenue,
-       ROUND(SUM(s.cost) / NULLIF(SUM(s.leads), 0), 2) AS cpl,
-       ROUND(SUM(s.click) / NULLIF(SUM(s.impression), 0), 4) AS ctr,
-       ROUND(SUM(s.conversion) / NULLIF(SUM(s.click), 0), 4) AS cvr,
-       ROUND(SUM(s.cost) / NULLIF(SUM(s.impression), 0) * 1000, 2) AS cpm,
-       ROUND(SUM(s.revenue) / NULLIF(SUM(s.cost), 0), 2) AS roi
-FROM ad_stat s
-JOIN ad_plan p ON p.plan_id = s.plan_id
-WHERE {date_filter}
-GROUP BY p.channel
-ORDER BY cost DESC
-"""
+_FROM_PLAN = "FROM ad_stat s\nJOIN ad_plan p ON p.plan_id = s.plan_id\nWHERE {date_filter}"
 
-_CREATIVE_SQL = """
-SELECT c.creative_id, c.title AS creative_title, p.plan_name, p.channel,
-       ROUND(SUM(s.cost), 2) AS cost,
-       SUM(s.impression) AS impression,
-       SUM(s.click) AS click,
-       SUM(s.leads) AS leads,
-       SUM(s.conversion) AS conversion,
-       ROUND(SUM(s.revenue), 2) AS revenue,
-       ROUND(SUM(s.cost) / NULLIF(SUM(s.leads), 0), 2) AS cpl,
-       ROUND(SUM(s.click) / NULLIF(SUM(s.impression), 0), 4) AS ctr,
-       ROUND(SUM(s.conversion) / NULLIF(SUM(s.click), 0), 4) AS cvr,
-       ROUND(SUM(s.cost) / NULLIF(SUM(s.impression), 0) * 1000, 2) AS cpm,
-       ROUND(SUM(s.revenue) / NULLIF(SUM(s.cost), 0), 2) AS roi
-FROM ad_stat s
-JOIN ad_creative c ON c.creative_id = s.creative_id
-JOIN ad_plan p ON p.plan_id = s.plan_id
-WHERE {date_filter}
-GROUP BY c.creative_id, c.title, p.plan_name, p.channel
-ORDER BY cost DESC
-"""
+_PLAN_SQL = (
+    "SELECT p.plan_id, p.plan_name, p.channel,\n" + _METRIC_COLS + "\n"
+    + _FROM_PLAN + "\nGROUP BY p.plan_id, p.plan_name, p.channel\nORDER BY cost DESC"
+)
 
-_TOTAL_SQL = """
-SELECT ROUND(SUM(s.cost), 2) AS cost,
-       SUM(s.impression) AS impression,
-       SUM(s.click) AS click,
-       SUM(s.leads) AS leads,
-       SUM(s.conversion) AS conversion,
-       ROUND(SUM(s.revenue), 2) AS revenue,
-       ROUND(SUM(s.cost) / NULLIF(SUM(s.leads), 0), 2) AS cpl,
-       ROUND(SUM(s.click) / NULLIF(SUM(s.impression), 0), 4) AS ctr,
-       ROUND(SUM(s.conversion) / NULLIF(SUM(s.click), 0), 4) AS cvr,
-       ROUND(SUM(s.cost) / NULLIF(SUM(s.impression), 0) * 1000, 2) AS cpm,
-       ROUND(SUM(s.revenue) / NULLIF(SUM(s.cost), 0), 2) AS roi
-FROM ad_stat s
-JOIN ad_plan p ON p.plan_id = s.plan_id
-WHERE {date_filter}
-"""
+_CHANNEL_SQL = (
+    "SELECT p.channel,\n" + _METRIC_COLS + "\n"
+    + _FROM_PLAN + "\nGROUP BY p.channel\nORDER BY cost DESC"
+)
 
+_CREATIVE_SQL = (
+    "SELECT c.creative_id, c.title AS creative_title, p.plan_name, p.channel,\n" + _METRIC_COLS + "\n"
+    "FROM ad_stat s\nJOIN ad_creative c ON c.creative_id = s.creative_id\n"
+    "JOIN ad_plan p ON p.plan_id = s.plan_id\nWHERE {date_filter}\n"
+    "GROUP BY c.creative_id, c.title, p.plan_name, p.channel\nORDER BY cost DESC"
+)
+
+_TOTAL_SQL = (
+    "SELECT " + _METRIC_COLS.strip() + "\n" + _FROM_PLAN
+)
 
 CHANNELS = (("抖音", "douyin"), ("快手", "kuaishou"), ("小红书", "xiaohongshu"))
 CHANNEL_LABELS = {code: name for name, code in CHANNELS}

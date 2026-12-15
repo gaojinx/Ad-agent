@@ -15,8 +15,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -24,7 +22,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.config import BASE_DIR, get_settings
-from app.core import db
+from app.core import db, notifier
 from app.core.notifier import build_payload
 
 logger = logging.getLogger("ad_agent.scheduler")
@@ -1118,18 +1116,9 @@ def _notify(task: dict[str, Any], status: str, report: str, error: str) -> None:
             "error": error,
         },
     )
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=8) as response:  # noqa: S310 - 地址由运维配置
-            if response.status >= 400:
-                logger.warning("task webhook http %s", response.status)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        logger.warning("task webhook failed: %s", exc)
+    ok, reason = notifier.send(url, payload, timeout=8)
+    if not ok:
+        logger.warning("task webhook failed: %s", reason)
 
 
 def execute_task(task_id: str, trigger: str = "manual") -> dict[str, Any] | None:

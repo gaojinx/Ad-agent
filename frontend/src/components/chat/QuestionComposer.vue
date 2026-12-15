@@ -4,6 +4,8 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { Check, Close, Document, Loading, Paperclip, Picture, Plus, Search, Top } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
+import { formatSize } from '@/utils/format'
+
 import { getImportedTables, getKnowledge, getSkills } from '@/api'
 import type {
   AttachmentKind,
@@ -369,12 +371,6 @@ function kindOf(file: File): AttachmentKind | null {
   if (file.type.startsWith('image/')) return 'image'
   if (DOC_EXTENSIONS.includes(extOf(file.name))) return 'document'
   return null
-}
-
-function formatSize(size: number): string {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
 
 function addFiles(files: Iterable<File>): void {

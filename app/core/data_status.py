@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from app.core import db, freshness
+from app.core.freshness import as_date
 
 CHANNEL_LABELS = {
     "douyin": "抖音",
@@ -80,17 +81,6 @@ def is_status_question(text: str) -> bool:
     return True
 
 
-def _as_date(value: Any) -> date | None:
-    if isinstance(value, date):
-        return value
-    if value is None:
-        return None
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return None
-
-
 def _int(value: Any) -> int:
     try:
         return int(value or 0)
@@ -110,8 +100,8 @@ def _core_source() -> dict[str, Any] | None:
         return None
     if not rows:
         return None
-    start = _as_date(rows[0].get("started"))
-    latest = _as_date(rows[0].get("latest"))
+    start = as_date(rows[0].get("started"))
+    latest = as_date(rows[0].get("latest"))
     if latest is None:
         return None
     return {
@@ -138,7 +128,7 @@ def _core_channels() -> list[dict[str, Any]]:
         return []
     result: list[dict[str, Any]] = []
     for row in rows:
-        latest = _as_date(row.get("latest"))
+        latest = as_date(row.get("latest"))
         if latest is None:
             continue
         channel = str(row.get("channel") or "")
@@ -198,8 +188,8 @@ def _imported_sources() -> list[dict[str, Any]]:
             except Exception:
                 stat_rows = []
             if stat_rows:
-                start = _as_date(stat_rows[0].get("started"))
-                latest = _as_date(stat_rows[0].get("latest"))
+                start = as_date(stat_rows[0].get("started"))
+                latest = as_date(stat_rows[0].get("latest"))
                 if stat_rows[0].get("total") is not None:
                     total = _int(stat_rows[0].get("total"))
         if latest is None and start is None and total == 0:

@@ -6,6 +6,8 @@ import { ElMessage } from 'element-plus'
 
 import { searchSessions } from '@/api'
 import type { SessionSearchItem } from '@/api/types'
+import { formatSize } from '@/utils/format'
+
 import { useChatStore } from '@/stores/chat'
 
 const props = defineProps<{ focusSection?: 'search' | 'files' | 'summary' | null }>()
@@ -33,12 +35,6 @@ interface FileItem {
   size: number
   kind: 'image' | 'document'
   messageId: string
-}
-
-function formatSize(size: number): string {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
 
 /** 在匹配位置附近截取一段摘要文本 */

@@ -28,7 +28,7 @@ _ABS_TOLERANCE = {
 }
 
 
-def _to_float(value: Any) -> float | None:
+def to_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -44,11 +44,11 @@ def _formula_value(metric_key: str, row: dict[str, Any]) -> float | None:
     numerator_keys, denominator_key = formula
     numerator = 0.0
     for key in numerator_keys:
-        value = _to_float(row.get(key))
+        value = to_float(row.get(key))
         if value is None:
             return None
         numerator += value
-    denominator = _to_float(row.get(denominator_key))
+    denominator = to_float(row.get(denominator_key))
     if not denominator:
         return None
 
@@ -59,7 +59,7 @@ def _formula_value(metric_key: str, row: dict[str, Any]) -> float | None:
 
 
 def _metric_value(metric_key: str, row: dict[str, Any]) -> float | None:
-    direct = _to_float(row.get(metric_key))
+    direct = to_float(row.get(metric_key))
     if direct is not None:
         return direct
     return _formula_value(metric_key, row)
@@ -80,7 +80,7 @@ def check_metric_consistency(
     issues: list[dict[str, Any]] = []
     for row in rows:
         for metric_key in METRIC_FORMULAS:
-            actual = _to_float(row.get(metric_key))
+            actual = to_float(row.get(metric_key))
             expected = _formula_value(metric_key, row)
             if actual is None or expected is None or expected == 0:
                 continue
@@ -160,13 +160,13 @@ def detect_anomalies(
         object_key = str(row.get(dimension)) if dimension and row.get(dimension) is not None else ""
         label = _object_label(row)
         for metric_key, metric in metrics.items():
-            threshold = _to_float(metric.get("threshold"))
+            threshold = to_float(metric.get("threshold"))
             # 只覆盖本身有异常阈值的指标（cost/leads 等过滤型指标不参与异常判定）
             if threshold is None:
                 continue
             op = metric.get("threshold_op") or "gt"
             user = thresholds.get(metric_key)
-            if user and _to_float(user.get("value")) is not None:
+            if user and to_float(user.get("value")) is not None:
                 threshold = float(user["value"])
                 op = str(user.get("op") or op)
             value = _metric_value(metric_key, row)
@@ -212,14 +212,14 @@ def detect_anomalies(
                 metric = metrics.get(metric_key, {})
                 op = metric.get("threshold_op") or "gt"
                 value = _metric_value(metric_key, row)
-                median = _to_float(stats.get("median"))
+                median = to_float(stats.get("median"))
                 if value is None or not median:
                     continue
                 if op == "gt":
-                    breached = value > _to_float(stats.get("p75")) and value > median * 1.25
+                    breached = value > to_float(stats.get("p75")) and value > median * 1.25
                     deviation = round(value / median, 2)
                 else:
-                    breached = value < _to_float(stats.get("p25")) and value < median * 0.75
+                    breached = value < to_float(stats.get("p25")) and value < median * 0.75
                     deviation = round(median / value, 2) if value > 0 else None
                 if not breached:
                     continue
@@ -242,8 +242,8 @@ def detect_anomalies(
                     return anomalies
 
         # 有消耗无线索，是典型投放事故
-        cost = _to_float(row.get("cost"))
-        leads = _to_float(row.get("leads"))
+        cost = to_float(row.get("cost"))
+        leads = to_float(row.get("leads"))
         if cost and cost > 0 and leads == 0:
             anomalies.append(
                 {

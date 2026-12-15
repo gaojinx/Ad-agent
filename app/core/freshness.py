@@ -39,7 +39,7 @@ _NON_STAT_DATE_COLUMNS = {
 }
 
 
-def _as_date(value: Any) -> date | None:
+def as_date(value: Any) -> date | None:
     if isinstance(value, date):
         return value
     if value is None:
@@ -59,7 +59,7 @@ def latest_stat_date(force: bool = False) -> date | None:
     try:
         _columns, rows = db.execute_select("SELECT MAX(stat_date) AS latest FROM ad_stat", 1)
         if rows:
-            value = _as_date(rows[0].get("latest"))
+            value = as_date(rows[0].get("latest"))
     except Exception:
         value = None
     _cache["at"] = now
@@ -130,7 +130,7 @@ def _max_table_date(table: str, date_column: str) -> date | None:
         _columns, rows = db.execute_select(
             f"SELECT MAX(`{date_column}`) AS latest FROM `{table}`", 1
         )
-        return _as_date(rows[0].get("latest")) if rows else None
+        return as_date(rows[0].get("latest")) if rows else None
     except Exception:
         return None
 
@@ -194,7 +194,7 @@ def check(
             f"{missing_note}，结论只覆盖到 {latest.isoformat()}。"
         )
 
-    requested_end = _as_date(date_end)
+    requested_end = as_date(date_end)
     if requested_end and requested_end > latest:
         messages.append(
             f"查询区间末尾 {requested_end.isoformat()} 超出数据截止日 {latest.isoformat()}，"

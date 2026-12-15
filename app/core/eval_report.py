@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core import db
+from app.core.anomalies import to_float
 
 REPORT_PATH = Path(__file__).resolve().parents[2] / "eval_report.md"
 
@@ -22,26 +23,19 @@ CASE_TYPE_LABELS = {
 }
 
 
-def _as_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _parse_percent(text: str) -> float | None:
     cleaned = text.strip().replace("%", "").replace(",", "")
-    value = _as_float(cleaned)
+    value = to_float(cleaned)
     return None if value is None else round(value / 100, 4)
 
 
 def _parse_latency(text: str) -> float | None:
     cleaned = text.lower().replace("ms", "").replace("毫秒", "").strip()
-    return _as_float(cleaned)
+    return to_float(cleaned)
 
 
 def _parse_number(text: str) -> float | None:
-    return _as_float(text.strip().replace(",", ""))
+    return to_float(text.strip().replace(",", ""))
 
 
 def _table_after(lines: list[str], heading: str) -> list[list[str]]:
@@ -115,7 +109,7 @@ def _db_summary() -> dict[str, Any]:
             {
                 "case_type": str(row.get("case_type") or ""),
                 "label": CASE_TYPE_LABELS.get(str(row.get("case_type")), str(row.get("case_type"))),
-                "total": int(_as_float(row.get("total")) or 0),
+                "total": int(to_float(row.get("total")) or 0),
             }
             for row in type_rows
         ]
@@ -137,18 +131,18 @@ def _db_summary() -> dict[str, Any]:
         )
         latencies = [
             value
-            for value in (_as_float(row.get("latency_ms")) for row in latency_rows)
+            for value in (to_float(row.get("latency_ms")) for row in latency_rows)
             if value is not None
         ]
-        total = int(_as_float(run.get("total")) or 0)
-        passed = int(_as_float(run.get("passed")) or 0)
+        total = int(to_float(run.get("total")) or 0)
+        passed = int(to_float(run.get("passed")) or 0)
         summary["latest_run"] = {
             "run_id": run_id,
             "created_at": str(run.get("created_at") or ""),
             "total": total,
             "passed": passed,
             "passed_rate": round(passed / total, 4) if total else None,
-            "avg_latency_ms": round(_as_float(run.get("avg_latency")) or 0, 2),
+            "avg_latency_ms": round(to_float(run.get("avg_latency")) or 0, 2),
             "p95_latency_ms": _percentile(latencies, 0.95),
         }
 
@@ -161,14 +155,14 @@ def _db_summary() -> dict[str, Any]:
         )
         summary["cases"] = [
             {
-                "case_id": int(_as_float(row.get("case_id")) or 0),
+                "case_id": int(to_float(row.get("case_id")) or 0),
                 "question": str(row.get("question") or ""),
                 "case_type": str(row.get("case_type") or ""),
                 "case_type_label": CASE_TYPE_LABELS.get(
                     str(row.get("case_type")), str(row.get("case_type"))
                 ),
-                "passed": bool(_as_float(row.get("passed"))),
-                "latency_ms": int(_as_float(row.get("latency_ms")) or 0),
+                "passed": bool(to_float(row.get("passed"))),
+                "latency_ms": int(to_float(row.get("latency_ms")) or 0),
                 "error_msg": str(row.get("error_msg") or ""),
             }
             for row in case_rows

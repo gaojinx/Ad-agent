@@ -188,21 +188,12 @@ def test_notify_wecom_uses_markdown_payload(monkeypatch):
     """企业微信 webhook：markdown 格式，失败时错误信息截断到 300 字。"""
     captured: dict = {}
 
-    class FakeResponse:
-        status = 200
+    def fake_send(url, payload, timeout=0):
+        captured["url"] = url
+        captured["payload"] = payload
+        return True, "ok"
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(request, timeout=0):
-        captured["url"] = request.full_url
-        captured["payload"] = json.loads(request.data.decode("utf-8"))
-        return FakeResponse()
-
-    monkeypatch.setattr(scheduler.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(scheduler.notifier, "send", fake_send)
     task = {"id": "t1", "name": "晨报", "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x"}
     scheduler._notify(task, "failed", "", "爆炸" * 500)
 
@@ -218,20 +209,11 @@ def test_notify_wecom_uses_markdown_payload(monkeypatch):
 def test_notify_feishu_uses_text_payload(monkeypatch):
     captured: dict = {}
 
-    class FakeResponse:
-        status = 200
+    def fake_send(url, payload, timeout=0):
+        captured["payload"] = payload
+        return True, "ok"
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(request, timeout=0):
-        captured["payload"] = json.loads(request.data.decode("utf-8"))
-        return FakeResponse()
-
-    monkeypatch.setattr(scheduler.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(scheduler.notifier, "send", fake_send)
     task = {"id": "t2", "name": "周报", "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/x"}
     scheduler._notify(task, "success", "合计消耗 100 元", "")
 
