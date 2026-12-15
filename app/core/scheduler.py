@@ -222,6 +222,42 @@ def _normalize_sync(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def looks_like_sync_question(question: str) -> bool:
+    """问句是不是「拉数据」而不是「看数据」：同步/拉取/对接平台这类意图。"""
+    text = (question or "").strip().lower()
+    if not text or len(text) > 40:
+        return False
+    if any(word in text for word in ("拉取", "数据同步", "同步数据", "同步一下", "定时同步")):
+        return True
+    if not text.startswith(("同步", "拉一下", "拉取", "更新数据", "对接")):
+        return False
+    return not any(word in text for word in ("多少", "最高", "最低", "排名", "异常", "成本", "消耗"))
+
+
+def find_duplicate_task(tasks: list[dict[str, Any]], payload: dict[str, Any]) -> dict[str, Any] | None:
+    """同名 + 同频次 + 同时间点的任务视为重复，避免一次操作建出三条一样的同步任务。"""
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return None
+    # 只比对调用方明确给出的字段：没传频次/时间时按「同名即重复」处理
+    frequency = payload.get("frequency")
+    when = payload.get("time")
+    weekday = payload.get("weekday")
+    for task in tasks:
+        if task.get("deleted_at"):
+            continue
+        if str(task.get("name") or "").strip() != name:
+            continue
+        if frequency and str(task.get("frequency") or "") != str(frequency):
+            continue
+        if when and str(task.get("time") or "") != str(when):
+            continue
+        if weekday is not None and task.get("weekday") not in (None, weekday):
+            continue
+        return task
+    return None
+
+
 def normalize_task(
     payload: dict[str, Any], existing: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -464,6 +500,18 @@ def find_task_by_code(code: str) -> dict[str, Any] | None:
 
 def upsert_task(payload: dict[str, Any], task_id: str | None = None) -> dict[str, Any]:
     tasks = load_tasks()
+    if task_id is None:
+        duplicate = find_duplicate_task(tasks, payload)
+        if duplicate is not None:
+            # 同名的同频任务已经存在：不再堆一条，但把这次给的执行方式/同步源补进去，
+            # 让「用同步方式重建同名任务」能把旧的 smart 任务修成真同步
+            wanted_sync = _normalize_sync(payload.get("sync"))
+            wanted_mode = str(payload.get("execution_mode") or "")
+            if wanted_sync and wanted_mode == "sync" and duplicate.get("execution_mode") != "sync":
+                duplicate["execution_mode"] = "sync"
+                duplicate["sync"] = wanted_sync
+                save_tasks(tasks)
+            return {**duplicate, "_duplicate": True}
     index = next((i for i, item in enumerate(tasks) if item.get("id") == task_id), -1)
     existing = tasks[index] if index >= 0 else None
     task = normalize_task(payload, existing)
@@ -962,11 +1010,18 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
     script_fallback = False
 
     script = _normalize_script(task.get("script"), task_id=task_id)
-    if task.get("execution_mode") == "sync" and task.get("sync"):
+    mode = str(task.get("execution_mode") or "smart")
+    sync_config = _normalize_sync(task.get("sync"))
+    # 配了同步源、问句又是「同步数据」时，即使模式停在 smart 也真的去拉数，
+    # 否则任务只会把「同步巨量数据」当成一句问答，库里永远没有新数据
+    run_sync_now = bool(sync_config) and (
+        mode == "sync" or (mode == "smart" and looks_like_sync_question(task.get("question", "")))
+    )
+    if run_sync_now:
         # 数据同步：拉一个水位窗口并幂等写回，失败照常走任务级重试与告警
         from app.core import data_sources
 
-        sync_cfg = task["sync"]
+        sync_cfg = sync_config
         try:
             result, watermark = data_sources.run_sync(
                 sync_cfg["source"],

@@ -47,9 +47,7 @@ onMounted(() => {
       <header class="page-head">
         <div class="page-title">
           <h1>技能</h1>
-          <p>
-            共 {{ store.skills.length }} 个技能，启用 {{ store.activeCount }} 个；停用后保留定义但不参与关键词路由。
-          </p>
+          <p>共 {{ store.skills.length }} 个 · 启用 {{ store.activeCount }} 个</p>
         </div>
         <div class="page-actions">
           <el-button
@@ -142,7 +140,7 @@ onMounted(() => {
             {{
               store.skills.length
                 ? '没有匹配的技能，试试调整搜索或筛选'
-                : '暂无技能。配置模型并多问几轮后，Agent 会自动把常见分析沉淀为技能；也可在回收站恢复误删的技能。'
+                : '暂无技能，回收站可恢复误删的技能。'
             }}
           </p>
         </div>

@@ -776,6 +776,17 @@ def health() -> dict[str, Any]:
         security_warnings.append("读写账号使用默认/弱口令：请更换为强口令")
     if settings.mysql_password_ro in {"", "ro_pass_123", "123456", "password"}:
         security_warnings.append("只读账号使用默认/弱口令：请更换为强口令")
+    if settings.auth_enabled and settings.auth_bootstrap_password in {
+        "",
+        "admin",
+        "admin123456",
+        "123456",
+        "password",
+    }:
+        security_warnings.append(
+            "管理员引导口令为默认/弱口令：请设置 AUTH_BOOTSTRAP_PASSWORD，"
+            "并在首次登录后立即修改密码"
+        )
     if settings.trust_proxy_headers:
         security_warnings.append(
             "TRUST_PROXY_HEADERS 已开启：请确认只有可信反向代理能直连本服务，"
@@ -2132,7 +2143,10 @@ def create_task(
 ) -> dict[str, Any]:
     body = payload.model_dump()
     body["owner_id"] = user.id
-    return _task_payload(scheduler.upsert_task(body))
+    task = scheduler.upsert_task(body)
+    # 同名同频任务已存在时不再新建，直接回已有任务并标记，前端可提示「已存在」
+    duplicate = bool(task.pop("_duplicate", False))
+    return {**_task_payload(task), "duplicate": duplicate}
 
 
 @app.put("/tasks/{task_id}", dependencies=[Depends(require_api_token)])

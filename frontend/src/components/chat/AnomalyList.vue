@@ -142,7 +142,7 @@ function followupQuestion(item: Anomaly): string {
       </div>
     </div>
 
-    <p v-if="anomalies.length" class="anomaly-hint muted">点击异常项生成追问问修复建议，可修改后发送</p>
+    <p v-if="anomalies.length" class="anomaly-hint muted">点击异常项生成追问</p>
   </section>
 </template>
 

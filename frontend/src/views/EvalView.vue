@@ -60,8 +60,7 @@ const configCount = computed(() => configs.value.length)
 const latestRun = computed(() => summary.value?.latest_run ?? null)
 const caseCount = computed(() => latestRun.value?.total ?? cases.value.length)
 const evalSubtitle = computed(
-  () =>
-    `${caseCount.value} 个业务问题 · 日常取数 / 异常诊断 / 安全合规 / 边界控制 · 更新 ${updatedText.value}`,
+  () => `${caseCount.value} 个问题 · 更新 ${updatedText.value}`,
 )
 
 function metricDisplay(display: string): string {
@@ -559,7 +558,7 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
         <section v-if="configs.length" class="chart-card">
           <div class="chart-head">
             <h2>方案演进效果</h2>
-            <span class="muted">{{ configCount }} 组方案 · 从模型直出到完整链路</span>
+            <span class="muted">{{ configCount }} 组方案</span>
           </div>
           <EChart :option="compareOption" height="300px" />
           <p v-if="configInsight" class="chart-insight">{{ configInsight }}</p>

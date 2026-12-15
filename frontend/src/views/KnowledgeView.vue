@@ -144,10 +144,7 @@ onMounted(() => {
       <header class="page-head">
         <div class="page-title">
           <h1>知识库</h1>
-          <p>
-            自动学习的行业知识先进入待审核区，通过后才会被报告引用；当前待审核
-            {{ pending.length }} 条，已启用 {{ active.length }} 条。
-          </p>
+          <p>待审核 {{ pending.length }} · 已启用 {{ active.length }}</p>
         </div>
         <div class="page-actions">
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
@@ -217,7 +214,7 @@ onMounted(() => {
             </div>
 
             <p v-if="!filteredPending.length" class="list-empty">
-              {{ pending.length ? '没有匹配的待审核知识' : '暂无待审核知识。成功取数问答后，Agent 会自动提炼并放到这里。' }}
+              {{ pending.length ? '没有匹配的待审核知识' : '暂无待审核知识。' }}
             </p>
           </div>
         </div>

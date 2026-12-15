@@ -27,7 +27,7 @@ from typing import Any
 import pandas as pd
 from sqlalchemy import bindparam, text
 
-from app.core import db, sql_guard
+from app.core import db, fact_sync, sql_guard
 from app.core import nodes as _nodes
 
 logger = logging.getLogger("ad_agent.data_import")
@@ -869,7 +869,15 @@ def _import_merge(
     sql_guard.reset_allowed_cache()
     _nodes.reset_schema_cache()
     _nodes.reset_date_cache()
+    # 导入成功后立刻并入分析主表：否则「导了 12/10，分析还停在 12-08」
+    fact_result: dict[str, Any] = {}
+    try:
+        fact_result = fact_sync.sync_table(target)
+    except Exception as exc:  # 并入失败不影响本次导入本身
+        logger.warning("fact sync after import failed for %s: %s", target, exc)
+        fact_result = {"table": target, "rows": 0, "skipped": True, "reason": str(exc)[:120]}
     return {
+        "fact": fact_result,
         "table_name": target,
         "display_name": display,
         "platform": platform,

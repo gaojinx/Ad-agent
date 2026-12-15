@@ -1,13 +1,26 @@
+name: ad-agent
+
+# 日志轮转：默认 json-file 不限制会撑满磁盘
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   mysql:
     image: mysql:8.0
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD_RW:-root_pass_123}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD_RW:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RW}
       MYSQL_DATABASE: ${MYSQL_DB:-ad_agent}
+      # 供 init 脚本创建只读账号（脚本读这两个变量，避免密码写死在 SQL 里）
+      MYSQL_USER_RO: ${MYSQL_USER_RO:-ad_ro}
+      MYSQL_PASSWORD_RO: ${MYSQL_PASSWORD_RO:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RO}
     ports:
-      - "3306:3306"
+      # 只绑回环：宿主机上用客户端排查时可用，公网无法直连
+      - "127.0.0.1:3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./mysql/init:/docker-entrypoint-initdb.d:ro
@@ -15,16 +28,21 @@ services:
       test:
         [
           "CMD-SHELL",
-          "mysqladmin ping -h 127.0.0.1 -uroot -p${MYSQL_PASSWORD_RW:-root_pass_123} --silent",
+          "mysqladmin ping -h 127.0.0.1 -uroot -p${MYSQL_PASSWORD_RW} --silent",
         ]
       interval: 5s
       timeout: 3s
       retries: 30
+    logging: *default-logging
 
   ad-agent:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        # 0 = 不装 sentence-transformers（镜像小、启动快，用内置哈希向量）；
+        # 1 = 装真向量模型（镜像会多出 GB 级 torch 依赖，构建明显变慢）
+        WITH_EMBEDDING: ${WITH_EMBEDDING:-0}
     environment:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.longcat.chat/openai/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -33,12 +51,13 @@ services:
       MYSQL_PORT: "3306"
       MYSQL_DB: ${MYSQL_DB:-ad_agent}
       MYSQL_USER_RO: ${MYSQL_USER_RO:-ad_ro}
-      MYSQL_PASSWORD_RO: ${MYSQL_PASSWORD_RO:-ro_pass_123}
-      MYSQL_USER_RW: root
-      MYSQL_PASSWORD_RW: ${MYSQL_PASSWORD_RW:-root_pass_123}
+      MYSQL_PASSWORD_RO: ${MYSQL_PASSWORD_RO:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RO}
+      MYSQL_USER_RW: ${MYSQL_USER_RW:-root}
+      MYSQL_PASSWORD_RW: ${MYSQL_PASSWORD_RW:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RW}
       SQL_TIMEOUT_SEC: ${SQL_TIMEOUT_SEC:-10}
       SQL_MAX_ROWS: ${SQL_MAX_ROWS:-500}
-      EMBEDDING_ENABLED: ${EMBEDDING_ENABLED:-true}
+      # 未装 sentence-transformers 时置 false，避免每次启动都尝试加载模型
+      EMBEDDING_ENABLED: ${EMBEDDING_ENABLED:-false}
       VISION_BASE_URL: ${VISION_BASE_URL:-}
       VISION_API_KEY: ${VISION_API_KEY:-}
       VISION_MODEL: ${VISION_MODEL:-LongCat-2.5}
@@ -50,16 +69,28 @@ services:
       # 交付必填：为空时 compose 直接拒绝启动，避免裸奔上线
       API_TOKEN: ${API_TOKEN:?请先在 deploy/.env 配置 API_TOKEN}
       SETTINGS_TOKEN: ${SETTINGS_TOKEN:?请先在 deploy/.env 配置 SETTINGS_TOKEN}
+      # 账号体系：登录页的初始管理员。口令必须自己设，不允许沿用代码里的默认值
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      AUTH_BOOTSTRAP_ADMIN: ${AUTH_BOOTSTRAP_ADMIN:-admin}
+      AUTH_BOOTSTRAP_PASSWORD: ${AUTH_BOOTSTRAP_PASSWORD:?请先在 deploy/.env 配置 AUTH_BOOTSTRAP_PASSWORD（不要用 admin123456）}
+      AUTH_SECRET: ${AUTH_SECRET:-}
+      AUTH_TOKEN_TTL_HOURS: ${AUTH_TOKEN_TTL_HOURS:-12}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
       RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
       # 前端 nginx 会写 X-Real-IP，容器内后端需信任它才能按真实客户端限流；
-      # 后端端口不要直接暴露到公网，只经 nginx 访问
+      # 后端端口只绑回环，不直接对外，只经 nginx 访问
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      # 没有令牌时是否只允许回环访问（生产保持 true）
+      UNAUTH_LOCAL_ONLY: ${UNAUTH_LOCAL_ONLY:-true}
       SECURITY_HEADERS_ENABLED: ${SECURITY_HEADERS_ENABLED:-true}
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-12582912}
       DATA_MAX_LAG_DAYS: ${DATA_MAX_LAG_DAYS:-2}
       TASK_WEBHOOK_URL: ${TASK_WEBHOOK_URL:-}
+      # 站内通知外发（企业微信 / 飞书 / 钉钉群机器人或通用 webhook）
+      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
     ports:
-      - "8000:8000"
+      # 只绑回环：对外只经 nginx 的 /api，避免绕过限流与安全头
+      - "127.0.0.1:8000:8000"
     depends_on:
       mysql:
         condition: service_healthy
@@ -69,6 +100,8 @@ services:
       - agent_config:/app/config
       - agent_skills:/app/app/skills/library
     restart: unless-stopped
+    # 单 worker：SSE 会话缓存、通知去重、限流计数、鉴权缓存都在进程内存里，
+    # 加 --workers 会导致前端丢事件、同一通知重复外发。要横向扩展需先把这些状态外置。
     healthcheck:
       test:
         [
@@ -81,6 +114,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 40s
+    logging: *default-logging
 
   frontend:
     build:
@@ -91,9 +125,46 @@ services:
       ad-agent:
         condition: service_healthy
     restart: unless-stopped
+    logging: *default-logging
+
+  # 数据库定时备份：默认不随 up 启动，用 docker compose --profile backup up -d backup 开启
+  backup:
+    image: mysql:8.0
+    profiles: ["backup"]
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: ${MYSQL_DB:-ad_agent}
+      MYSQL_PASSWORD_RW: ${MYSQL_PASSWORD_RW:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RW}
+      BACKUP_DIR: /backups
+      BACKUP_KEEP: ${BACKUP_KEEP:-10}
+      BACKUP_INTERVAL_SEC: ${BACKUP_INTERVAL_SEC:-86400}
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - backup_data:/backups
+    entrypoint: ["/bin/sh", "/backup.sh"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 模拟巨量引擎数据源（演示数据管道；默认不启动）：
+  #   docker compose --profile demo up -d mock-oceanengine
+  mock-oceanengine:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: python scripts/mock_oceanengine_api.py
+    environment:
+      MOCK_OE_PORT: "8021"
+      MOCK_OE_TOKEN: ${MOCK_OE_TOKEN:-demo-token}
+    ports:
+      - "8021:8021"
+    profiles: ["demo"]
 
 volumes:
   mysql_data:
   agent_logs:
   agent_config:
   agent_skills:
+  backup_data:

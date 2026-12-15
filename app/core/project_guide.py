@@ -282,7 +282,9 @@ def config_facts(settings: Any | None = None) -> str:
         ),
         (
             "- 生效方式：设置页保存即时生效（llm_client.reset()，不用重启）；直接改 .env 需重启服务："
-            "uvicorn app.main:app --reload --port 8000 或 docker compose -f deploy/docker-compose.yml up -d --build"
+            "uvicorn app.main:app --reload --port 8000；容器部署先改 deploy/.env（这次新增了 "
+            "AUTH_BOOTSTRAP_PASSWORD、MYSQL_PASSWORD_RW/RO 必填项）再 "
+            "docker compose -f deploy/docker-compose.yml up -d --build"
         ),
         (
             "- 文档：README.md「### 3. 配置模型」写明 .env 三件套、DeepSeek 等 OpenAI 兼容写法、"

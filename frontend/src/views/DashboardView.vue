@@ -453,7 +453,7 @@ const planOption = computed<EChartsCoreOption>(() => ({
       <header class="page-head">
         <div class="page-title">
           <h1>数据看板</h1>
-          <p>{{ rangeLabel }} · {{ rangeText }} · 数据按日汇总 · 更新于 {{ updatedText }}</p>
+          <p>{{ rangeLabel }} · {{ rangeText }} · 更新于 {{ updatedText }}</p>
         </div>
         <div class="page-actions dash-actions">
           <div class="dash-action-row">

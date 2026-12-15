@@ -452,7 +452,7 @@ export interface TaskScript {
   sample_report?: string
 }
 
-export type TaskExecutionMode = 'smart' | 'script'
+export type TaskExecutionMode = 'smart' | 'script' | 'sync'
 
 export interface ScheduledTask {
   id: string
@@ -474,11 +474,23 @@ export interface ScheduledTask {
   last_error: string
   last_report: string
   last_latency_ms: number
-  last_execution?: 'agent' | 'script' | 'script_fallback' | ''
+  last_execution?: 'agent' | 'script' | 'script_fallback' | 'sync' | ''
   execution_mode?: TaskExecutionMode
+  /** 数据同步配置（execution_mode=sync 时使用） */
+  sync?: TaskSyncConfig | null
+  /** 最近一次同步到的水位日期（YYYY-MM-DD） */
+  sync_last_date?: string
   script?: TaskScript | null
   script_status?: 'ready' | 'failed' | ''
   script_error?: string
+}
+
+/** 数据同步任务的配置：数据源适配器 + 目标表 + 回看窗口 */
+export interface TaskSyncConfig {
+  source: string
+  table_name: string
+  display_name?: string
+  lookback_days?: number
 }
 
 export interface ScheduledTaskPayload {
@@ -488,6 +500,7 @@ export interface ScheduledTaskPayload {
   weekday?: number
   time: string
   enabled: boolean
+  sync?: TaskSyncConfig | null
 }
 
 export interface TaskListResponse {
@@ -765,6 +778,17 @@ export interface ImportResult {
   /** 是否新建了表 */
   created: boolean
   columns: ImportedColumn[]
+  /** 导入后自动并入分析主表 ad_stat 的结果，可直接被问数命中 */
+  fact?: {
+    table: string
+    platform?: string
+    rows: number
+    dates?: string[]
+    plans?: number
+    skipped?: boolean
+    reason?: string
+    error?: string
+  }
 }
 
 export interface ImportedTableItem {

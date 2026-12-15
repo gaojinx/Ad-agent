@@ -1,0 +1,28 @@
+# TLS 终结示例：在宿主机上用 Caddy 反代到 compose 暴露的 8501 端口
+# 用法：把域名改成实际域名后放到宿主机 /etc/caddy/Caddyfile，systemctl reload caddy
+#
+# 说明：
+# - 前端容器只监听 80，不做 TLS；证书申请与续期交给 Caddy 自动完成
+# - ad-agent 与 mysql 端口都只绑 127.0.0.1，公网无法绕过本反代直连后端
+# - 若用云厂商负载均衡，把证书挂在 LB 上，回源到 8501 即可，不用这份文件
+
+ad.example.com {
+	encode gzip
+	# 上传周报 / 截图：与前端 nginx 的 client_max_body_size 保持一致
+	request_body {
+		max_size 12MB
+	}
+	reverse_proxy 127.0.0.1:8501 {
+		# SSE 长连接：不要缓冲，超时覆盖一次完整生成
+		flush_interval -1
+		transport http {
+			read_timeout 310s
+		}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}

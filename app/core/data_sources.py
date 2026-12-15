@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Iterator
 
 import httpx
+import pandas as pd
 
 from app.config import get_settings
 from app.core import data_import
@@ -128,15 +130,12 @@ class MockOceanEngineProvider(DataSourceProvider):
             "page_size": PAGE_SIZE,
             "access_token": self.token,
         }
-        last_error = ""
         for attempt in range(_MAX_429_RETRIES + 1):
             response = client.get(
                 f"{self.base_url}/open_api/v3.0/report/integrated/get/", params=params
             )
             if response.status_code == 429 and attempt < _MAX_429_RETRIES:
                 wait = _retry_after_seconds(response)
-                import time
-
                 time.sleep(wait if wait is not None else 2.0 * (attempt + 1))
                 continue
             if response.status_code == 429:
@@ -156,7 +155,7 @@ class MockOceanEngineProvider(DataSourceProvider):
             page_info = data.get("page_info") or {}
             total_page = int(page_info.get("total_page") or 1)
             return rows, total_page
-        raise DataSourceError(f"数据源拉取失败：{last_error}")
+        raise DataSourceError("数据源拉取失败")  # 循环内路径必 return/raise，此行仅为类型完整
 
     @staticmethod
     def _convert_row(item: dict[str, Any]) -> dict[str, Any]:
@@ -230,8 +229,6 @@ def run_sync(
             created=False,
         )
         return result, end.isoformat()
-
-    import pandas as pd
 
     frame = pd.DataFrame(
         [row for batch in batches for row in batch]

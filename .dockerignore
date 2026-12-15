@@ -1,5 +1,7 @@
 .git
+# 任何层级的 .env 都不能进构建上下文：deploy/.env 里有数据库密码与管理员口令
 .env
+**/.env
 .venv
 __pycache__/
 *.py[cod]
@@ -13,6 +15,9 @@ config/scheduled_tasks.tmp
 config/task_runs.json
 config/task_runs.tmp
 config/scheduler.lock
+config/.auth_secret
+config/attachments/
+reports/
 *.db
 *.sqlite
 tests/

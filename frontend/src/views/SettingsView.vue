@@ -549,7 +549,7 @@ onMounted(() => {
       <header class="page-head">
         <div class="page-title">
           <h1>AI 模型配置</h1>
-          <p>配置模型接入与当前使用模型；上下文窗口决定自动压缩和续开提醒，保存后对新请求生效。</p>
+          <p>保存后对新请求生效。</p>
         </div>
         <div class="page-actions">
           <el-tag v-if="dirty" size="small" type="warning" effect="light">未保存</el-tag>
@@ -778,7 +778,6 @@ onMounted(() => {
                 已开启
               </span>
               <span v-else class="model-state-badge neutral">已关闭</span>
-              <span class="web-search-desc">开启后 AI 回答可检索外部实时信息</span>
               <div class="web-search-controls">
                 <span class="search-switch-label">{{ webSearchEnabled ? '已启用' : '已停用' }}</span>
                 <el-switch v-model="webSearchEnabled" />
@@ -942,7 +941,7 @@ onMounted(() => {
             </el-form-item>
           </div>
           <div class="field-hint">
-            <span>可选 512K 或 1M；自动压缩和对话页的上下文提醒都按此窗口计算</span>
+            <span>可选 512K 或 1M；自动压缩与上下文提醒按此计算</span>
           </div>
         </section>
       </el-form>
@@ -1212,11 +1211,6 @@ onMounted(() => {
   color: var(--text);
   font-size: 13px;
   font-weight: 650;
-}
-
-.web-search-desc {
-  color: var(--muted);
-  font-size: 12px;
 }
 
 .web-search-controls {

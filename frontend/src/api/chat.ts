@@ -865,7 +865,7 @@ export async function createTaskScript(id: string): Promise<ScheduledTask> {
 
 export async function setTaskMode(
   id: string,
-  mode: 'smart' | 'script',
+  mode: 'smart' | 'script' | 'sync',
 ): Promise<ScheduledTask> {
   const { data } = await http.put<RawObject>(`/tasks/${id}/mode`, { mode })
   return normalizeTask(data)

@@ -196,7 +196,7 @@ onMounted(load)
       <header class="page-head">
         <div class="page-title">
           <h1>用户管理</h1>
-          <p>账号由管理员统一分配；普通用户只能访问自己的会话与长期记忆，设置类页面仅管理员可见。</p>
+          <p>账号由管理员分配，普通用户只能看到自己的数据。</p>
         </div>
         <div class="page-actions">
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>

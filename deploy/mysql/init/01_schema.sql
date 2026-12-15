@@ -130,7 +130,5 @@ CREATE TABLE IF NOT EXISTS imported_table (
   created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
 ) COMMENT='数据导入登记';
 
--- 只读账号：Agent 运行时只使用该账号
-CREATE USER IF NOT EXISTS 'ad_ro'@'%' IDENTIFIED BY 'ro_pass_123';
-GRANT SELECT ON ad_agent.* TO 'ad_ro'@'%';
-FLUSH PRIVILEGES;
+-- 只读账号由 02_readonly_user.sh 用 .env 里的 MYSQL_USER_RO / MYSQL_PASSWORD_RO 创建，
+-- 不要在这里写死密码（改 .env 后 SQL 不会跟着变，会导致后端只读连接失败）。

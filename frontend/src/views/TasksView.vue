@@ -99,7 +99,11 @@ const draft = reactive<ScheduledTaskPayload>({
   weekday: 0,
   time: '09:00',
   enabled: true,
+  sync: null,
 })
+
+/** 数据源同步配置（创建后需在任务卡切到「数据同步」通道才会按 sync 执行） */
+const SYNC_SOURCES = [{ value: 'mock_oceanengine', label: '巨量引擎（模拟契约）' }]
 
 const WEEKDAY_OPTIONS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
@@ -122,6 +126,7 @@ function lastStatusLabel(status: string): string {
 }
 
 function resetDraft(): void {
+  draft.sync = null
   draft.name = ''
   draft.question = ''
   draft.frequency = 'daily'
@@ -138,6 +143,7 @@ function openCreate(): void {
 
 function openEdit(task: ScheduledTask): void {
   editingId.value = task.id
+  draft.sync = task.sync ?? null
   draft.name = task.name
   draft.question = task.question
   draft.frequency = task.frequency
@@ -147,10 +153,17 @@ function openEdit(task: ScheduledTask): void {
   editorVisible.value = true
 }
 
+function onSyncToggle(checked: boolean | string | number): void {
+  draft.sync = checked
+    ? { source: SYNC_SOURCES[0].value, table_name: '', display_name: '', lookback_days: 7 }
+    : null
+}
+
 function validateDraft(): string | null {
   if (!draft.name.trim()) return '任务名称不能为空'
   if (!draft.question.trim()) return '执行问题不能为空'
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)) return '执行时间格式应为 HH:MM'
+  if (draft.sync && !draft.sync.table_name.trim()) return '数据同步任务需要填写目标表名'
   return null
 }
 
@@ -169,6 +182,7 @@ async function saveTask(): Promise<void> {
       weekday: draft.weekday ?? 0,
       time: draft.time,
       enabled: draft.enabled,
+      sync: draft.sync,
     }
     if (editingId.value) {
       const task = store.tasks.find((item) => item.id === editingId.value)
@@ -280,7 +294,7 @@ onActivated(() => {
       <header class="page-head">
         <div class="page-title">
           <h1>定时任务</h1>
-          <p>按天或工作日自动执行投放问题并生成日报，共 {{ store.activeCount }} 个启用中。</p>
+          <p>共 {{ store.activeCount }} 个启用中。</p>
         </div>
         <div class="page-actions">
           <el-button type="primary" :icon="Plus" @click="openCreate">新建任务</el-button>
@@ -421,6 +435,20 @@ onActivated(() => {
                 {{ task.script ? '脚本' : '脚本化' }}
               </button>
               <button
+                v-if="task.sync"
+                class="row-action"
+                type="button"
+                :class="{ sync: task.execution_mode !== 'sync' }"
+                :title="task.execution_mode === 'sync'
+                  ? `数据同步任务（已同步到 ${task.sync_last_date || '尚未同步'}），点击切回智能模式`
+                  : '已配置数据源同步，点击启用同步通道'"
+                :disabled="store.modeBusy === task.id"
+                @click="store.changeMode(task, task.execution_mode === 'sync' ? 'smart' : 'sync')"
+              >
+                <el-icon :size="14"><Refresh /></el-icon>
+                {{ task.execution_mode === 'sync' ? `同步·${task.sync_last_date?.slice(5) || '待跑'}` : '启用同步' }}
+              </button>
+              <button
                 class="row-action"
                 type="button"
                 title="在对话中查看任务报告"
@@ -512,6 +540,42 @@ onActivated(() => {
             placeholder="例如：生成昨日投放日报"
           />
         </el-form-item>
+        <el-form-item>
+          <el-checkbox :model-value="!!draft.sync" @update:model-value="onSyncToggle">
+            作为数据同步任务（定时从数据源拉数入库，不走问答）
+          </el-checkbox>
+        </el-form-item>
+        <template v-if="draft.sync">
+          <div class="form-grid">
+            <el-form-item label="数据源">
+              <el-select v-model="draft.sync.source" class="full-width">
+                <el-option
+                  v-for="item in SYNC_SOURCES"
+                  :key="item.value"
+                  :label="item.label"
+                  :value="item.value"
+                />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="目标表名（imp_ 前缀）">
+              <el-input v-model="draft.sync.table_name" placeholder="例如 oe_daily" maxlength="60" />
+            </el-form-item>
+          </div>
+          <div class="form-grid">
+            <el-form-item label="展示名（可选）">
+              <el-input v-model="draft.sync.display_name" placeholder="例如 巨量引擎日报" maxlength="64" />
+            </el-form-item>
+            <el-form-item label="回看天数">
+              <el-input-number
+                v-model="draft.sync.lookback_days"
+                :min="1"
+                :max="30"
+                controls-position="right"
+                class="full-width"
+              />
+            </el-form-item>
+          </div>
+        </template>
         <div class="form-grid">
           <el-form-item label="频率">
             <el-select v-model="draft.frequency" class="full-width">
@@ -638,7 +702,7 @@ onActivated(() => {
         </div>
 
         <p class="script-hint">
-          启用后每次调度直接执行这份 Python 脚本，不再让模型重新生成；脚本执行失败会自动回退智能模式并标记「已回退」。
+          启用后直接执行脚本；失败会自动回退智能模式并标记「已回退」。
         </p>
       </div>
       <template #footer>

@@ -672,7 +672,7 @@ const replyTime = computed(() => {
         />
 
         <p v-if="truncated" class="truncated-note">
-          结果已按最大行数截断，仅展示前 {{ rows.length }} 行；完整数据请缩小时间范围或加过滤条件。
+          结果已截断，仅展示前 {{ rows.length }} 行。
         </p>
 
         <ResultGrid

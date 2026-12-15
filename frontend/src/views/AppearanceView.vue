@@ -24,7 +24,7 @@ const systemPrefersDark = computed(
       <header class="page-head">
         <div class="page-title">
           <h1>外观设置</h1>
-          <p>选择界面主题，当前生效：{{ themeStore.resolved === 'dark' ? '暗色' : '亮色' }}。</p>
+          <p>当前生效：{{ themeStore.resolved === 'dark' ? '暗色' : '亮色' }}</p>
         </div>
         <div class="page-actions">
           <el-tag size="small" effect="plain">

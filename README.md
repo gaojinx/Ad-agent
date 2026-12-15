@@ -149,19 +149,23 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ```bash
 cd deploy
-cp .env.example .env   # 必填 API_TOKEN / SETTINGS_TOKEN
+cp .env.example .env   # 必填：API_TOKEN / SETTINGS_TOKEN / MYSQL_PASSWORD_RW / MYSQL_PASSWORD_RO / AUTH_BOOTSTRAP_PASSWORD
 docker compose up -d --build
 ```
 
-- 前端：<http://127.0.0.1:8501>
-- API：<http://127.0.0.1:8000>
-- MySQL 8.0 首次启动自动建表，agent 使用只读账号查询
-- 前端由 nginx 托管，`/api` 反向代理到 agent；SSE 已关闭缓冲
-- Docker 环境下默认启用 embedding
-- `API_TOKEN` / `SETTINGS_TOKEN` 未配置时 compose 直接拒绝启动，避免无鉴权上线
+- 前端：<http://127.0.0.1:8501>；API 只绑 `127.0.0.1:8000`，对外统一走 nginx 的 `/api`，绕过反代直连后端会被系统防火墙/安全组挡住
+- MySQL 8.0 首次启动自动建表；只读账号由 `deploy/mysql/init/02_readonly_user.sh` 用 `.env` 里的 `MYSQL_USER_RO` / `MYSQL_PASSWORD_RO` 创建，不再把密码写死在 SQL 里（改密码只需改 `.env` + 重建数据卷）
+- 登录页初始管理员来自 `AUTH_BOOTSTRAP_ADMIN` / `AUTH_BOOTSTRAP_PASSWORD`，口令仍是默认值时 `/health.security.warnings` 会持续告警，首次登录后请立即改密
+- 上传上限 12MB：`frontend/nginx.conf` 的 `client_max_body_size` 与后端 `MAX_REQUEST_BYTES` 保持一致，只改一边会导致大文件 413
+- 镜像默认**不装** `sentence-transformers`（`WITH_EMBEDDING=0`，向量检索用内置字符 n-gram 哈希降级，镜像小、构建快）；需要真向量时 `docker compose build --build-arg WITH_EMBEDDING=1`，同时把 `EMBEDDING_ENABLED` 设为 `true`
+- TLS：前端容器只监听 80，证书在宿主机反代上终止，参考 `deploy/Caddyfile.example`（含 HSTS 与 SSE 不缓冲配置）
+- 数据库备份：`docker compose --profile backup up -d backup` 开启，每 `BACKUP_INTERVAL_SEC`（默认 86400）导一次，gzip 存 `backup_data` 卷，保留 `BACKUP_KEEP`（默认 10）份；不开启时可用 `make backup` 手动导
+- **只能单实例**：SSE 会话缓存、通知去重、限流计数、鉴权缓存都在进程内存里，加 `--workers` 或起多副本会出现前端丢事件、同一条通知重复外发；要横向扩展需先把这些状态外置到 Redis
+- 日志：compose 已给各服务配 `json-file` 轮转（20MB × 5）；`agent_logs` 卷里的 `trace-*.jsonl` 按天累积，需按需清理
+- `API_TOKEN` / `SETTINGS_TOKEN` / `MYSQL_*_PASSWORD` / `AUTH_BOOTSTRAP_PASSWORD` 任一项为空，compose 直接拒绝启动，避免裸奔上线
 - `agent_config` 卷持久化定时任务、执行历史、运行时设置；`agent_skills` 卷持久化自动生成的技能，容器重建不丢
-- `ad-agent` 带 `/health` 健康检查，`frontend` 等后端健康后再启动；三者均 `restart: unless-stopped`
-- 定时任务结果推送：在 `.env` 配 `TASK_WEBHOOK_URL`（飞书群机器人或通用 webhook）
+- `ad-agent` 带 `/health` 健康检查，`frontend` 等后端健康后再启动；各服务均 `restart: unless-stopped`
+- 定时任务结果推送配 `TASK_WEBHOOK_URL`，站内通知外发配 `NOTIFY_WEBHOOK_URL`（支持企业微信 / 飞书 / 钉钉群机器人与通用 JSON webhook，也可在设置页「数据管理 → 通知推送」里改）
 - 数据滞后阈值：`DATA_MAX_LAG_DAYS`（默认 2 天）
 - 接口限流：`RATE_LIMIT_PER_MIN`（默认 30，0 关闭）；CORS 用 `CORS_ORIGINS` 收紧
 
@@ -446,6 +450,42 @@ curl -X POST http://127.0.0.1:8000/data/import \
 - 界面入口：设置 → 数据源 → 导入真实数据；删除也在同一处（仅 `imp_` 表）
 
 导入表为普通 InnoDB 表，重启/多 worker 均可见（登记在数据库，不依赖内存）；时间解析基准仍是 `ad_stat` 的最大日期，问导入表时请带明确时间词或表内日期。
+
+## 数据源与同步
+
+个人拿不到巨量/磁力企业 API 资质，所以数据接入做了三条通道，共用同一套导入底座（`imp_` 表、动态白名单、元信息注入）：
+
+| 通道 | 方式 | 适用 |
+| --- | --- | --- |
+| 手动导入 | 设置 → 数据源 → 上传文件 | 一次性分析 |
+| **拉式同步（sync 任务）** | 定时任务从数据源 API 拉窗口入库 | 每日自动更新 |
+| **推式文件夹** | CSV 丢 `config/import_drop/`，30s 自动入库 | 平台后台导出后不点上传 |
+
+### 拉式通道（契约级模拟）
+
+```bash
+# 1. 起模拟巨量数据源（按 Marketing API 公开契约：分页/token/可配 429）
+python scripts/mock_oceanengine_api.py        # 127.0.0.1:8021
+
+# 2. 建同步任务（任务页勾选「作为数据同步任务」，或 API）
+curl -X POST http://127.0.0.1:8000/tasks -H 'Content-Type: application/json' -d '{
+  "name": "巨量每日同步", "question": "同步", "time": "08:30",
+  "sync": {"source": "mock_oceanengine", "table_name": "oe_daily", "display_name": "巨量日报", "lookback_days": 7}
+}'
+# 3. 切到同步通道并执行（任务页「启用同步」按钮，或 PUT /tasks/{id}/mode {"mode":"sync"}）
+```
+
+- **水位增量**：任务记录 `sync_last_date`，下次从水位+1 拉到昨天；重跑同窗口幂等（按平台+日期先删后插）
+- **字段映射**：巨量原始字段（show_cnt/click_cnt/stat_time…）自动转语义列（impression/click/stat_date…）
+- **限流退避**：遇 429 读 `Retry-After` 重试（上限 3 次）
+- **换真实 API**：改 `MOCK_OE_BASE_URL` + `MOCK_OE_TOKEN`，或在 `app/core/data_sources.py` 注册新 Provider
+- Docker 演示：`docker compose --profile demo up -d mock-oceanengine`
+
+### 推式通道（文件夹监听）
+
+把平台后台导出的 CSV/Excel 放进 `config/import_drop/`：约 30 秒内自动建表注册、推送 webhook 通知、文件移入 `processed/`。重复文件按 mtime+大小去重；坏文件标记后不再重试（避免每轮报警）。`FOLDER_WATCH_ENABLED=false` 可关。
+
+> 已知边界：纯中文文件名会退化成表名 `imp_data`，第二个中文名文件会撞名报错——建议文件名用英文或拼音。
 
 ## 数据库备份
 

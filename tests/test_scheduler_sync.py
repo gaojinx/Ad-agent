@@ -93,3 +93,75 @@ def test_sync_execution_failure_flow(tmp_path, monkeypatch):
     assert "数据同步失败" in final["last_error"]
     assert "429" in final["last_error"]
     assert notifies[-1][0] == "failed"
+
+
+def test_sync_question_detected():
+    assert scheduler.looks_like_sync_question("同步巨量数据")
+    assert scheduler.looks_like_sync_question("拉取昨天各平台数据")
+    assert scheduler.looks_like_sync_question("数据同步")
+
+
+def test_analysis_question_not_treated_as_sync():
+    assert not scheduler.looks_like_sync_question("最近 7 天消耗最高的计划")
+    assert not scheduler.looks_like_sync_question("同步后消耗最高的计划是多少")
+    assert not scheduler.looks_like_sync_question("")
+
+
+def test_smart_task_with_sync_config_really_syncs(tmp_path, monkeypatch):
+    """history: 三条「巨量每日同步」停在 smart 模式，到点只回了一句反问，库里永远没有新数据。"""
+    task = _make_task(tmp_path, monkeypatch, execution_mode="smart", question="同步巨量数据")
+    assert task["execution_mode"] == "smart"
+
+    updates: list[dict] = []
+    monkeypatch.setattr(scheduler, "_update_task", lambda tid, **f: (updates.append(f), f)[1])
+    monkeypatch.setattr(scheduler, "_notify", lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, "_record_run", lambda *a, **k: None)
+
+    import app.core.data_sources as ds
+
+    called: list[tuple] = []
+    result = ds.SyncResult(
+        table_name="imp_oe_daily",
+        platform="巨量引擎（模拟）",
+        date_start="2026-12-10",
+        date_end="2026-12-14",
+        imported_rows=70,
+        replaced_rows=0,
+        created=True,
+    )
+    monkeypatch.setattr(
+        ds, "run_sync", lambda *a, **k: (called.append(a), (result, "2026-12-14"))[1]
+    )
+
+    scheduler._execute_locked(task["id"], "manual")
+
+    assert called, "smart 模式配了同步源、问句是同步时，必须真的调 run_sync"
+    assert updates[-1]["last_execution"] == "sync"
+    assert updates[-1]["last_status"] == "success"
+
+
+def test_duplicate_task_detected(tmp_path, monkeypatch):
+    first = _make_task(tmp_path, monkeypatch, name="巨量每日同步")
+    again = scheduler.upsert_task(
+        {
+            "name": "巨量每日同步",
+            "question": "同步数据",
+            "execution_mode": "sync",
+            "sync": {"source": "mock_oceanengine", "table_name": "imp_oe_daily"},
+        }
+    )
+    assert again.get("_duplicate") is True
+    assert again["id"] == first["id"]
+    assert len(scheduler.list_tasks()) == 1
+    # 时间不同则视为另一个任务
+    other = scheduler.upsert_task(
+        {
+            "name": "巨量每日同步",
+            "question": "同步数据",
+            "time": "09:30",
+            "execution_mode": "sync",
+            "sync": {"source": "mock_oceanengine", "table_name": "imp_oe_daily"},
+        }
+    )
+    assert not other.get("_duplicate")
+    assert len(scheduler.list_tasks()) == 2

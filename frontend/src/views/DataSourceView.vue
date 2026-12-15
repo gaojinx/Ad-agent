@@ -309,10 +309,12 @@ async function runImport(options: { file: File }): Promise<void> {
     } catch {
       /* localStorage 不可用时忽略，不阻塞导入 */
     }
+    const merged = result.fact && !result.fact.skipped ? result.fact.rows : 0
+    const mergedTip = merged > 0 ? `，已并入分析主表 ${merged} 行` : ''
     ElMessage.success(
       result.created
-        ? `已创建 ${result.table_name}，导入 ${result.imported_rows} 行`
-        : `已合并到 ${result.table_name}：导入 ${result.imported_rows} 行，替换旧数据 ${result.replaced_rows} 行`,
+        ? `已创建 ${result.table_name}，导入 ${result.imported_rows} 行${mergedTip}`
+        : `已合并到 ${result.table_name}：导入 ${result.imported_rows} 行，替换旧数据 ${result.replaced_rows} 行${mergedTip}`,
     )
     importDisplayName.value = ''
     await loadImported()
@@ -681,7 +683,7 @@ async function runAllTests(): Promise<void> {
       <header class="page-head">
         <div class="page-title">
           <h1>数据源</h1>
-          <p>配置数据库连接与查询约束，保存后对新请求生效。</p>
+          <p>保存后对新请求生效。</p>
         </div>
         <div class="page-actions">
           <el-tag v-if="dirty" size="small" type="warning" effect="light">未保存</el-tag>
@@ -845,8 +847,11 @@ async function runAllTests(): Promise<void> {
         </div>
         <div class="field-hint">
           <span>
-            按「平台 + 日期」合并：重复导入同一天会替换当天旧数据，新日期自动追加，不会重复；文件没有平台列时自动补 platform。
+            按「平台 + 日期」合并：同一天重复导入会覆盖当天数据，新日期自动追加。
           </span>
+        </div>
+        <div class="field-hint">
+          <span>把文件放进 <code>config/import_drop/</code> 约 30 秒内自动入库。</span>
         </div>
         <div
           v-if="importPlatform && autoMatchedTable && !importTarget && !importResult"
@@ -870,7 +875,14 @@ async function runAllTests(): Promise<void> {
           <p v-if="importResult.dates.length" class="muted">
             覆盖日期：{{ importResult.dates.join('、') }}
           </p>
-          <p class="muted">以后每天继续导入同一平台，会自动合并进这张表，直接问整张表即可。</p>
+          <p v-if="importResult.fact && !importResult.fact.skipped && importResult.fact.rows" class="muted fact-note">
+            已自动并入分析主表：{{ importResult.fact.rows }} 行 /
+            {{ importResult.fact.plans || 0 }} 个计划。
+          </p>
+          <p v-else-if="importResult.fact && importResult.fact.skipped" class="muted fact-note">
+            未并入分析主表：{{ importResult.fact.reason || '该数据源被标记为演示数据' }}
+          </p>
+          <p class="muted">以后导入同一平台会自动合并进这张表。</p>
           <div class="import-mapping">
             <span v-for="col in importResult.columns" :key="col.name" class="import-map-chip">
               {{ col.original }} → <code>{{ col.name }}</code>
@@ -935,7 +947,7 @@ async function runAllTests(): Promise<void> {
             />
           </el-table>
           <p v-if="previewData" class="muted preview-note">
-            共 {{ previewData.row_count }} 行，预览前 {{ previewData.rows.length }} 行；完整数据去「智能问数」查询
+            共 {{ previewData.row_count }} 行，预览前 {{ previewData.rows.length }} 行
           </p>
         </div>
       </el-dialog>

@@ -79,6 +79,7 @@ class AgentState(TypedDict, total=False):
     inherited_date_range: list[str]
     truncated: bool  # 结果是否因 LIMIT/fetchmany 截断
     data_warning: str  # 数据新鲜度提醒（滞后或区间超出截止日）
+    range_note: str  # 滚动窗口被对齐到最后可用日时的口径说明
     boundary_message: str  # 模板能力边界文案（对比类问题）
     # 多轮上下文：最近几轮 user/assistant 消息与旧轮次摘要，由 app/core/context.py 注入
     history: list[dict[str, Any]]

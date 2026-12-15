@@ -307,7 +307,7 @@ async function clearLocalSettings(): Promise<void> {
       <header class="page-head">
         <div class="page-title">
           <h1>数据管理</h1>
-          <p>管理本地会话数据与浏览器缓存，清空类操作不可恢复，请谨慎确认。</p>
+          <p>清空类操作不可恢复。</p>
         </div>
         <div class="page-actions">
           <el-tag size="small" effect="plain">浏览器本地数据</el-tag>
@@ -318,9 +318,7 @@ async function clearLocalSettings(): Promise<void> {
         <div class="memory-head">
           <div>
             <h2>通知推送</h2>
-            <p>
-              站内通知（指标异常、执行失败、技能学习）写库后同步推一份到 webhook，人不在电脑前也能收到。
-            </p>
+            <p>站内通知写库后同步外发到 webhook。</p>
           </div>
           <div class="memory-actions">
             <el-tag v-if="notifyConfigured" size="small" effect="plain" type="success">
@@ -359,11 +357,7 @@ async function clearLocalSettings(): Promise<void> {
           </el-button>
         </div>
 
-        <p class="notify-hint">
-          企业微信 / 飞书 / 钉钉群机器人可直接填 webhook，会自动按对应格式发送；其它平台（个人微信、QQ）
-          没有官方机器人接口，建议用自建接收端或 n8n、Server 酱等中转，按通用 JSON 接收 event、text 字段。
-          
-        </p>
+        <p class="notify-hint">企业微信 / 飞书 / 钉钉群机器人填地址即可，其它平台按通用 JSON 接收。</p>
       </section>
 
       <div class="list-panel">
@@ -382,7 +376,7 @@ async function clearLocalSettings(): Promise<void> {
               </div>
             </div>
             <div class="list-cell list-cell-sub">
-              本地最多保留最近 20 条消息；服务端按会话完整存档，可拉取最近 50 轮补齐展示。
+              本地保留最近 20 条，可从服务端补齐最近 50 轮。
             </div>
             <div class="list-cell list-actions manage-action">
               <el-button size="small" :loading="restoring" :disabled="!chatStore.sessionId" @click="restoreFromServer">
@@ -399,7 +393,7 @@ async function clearLocalSettings(): Promise<void> {
               </div>
             </div>
             <div class="list-cell list-cell-sub">
-              当前 {{ messageCount }} 条消息；仅重置当前会话，历史对话保留在侧边栏与回收站。
+              当前 {{ messageCount }} 条消息；仅重置当前会话。
             </div>
             <div class="list-cell list-actions manage-action">
               <el-button type="danger" plain size="small" :disabled="!messageCount" @click="clearConversation">
@@ -416,7 +410,7 @@ async function clearLocalSettings(): Promise<void> {
               </div>
             </div>
             <div class="list-cell list-cell-sub">
-              当前 {{ noticeCount }} 条通知，清空后顶部通知角标归零。
+              当前 {{ noticeCount }} 条通知。
             </div>
             <div class="list-cell list-actions manage-action">
               <el-button type="danger" plain size="small" :disabled="!noticeCount" @click="clearNotices">
@@ -433,7 +427,7 @@ async function clearLocalSettings(): Promise<void> {
               </div>
             </div>
             <div class="list-cell list-cell-sub">
-              {{ hasApiToken ? '已配置，问数请求会自动携带。' : '未配置；后端开启 API_TOKEN 鉴权时问数会返回 401，可在此填写。' }}
+              {{ hasApiToken ? '已配置，问数请求自动携带。' : '未配置；后端启用 API_TOKEN 鉴权时问数会 401。' }}
             </div>
             <div class="list-cell list-actions manage-action">
               <el-button size="small" @click="editApiToken">
@@ -450,7 +444,7 @@ async function clearLocalSettings(): Promise<void> {
               </div>
             </div>
             <div class="list-cell list-cell-sub">
-              移除浏览器保存的模型设置与访问令牌，主题偏好与对话记录保留。
+              移除浏览器保存的模型设置与访问令牌。
             </div>
             <div class="list-cell list-actions manage-action">
               <el-button size="small" @click="clearLocalSettings">清除</el-button>
@@ -463,7 +457,7 @@ async function clearLocalSettings(): Promise<void> {
         <div class="memory-head">
           <div>
             <h2>长期记忆</h2>
-            <p>只记录稳定偏好与画像，按相关度和时效召回；可按条删除或全部清空。</p>
+            <p>按相关度和时效召回，可单条删除或全部清空。</p>
           </div>
           <div class="memory-actions">
             <el-button size="small" :loading="memoryLoading" @click="loadMemories">刷新</el-button>
@@ -481,7 +475,7 @@ async function clearLocalSettings(): Promise<void> {
         </div>
         <div v-loading="memoryLoading" class="memory-list">
           <div v-if="!memories.length" class="memory-empty">
-            还没有长期记忆。聊天中明确说“记住……”后会自动沉淀。
+            暂无记忆，聊天中说“记住……”会自动沉淀。
           </div>
           <div v-for="item in memories" :key="item.id" class="memory-row">
             <div class="memory-body">

@@ -133,14 +133,15 @@ export const useTasksStore = defineStore('tasks', () => {
 
   async function changeMode(
     task: ScheduledTask,
-    mode: 'smart' | 'script',
+    mode: 'smart' | 'script' | 'sync',
   ): Promise<ScheduledTask | null> {
     if (modeBusy.value) return null
     modeBusy.value = task.id
     try {
       const updated = await setTaskMode(task.id, mode)
       replace(updated)
-      ElMessage.success(mode === 'script' ? '已切换为脚本通道' : '已切回智能模式')
+      const label = mode === 'script' ? '已切换为脚本通道' : mode === 'sync' ? '已切换为数据同步' : '已切回智能模式'
+      ElMessage.success(label)
       return updated
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '切换执行通道失败')

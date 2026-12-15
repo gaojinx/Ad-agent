@@ -16,6 +16,7 @@ from typing import Any
 from app.config import get_settings, web_model_profile
 from app.core import baselines as baseline_store
 from app.core import (
+    coverage,
     data_status,
     db,
     entity_resolver,
@@ -2260,6 +2261,13 @@ def gen_sql_node(state: AgentState) -> dict:
         if imported_range:
             start, end = imported_range
             time_matched = True
+    # 「最近 7 天」这类滚动窗口对齐到库里真正有数据的日期：
+    # 不做这一步就会拿 5 天数据当 7 天用（追踪码 8a1f5e2b 的连带发现）
+    aligned_start, aligned_end, range_note = coverage.align(
+        start, end, f"{original}\n{question}", time_matched=time_matched
+    )
+    if range_note:
+        start, end = aligned_start, aligned_end
     user_thresholds = _extract_user_thresholds(original)
     # 输入框显式引用的技能优先；未引用、已停用或已删除时回退关键词自动路由
     override = (state.get("skill_override") or "").strip()
@@ -2474,6 +2482,7 @@ def gen_sql_node(state: AgentState) -> dict:
                     "time_matched": time_matched,
                     "date_start": start.isoformat(),
                     "date_end": end.isoformat(),
+                    "range_note": range_note,
                     "user_thresholds": user_thresholds,
                     "entity_note": entity_note,
                     "entity_kind": entity_kind,
@@ -2542,6 +2551,7 @@ def gen_sql_node(state: AgentState) -> dict:
         "time_matched": time_matched,
         "date_start": start.isoformat(),
         "date_end": end.isoformat(),
+        "range_note": range_note,
         "user_thresholds": user_thresholds,
         "skill_name": skill_name,
         "entity_note": entity_note,
@@ -3422,6 +3432,10 @@ def _metric_answer(
 
 
 def _time_note(state: AgentState) -> str:
+    # 区间被对齐过时先讲清楚用了哪几天，避免用户把 N 天数据当 N+ 天看
+    range_note = str(state.get("range_note") or "").strip()
+    if range_note:
+        return f"> {range_note}\n\n"
     if state.get("time_matched", True):
         return ""
     return "> 未识别到明确时间范围，默认按最近 7 天统计。\n\n"
@@ -3944,7 +3958,7 @@ def gen_report_node(state: AgentState) -> dict:
     # 走模板兜底：清掉流式阶段可能的半截正文，由最终 report 整段替换
     stream_bus.reset()
     return {
-        "report": _entity_note_block(state) + _fallback_report(state),
+        "report": _entity_note_block(state) + _time_note(state) + _fallback_report(state),
         "thinking_resolved": fallback_mode,
         "thinking_reason": fallback_reason,
         "trace": _append_trace(

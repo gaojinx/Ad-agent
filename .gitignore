@@ -1,5 +1,7 @@
 # Python
 .env
+# 部署用 .env：含数据库密码与管理员口令，只提交 .env.example
+deploy/.env
 .venv/
 __pycache__/
 *.py[cod]
@@ -23,6 +25,8 @@ config/scheduler.lock
 config/skill_trash/
 config/skill_trash_index.json
 config/attachments/
+config/import_drop/
+config/import_drop_state.json
 
 # Frontend
 frontend/node_modules/

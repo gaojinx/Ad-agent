@@ -138,7 +138,7 @@ onMounted(() => load())
       <header class="page-head">
         <div class="page-title">
           <h1>回答反馈</h1>
-          <p>点赞与点踩会写入 MySQL 的 suggestion_feedback，并回流到日报提示词作为正负例。</p>
+          <p>好评与点踩会作为正负例改进日报。</p>
         </div>
         <div class="page-actions">
           <el-tag size="small" effect="plain">好评 {{ goodCount }}</el-tag>
@@ -150,7 +150,7 @@ onMounted(() => load())
       <section class="settings-card">
         <div class="settings-card-head">
           <h2>反馈记录</h2>
-          <span class="muted">共 {{ total }} 条 · 好评按 3 条作为正例、点踩按 5 条作为负例回流</span>
+          <span class="muted">共 {{ total }} 条 · 好评取 3 条为正例、点踩取 5 条为负例</span>
           <el-button
             class="head-action"
             type="danger"
@@ -187,7 +187,7 @@ onMounted(() => load())
           >
             <template #prefix><el-icon><Search /></el-icon></template>
           </el-input>
-          <span class="fb-toolbar-hint">按时间倒序，每页 {{ PAGE_SIZE }} 条</span>
+          <span class="fb-toolbar-hint">按时间倒序 · 共 {{ records.length }} 条</span>
         </div>
 
         <div v-if="records.length" class="fb-list">

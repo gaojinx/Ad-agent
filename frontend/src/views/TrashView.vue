@@ -440,10 +440,7 @@ async function purgeDetail(): Promise<void> {
       <header class="page-head">
         <div class="page-title">
           <h1>回收站</h1>
-          <p>
-            这里汇总所有被删除的对话、定时任务与技能，保留 {{ TRASH_RETENTION_DAYS }} 天，
-            到期自动清理；期间可恢复或彻底删除。
-          </p>
+          <p>保留 {{ TRASH_RETENTION_DAYS }} 天，到期自动清理。</p>
         </div>
         <div class="page-actions">
           <el-button

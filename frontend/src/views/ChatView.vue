@@ -344,7 +344,7 @@ watch(
           <strong>当前对话上下文已接近上限</strong>
           <p>
             已用约 {{ contextPressure.percent }}%（{{ contextPressure.usedK }}K /
-            {{ contextPressure.windowK }}K tokens）。新建对话会带入压缩后的上下文，删除旧对话不影响新对话。
+            {{ contextPressure.windowK }}K tokens），新建对话会带入压缩上下文。
           </p>
         </div>
         <el-button
@@ -410,7 +410,7 @@ watch(
             <div class="welcome-badge">NL2SQL · 安全执行</div>
             <h1>问一句话，拿到投放日报</h1>
             <p>
-              把「昨天哪个计划线索成本超标了」这类问题交给 Agent：自动生成受控 SQL、只读执行、识别异常并输出结论。
+              直接问，例如「昨天哪个计划线索成本超标了」。
             </p>
             <div class="welcome-groups">
               <div v-for="group in WELCOME_GROUPS" :key="group.title" class="welcome-group">

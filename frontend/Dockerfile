@@ -1,4 +1,5 @@
-FROM node:20-alpine AS build
+# 构建版本与 .github/workflows/ci.yml 的 node-version 保持一致
+FROM node:22-alpine AS build
 
 WORKDIR /app
 COPY package.json package-lock.json ./

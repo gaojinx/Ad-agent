@@ -104,9 +104,7 @@ onMounted(load)
       <header class="page-head">
         <div class="page-title">
           <h1>全部会话</h1>
-          <p>
-            管理员可查看所有账号的对话记录，普通用户只看到自己的会话；这里只读，不提供代改他人对话的操作。
-          </p>
+          <p>全部账号的会话记录，只读。</p>
         </div>
         <div class="page-actions">
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
