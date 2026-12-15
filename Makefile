@@ -1,4 +1,4 @@
-.PHONY: help install init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push backup
+.PHONY: help install init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push backup migrate migration
 
 help:
 	@echo "make install  安装依赖"
@@ -15,6 +15,8 @@ help:
 	@echo "make daily    生成当日投放日报到 reports/"
 	@echo "make daily-push 生成日报并推送企业微信"
 	@echo "make backup   备份数据库到 reports/backups（保留最近 10 份）"
+	@echo "make migrate       执行 Alembic 迁移到最新"
+	@echo "make migration m=x 新增一条手写迁移"
 
 install:
 	python -m pip install -r requirements.txt
@@ -64,6 +66,12 @@ lint:
 
 backup:
 	python scripts/backup_db.py
+
+migrate:
+	python -m alembic upgrade head
+
+migration:
+	python -m alembic revision -m "$(m)"
 
 daily:
 	python scripts/daily_report.py

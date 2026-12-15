@@ -28,3 +28,4 @@ mcp>=1.9
 sentence-transformers>=3.0; python_version < "3.14"  # 3.15+ 需手动安装（PyPI 已有 cp315 轮子）；CI/部署默认走内置哈希向量降级
 # 可选：trace 上报（默认关闭，写本地 jsonl）
 langfuse>=2.50; python_version < "3.14"
+alembic>=1.13

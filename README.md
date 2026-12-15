@@ -487,6 +487,22 @@ curl -X POST http://127.0.0.1:8000/tasks -H 'Content-Type: application/json' -d 
 
 > 已知边界：纯中文文件名会退化成表名 `imp_data`，第二个中文名文件会撞名报错——建议文件名用英文或拼音。
 
+## 数据库迁移（Alembic）
+
+schema 演进由 Alembic 管理（手写迁移，无 ORM 模型）：
+
+```bash
+alembic upgrade head        # 升到最新（新库部署用这个替代 init_db.py）
+alembic current             # 查看当前版本
+alembic stamp head          # 存量库一次性对齐版本（不执行 DDL）
+alembic revision -m "xxx"   # 新增迁移（手写 upgrade/downgrade）
+```
+
+- `0001_baseline`：10 张核心表（与 deploy/mysql/init/01_schema.sql 一致）
+- `0002_runtime_drift`：吸收运行时 ensure_column 漂移（app_user/user_memory/suggestion_feedback 三张表 + chat_session/ad_stat/imported_table 补列）
+- 运行时 ensure 逻辑保留为降级路径（幂等，与迁移不冲突）
+- Makefile：`make migrate`（升级）、`make migration m="描述"`（新增）
+
 ## 数据库备份
 
 ```bash
