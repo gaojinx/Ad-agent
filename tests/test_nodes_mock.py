@@ -5,23 +5,16 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from helpers import DisabledLLM
 
 from app.core import nodes
 from app.core.graph import public_response, run_agent
 from app.core.sql_guard import validate_sql
 
 
-class FakeLLM:
-    available = False
-    last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-
-    def chat(self, *args, **kwargs):
-        raise RuntimeError("LLM disabled in tests")
-
-
 @pytest.fixture(autouse=True)
 def disable_external_services(monkeypatch):
-    monkeypatch.setattr(nodes, "llm_client", FakeLLM())
+    monkeypatch.setattr(nodes, "llm_client", DisabledLLM())
     monkeypatch.setattr(nodes.db, "fetch_schema_columns", lambda: None)
     monkeypatch.setattr(
         nodes.db,
@@ -332,7 +325,7 @@ def test_general_question_spares_followup_tone():
 
 
 def test_intent_general_shortcut_skipped_with_history(monkeypatch):
-    class AvailableLLM(FakeLLM):
+    class AvailableLLM(DisabledLLM):
         available = True
 
     monkeypatch.setattr(nodes, "llm_client", AvailableLLM())
@@ -396,7 +389,7 @@ def test_meaningless_input_gets_friendly_reply():
 
 
 def test_uncertain_question_is_deferred_to_model(monkeypatch):
-    class AvailableLLM(FakeLLM):
+    class AvailableLLM(DisabledLLM):
         available = True
 
     monkeypatch.setattr(nodes, "llm_client", AvailableLLM())
@@ -433,7 +426,7 @@ def test_time_only_question_asks_for_metric():
 
 
 def test_general_answer_appends_guidance(monkeypatch):
-    class AnswerLLM(FakeLLM):
+    class AnswerLLM(DisabledLLM):
         available = True
 
         def chat(self, *args, **kwargs):
@@ -451,7 +444,7 @@ def test_general_answer_appends_guidance(monkeypatch):
 def test_general_answer_uses_quoted_context(monkeypatch):
     """引用上一条问答继续追问时，通用回答要看到引用内容，不能当成空问题。"""
 
-    class CaptureLLM(FakeLLM):
+    class CaptureLLM(DisabledLLM):
         available = True
 
         def __init__(self):
@@ -493,7 +486,7 @@ def test_general_answer_falls_back_when_model_unavailable():
 def test_gen_sql_recovers_reversed_date_range(monkeypatch):
     """日期写反时即使模型误判域外，也要按归一后的区间生成确定性 SQL。"""
 
-    class RejectLLM(FakeLLM):
+    class RejectLLM(DisabledLLM):
         available = True
 
         def chat(self, *args, **kwargs):
