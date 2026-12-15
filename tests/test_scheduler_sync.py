@@ -59,7 +59,7 @@ def test_sync_execution_success_flow(tmp_path, monkeypatch):
         lambda *a, **k: (result, "2026-12-14"),
     )
 
-    updated = scheduler._execute_locked(task["id"], "manual")
+    scheduler._execute_locked(task["id"], "manual")
 
     final = updates[-1]
     assert final["last_status"] == "success"

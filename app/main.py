@@ -120,9 +120,14 @@ async def lifespan(_: FastAPI):
     except Exception:
         pass
     scheduler.start()
+    # 文件夹半自动通道：CSV 丢 config/import_drop/ 自动入库（可 FOLDER_WATCH_ENABLED 关）
+    from app.core import folder_watch
+
+    folder_watch.start()
     try:
         yield
     finally:
+        folder_watch.stop()
         await scheduler.stop()
 
 
