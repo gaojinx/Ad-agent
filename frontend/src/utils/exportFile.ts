@@ -1,5 +1,6 @@
 import { http } from '@/api/http'
 import type { ColumnMeta } from '@/api/types'
+import { displayLabel } from '@/constants/fieldLabels'
 
 export type ExportFormat = 'xlsx' | 'csv' | 'docx' | 'pdf'
 
@@ -36,7 +37,7 @@ export function columnsFromMeta(columns: string[], columnMeta: ColumnMeta[]): Ex
     const meta = metaMap.get(key)
     return {
       key,
-      label: meta?.label ?? key,
+      label: displayLabel(key, meta?.label),
       type: meta?.type ?? 'string',
       precision: meta?.precision,
     }

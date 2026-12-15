@@ -201,39 +201,52 @@ export const useTasksStore = defineStore('tasks', () => {
     }
   }
 
-  async function restoreFromTrash(task: TrashedTask): Promise<void> {
-    if (trashBusy.value) return
+  async function restoreFromTrash(
+    task: TrashedTask,
+    options: { silent?: boolean } = {},
+  ): Promise<boolean> {
+    if (trashBusy.value) return false
     trashBusy.value = task.id
     try {
       const restored = await restoreTask(task.id)
       trash.value = trash.value.filter((item) => item.id !== task.id)
       tasks.value = [restored, ...tasks.value]
-      ElMessage.success(`已恢复任务「${task.name}」`)
+      if (!options.silent) ElMessage.success(`已恢复任务「${task.name}」`)
+      return true
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '恢复任务失败')
+      return false
     } finally {
       trashBusy.value = ''
     }
   }
 
-  async function purgeFromTrash(task: TrashedTask): Promise<void> {
-    if (trashBusy.value) return
-    try {
-      await ElMessageBox.confirm(
-        `彻底删除任务「${task.name}」？删除后不可恢复。`,
-        '彻底删除',
-        { confirmButtonText: '彻底删除', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
-      return
+  async function purgeFromTrash(
+    task: TrashedTask,
+    options: { confirm?: boolean; silent?: boolean } = {},
+  ): Promise<boolean> {
+    const { confirm = true, silent = false } = options
+    if (trashBusy.value) return false
+    if (confirm) {
+      try {
+        await ElMessageBox.confirm(
+          `彻底删除任务「${task.name}」？删除后不可恢复。`,
+          '彻底删除',
+          { confirmButtonText: '彻底删除', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        return false
+      }
     }
     trashBusy.value = task.id
     try {
       await purgeTask(task.id)
       trash.value = trash.value.filter((item) => item.id !== task.id)
-      ElMessage.success('已彻底删除')
+      if (!silent) ElMessage.success('已彻底删除')
+      return true
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '彻底删除失败')
+      return false
     } finally {
       trashBusy.value = ''
     }

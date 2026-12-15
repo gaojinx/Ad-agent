@@ -10,33 +10,44 @@ import type {
   McpServersResponse,
   McpTestResult,
   ExampleResponse,
+  FeedbackRecordsResponse,
   HealthResponse,
   KnowledgeItem,
+  MemoryItem,
+  MemoryListResponse,
+  ModelListRequest,
+  ModelListResult,
   ModelProfile,
   ParsedAttachment,
   PendingKnowledgeItem,
   PeriodChange,
   ImportResult,
   ImportTablesResponse,
+  ImportPreview,
   SessionSearchResponse,
   UsageSummary,
   ScheduledTask,
   ScheduledTaskPayload,
   SessionListResponse,
+  SessionScope,
+  SessionTrashResponse,
   SessionTurnsResponse,
   SettingsResponse,
+  SettingsTestRequest,
   SettingsTestResult,
   SettingsUpdate,
   SkillItem,
   SkillListResponse,
   SkillTrashResponse,
   StreamNodeEvent,
+  StreamDeltaEvent,
+  StreamToolEvent,
   TaskListResponse,
   TaskTrashResponse,
   TrashedSkill,
   TrashedTask,
 } from './types'
-import { ApiError, getApiToken, getSettingsToken, http } from './http'
+import { ApiError, getApiToken, getAuthToken, getSettingsToken, getUserId, http } from './http'
 
 type RawObject = Record<string, unknown>
 
@@ -103,6 +114,12 @@ function normalizeChat(raw: RawObject): ChatResponse {
     trace: Array.isArray(raw.trace) ? (raw.trace as ChatResponse['trace']) : [],
     latency_ms: Number(raw.latency_ms ?? 0),
     model: String(raw.model ?? ''),
+    answer_profile: String(raw.answer_profile ?? ''),
+    fallback_used: Boolean(raw.fallback_used),
+    web_lookup:
+      raw.web_lookup && typeof raw.web_lookup === 'object'
+        ? (raw.web_lookup as ChatResponse['web_lookup'])
+        : undefined,
     context_meta:
       raw.context_meta && typeof raw.context_meta === 'object'
         ? (raw.context_meta as ChatResponse['context_meta'])
@@ -144,6 +161,14 @@ export async function compactContext(
 
 export interface ChatStreamHandlers {
   onNode?: (event: StreamNodeEvent) => void
+  /** 模型思考增量（深度思考） */
+  onThinking?: (text: string) => void
+  /** 正文增量（逐 token） */
+  onContent?: (text: string) => void
+  /** 工具调用过程状态变化 */
+  onTool?: (event: StreamToolEvent) => void
+  /** 重试/降级：丢弃已渲染的流式正文 */
+  onReset?: () => void
   /** 网络中断后准备第 N 次重连（从 1 开始）；UI 可展示“正在重连” */
   onReconnect?: (attempt: number) => void
   /** 传入 AbortController.signal 可中断流式请求（停止生成） */
@@ -167,7 +192,7 @@ function isAbort(error: unknown): boolean {
 function isRetryableStreamError(error: unknown): boolean {
   if (isAbort(error)) return false
   if (error instanceof ApiError) {
-    if (error.code === 'STREAM_EMPTY') return true
+    if (error.code === 'STREAM_EMPTY' || error.code === 'BACKEND_UNAVAILABLE') return true
     return error.status === 502 || error.status === 503 || error.status === 504
   }
   return (
@@ -193,6 +218,7 @@ export async function postChatStream(
   const requestId = payload.request_id || createRequestId()
   const token = getSettingsToken()
   const apiToken = getApiToken()
+  const authToken = getAuthToken()
   let lastEventId = 0
   let result: ChatResponse | null = null
   let reconnectAttempt = 0
@@ -203,24 +229,39 @@ export async function postChatStream(
       Accept: 'text/event-stream',
     }
     if (token) headers['X-Settings-Token'] = token
+    if (authToken) headers['X-Auth-Token'] = authToken
     if (apiToken) headers.Authorization = `Bearer ${apiToken}`
+    const userId = getUserId()
+    if (userId) headers['X-User-Id'] = userId
     if (lastEventId > 0) headers['Last-Event-ID'] = String(lastEventId)
 
     const response = await fetch(`${base}/chat/stream`, {
       method: 'POST',
       headers,
+      // 登录态走 HttpOnly Cookie，SSE 也必须带上凭据
+      credentials: 'include',
       body: JSON.stringify({ ...payload, request_id: requestId }),
       signal: handlers.signal,
     })
     if (!response.ok || !response.body) {
+      const contentType = response.headers.get('content-type') ?? ''
+      const jsonError = contentType.includes('json')
       let detail = `请求失败（HTTP ${response.status}）`
-      try {
-        const data = (await response.json()) as { detail?: string }
-        if (data?.detail) detail = String(data.detail)
-      } catch {
-        /* 非 JSON 错误体忽略 */
+      if (jsonError) {
+        try {
+          const data = (await response.json()) as { detail?: string }
+          if (data?.detail) detail = String(data.detail)
+        } catch {
+          /* 非 JSON 错误体忽略 */
+        }
       }
-      throw new ApiError(detail, `HTTP_${response.status}`, response.status)
+      // Vite/网关在后端未启动时返回 HTML 500，这不是业务错误，按可重连处理
+      const gatewayDown = response.status >= 500 && !jsonError
+      throw new ApiError(
+        gatewayDown ? '后端服务暂不可用，正在自动重连…' : detail,
+        gatewayDown ? 'BACKEND_UNAVAILABLE' : `HTTP_${response.status}`,
+        response.status,
+      )
     }
 
     const reader = response.body.getReader()
@@ -235,11 +276,20 @@ export async function postChatStream(
       const seq = idLine ? Number(idLine.slice(3).trim()) : 0
       const event = JSON.parse(dataLine.slice(5).trim()) as
         | (StreamNodeEvent & { type: 'node' | 'node_start' })
+        | StreamDeltaEvent
         | { type: 'done'; response: RawObject }
         | { type: 'error'; message?: string }
       if (Number.isFinite(seq) && seq > 0) lastEventId = seq
       if (event.type === 'node' || event.type === 'node_start') {
         handlers.onNode?.({ ...event, seq })
+      } else if (event.type === 'thinking') {
+        handlers.onThinking?.(event.text)
+      } else if (event.type === 'content') {
+        handlers.onContent?.(event.text)
+      } else if (event.type === 'tool') {
+        handlers.onTool?.(event)
+      } else if (event.type === 'reset') {
+        handlers.onReset?.()
       } else if (event.type === 'done') result = normalizeChat(event.response)
       else if (event.type === 'error') {
         throw new ApiError(String(event.message ?? 'Agent 执行失败'), 'STREAM_ERROR')
@@ -292,20 +342,51 @@ export async function cancelChatStream(streamId: string): Promise<void> {
   }
 }
 
+/** 附件解析是纯上传、可安全重试：后端重启/网关 500 时自动重试，避免整轮对话直接失败。 */
+const MAX_PARSE_ATTEMPTS = 5
+
+function isRetryableParseError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    if (error.code === 'NETWORK_ERROR') return true
+    return error.status === 500 || error.status === 502 || error.status === 503 || error.status === 504
+  }
+  return (
+    error instanceof TypeError ||
+    (error instanceof Error && /network|fetch|load failed|connection/i.test(error.message))
+  )
+}
+
 export async function parseFile(file: File, requestId?: string): Promise<ParsedAttachment> {
   const form = new FormData()
   form.append('file', file)
-  // 不手动设置 Content-Type，交给 axios/浏览器补齐 multipart boundary
-  const { data } = await http.post<RawObject>('/files/parse', form, {
-    timeout: 60_000,
-    headers: requestId ? { 'X-Request-Id': requestId } : undefined,
-  })
-  return {
-    file_id: String(data.file_id ?? ''),
-    filename: String(data.filename ?? file.name),
-    kind: String(data.kind ?? ''),
-    row_count: Number(data.row_count ?? 0),
+  let lastError: unknown
+
+  for (let attempt = 1; attempt <= MAX_PARSE_ATTEMPTS; attempt += 1) {
+    try {
+      // 不手动设置 Content-Type，交给 axios/浏览器补齐 multipart boundary
+      const { data } = await http.post<RawObject>('/files/parse', form, {
+        timeout: 60_000,
+        headers: requestId ? { 'X-Request-Id': requestId } : undefined,
+      })
+      return {
+        file_id: String(data.file_id ?? ''),
+        filename: String(data.filename ?? file.name),
+        kind: String(data.kind ?? ''),
+        row_count: Number(data.row_count ?? 0),
+      }
+    } catch (error) {
+      lastError = error
+      if (!isRetryableParseError(error) || attempt === MAX_PARSE_ATTEMPTS) break
+      await wait(Math.min(500 * 2 ** (attempt - 1), 8_000))
+    }
   }
+
+  const reason = lastError instanceof Error ? lastError.message : '未知错误'
+  throw new ApiError(
+    `附件「${file.name}」解析失败：${reason}。请稍后重试或重新上传`,
+    'PARSE_FAILED',
+    lastError instanceof ApiError ? lastError.status : undefined,
+  )
 }
 
 export async function getHealth(): Promise<HealthResponse> {
@@ -326,6 +407,45 @@ export function submitFeedback(payload: {
     .post('/feedback', payload, { timeout: 10_000 })
     .then(() => undefined)
     .catch(() => undefined)
+}
+
+/** 撤回答反馈：取消点赞/点踩时同步删掉服务端评分（失败静默） */
+export function cancelFeedback(requestId: string): Promise<void> {
+  const key = (requestId || '').trim()
+  if (!key) return Promise.resolve()
+  return http
+    .delete(`/feedback/request/${encodeURIComponent(key)}`, { timeout: 10_000 })
+    .then(() => undefined)
+    .catch(() => undefined)
+}
+
+export async function getFeedbackRecords(params: {
+  rating?: '' | 'good' | 'bad'
+  q?: string
+  limit?: number
+  offset?: number
+} = {}): Promise<FeedbackRecordsResponse> {
+  const { data } = await http.get<FeedbackRecordsResponse>('/feedback/records', {
+    params: {
+      rating: params.rating || undefined,
+      q: params.q?.trim() || undefined,
+      limit: params.limit ?? 20,
+      offset: params.offset ?? 0,
+    },
+  })
+  return data
+}
+
+export async function deleteFeedbackRecord(recordId: number): Promise<number> {
+  const { data } = await http.delete<{ ok: boolean; id: number }>(`/feedback/records/${recordId}`)
+  return data.id
+}
+
+export async function clearFeedbackRecords(rating: 'good' | 'bad'): Promise<number> {
+  const { data } = await http.delete<{ ok: boolean; deleted: number }>('/feedback/records', {
+    params: { rating },
+  })
+  return data.deleted
 }
 
 export async function getExamples(): Promise<ExampleResponse> {
@@ -357,7 +477,21 @@ function normalizeSettings(raw: RawObject): SettingsResponse {
     llm_configured: Boolean(raw.llm_configured),
     llm_models: normalizeProfiles(raw.llm_models),
     llm_active_model: String(raw.llm_active_model ?? ''),
+    llm_vision_profile: String(raw.llm_vision_profile ?? ''),
+    llm_web_profile: String(raw.llm_web_profile ?? ''),
+    llm_fallback_profile: String(raw.llm_fallback_profile ?? ''),
     llm_context_window: Number(raw.llm_context_window ?? 128000),
+    web_search_enabled: raw.web_search_enabled === undefined ? true : Boolean(raw.web_search_enabled),
+    web_search_provider: String(raw.web_search_provider ?? 'bocha'),
+    web_search_api_key_masked: String(raw.web_search_api_key_masked ?? ''),
+    web_search_keys_masked:
+      raw.web_search_keys_masked && typeof raw.web_search_keys_masked === 'object'
+        ? (raw.web_search_keys_masked as Record<string, string>)
+        : {},
+    web_search_configured: Boolean(raw.web_search_configured),
+    web_search_max_results: Number(raw.web_search_max_results ?? 8),
+    web_search_recency: String(raw.web_search_recency ?? 'oneMonth'),
+    web_search_doubao_model: String(raw.web_search_doubao_model ?? ''),
     vision_model: String(raw.vision_model ?? ''),
     vision_configured: Boolean(raw.vision_configured),
     sql_timeout_sec: Number(raw.sql_timeout_sec ?? 10),
@@ -365,6 +499,9 @@ function normalizeSettings(raw: RawObject): SettingsResponse {
     mysql_host: String(raw.mysql_host ?? ''),
     mysql_port: Number(raw.mysql_port ?? 3306),
     mysql_db: String(raw.mysql_db ?? ''),
+    notify_webhook_masked: String(raw.notify_webhook_masked ?? ''),
+    notify_webhook_configured: Boolean(raw.notify_webhook_configured),
+    notify_webhook_platform: String(raw.notify_webhook_platform ?? ''),
     source: raw.source === 'browser' ? 'browser' : 'backend',
   }
 }
@@ -379,12 +516,51 @@ export async function updateSettings(payload: SettingsUpdate): Promise<SettingsR
   return normalizeSettings(data)
 }
 
-export async function testSettings(): Promise<SettingsTestResult> {
-  const { data } = await http.post<RawObject>('/settings/test')
+export async function testSettings(
+  payload: SettingsTestRequest = {},
+): Promise<SettingsTestResult> {
+  const { data } = await http.post<RawObject>('/settings/test', payload)
   return {
     ok: Boolean(data.ok),
     latency_ms: Number(data.latency_ms ?? 0),
     model: String(data.model ?? ''),
+    error: String(data.error ?? ''),
+  }
+}
+
+/** 用指定或已保存的 Key 试跑一次联网检索，验证可用性。 */
+export async function testWebSearchApi(payload: {
+  provider?: string
+  api_key?: string
+  max_results?: number
+  recency?: string
+  model?: string
+}): Promise<{ ok: boolean; count: number; error: string }> {
+  const { data } = await http.post<RawObject>('/settings/web-search/test', payload)
+  return {
+    ok: Boolean(data.ok),
+    count: Number(data.count ?? 0),
+    error: String(data.error ?? ''),
+  }
+}
+
+/** 测试通知外发 webhook：同步发一条测试消息，失败原因直接返回。 */
+export async function testNotifyWebhook(payload: {
+  url?: string
+}): Promise<{ ok: boolean; platform: string; message: string }> {
+  const { data } = await http.post<RawObject>('/settings/notify/test', payload)
+  return {
+    ok: Boolean(data.ok),
+    platform: String(data.platform ?? ''),
+    message: String(data.message ?? ''),
+  }
+}
+
+export async function listSettingsModels(payload: ModelListRequest): Promise<ModelListResult> {  const { data } = await http.post<RawObject>('/settings/models', payload)
+  const models = Array.isArray(data.models) ? data.models.map((item) => String(item)) : []
+  return {
+    ok: Boolean(data.ok),
+    models,
     error: String(data.error ?? ''),
   }
 }
@@ -727,8 +903,11 @@ export async function emptyTaskTrash(): Promise<number> {
 
 /* ---------- 会话上下文（服务端持久化记录） ---------- */
 
-export async function getSessions(limit = 50): Promise<SessionListResponse> {
-  const { data } = await http.get<RawObject>('/sessions', { params: { limit } })
+export async function getSessions(
+  limit = 50,
+  scope: SessionScope = 'mine',
+): Promise<SessionListResponse> {
+  const { data } = await http.get<RawObject>('/sessions', { params: { limit, scope } })
   const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
   return {
     items: items.map((item) => ({
@@ -736,13 +915,21 @@ export async function getSessions(limit = 50): Promise<SessionListResponse> {
       title: String(item.title ?? ''),
       turn_count: Number(item.turn_count ?? 0),
       updated_at: String(item.updated_at ?? ''),
+      pinned: Boolean(item.pinned),
+      owner_id: String(item.owner_id ?? ''),
+      owner_name: String(item.owner_name ?? ''),
+      owner_role: String(item.owner_role ?? ''),
     })),
   }
 }
 
-export async function getSessionTurns(sessionId: string, limit = 50): Promise<SessionTurnsResponse> {
+export async function getSessionTurns(
+  sessionId: string,
+  limit = 50,
+  scope: SessionScope = 'mine',
+): Promise<SessionTurnsResponse> {
   const { data } = await http.get<RawObject>(`/sessions/${encodeURIComponent(sessionId)}/turns`, {
-    params: { limit },
+    params: { limit, scope },
   })
   const turns = Array.isArray(data.turns) ? (data.turns as RawObject[]) : []
   return {
@@ -755,19 +942,73 @@ export async function getSessionTurns(sessionId: string, limit = 50): Promise<Se
       sql: String(turn.sql ?? ''),
       intent: String(turn.intent ?? ''),
       created_at: String(turn.created_at ?? ''),
+      request_id: String(turn.request_id ?? ''),
     })),
   }
 }
 
+/** 会话元信息（重命名/置顶）：服务端持久化，清缓存后仍保留 */
+export async function updateSessionMeta(
+  sessionId: string,
+  payload: { title?: string; pinned?: boolean },
+): Promise<void> {
+  await http.patch(`/sessions/${encodeURIComponent(sessionId)}`, payload)
+}
+
+/** 软删除：移入服务端回收站，30 天内可恢复 */
+export async function deleteSessionRemote(sessionId: string): Promise<void> {
+  await http.delete(`/sessions/${encodeURIComponent(sessionId)}`)
+}
+
+export async function getSessionTrash(limit = 100): Promise<SessionTrashResponse> {
+  const { data } = await http.get<RawObject>('/sessions/trash', { params: { limit } })
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return {
+    items: items.map((item) => ({
+      session_id: String(item.session_id ?? ''),
+      title: String(item.title ?? ''),
+      turn_count: Number(item.turn_count ?? 0),
+      updated_at: String(item.updated_at ?? ''),
+      deleted_at: String(item.deleted_at ?? ''),
+    })),
+  }
+}
+
+export async function restoreSessionRemote(sessionId: string): Promise<void> {
+  await http.post(`/sessions/${encodeURIComponent(sessionId)}/restore`)
+}
+
+export async function purgeSessionRemote(sessionId: string): Promise<void> {
+  await http.delete(`/sessions/trash/${encodeURIComponent(sessionId)}`)
+}
+
+export async function clearSessionTrashRemote(): Promise<void> {
+  await http.delete('/sessions/trash')
+}
+
 /* ---------- 真实数据导入（Excel/CSV -> imp_ 表，即刻可问数） ---------- */
+export interface ImportDataOptions {
+  /** 平台名：同一平台按日期合并到一张表 */
+  platform?: string
+  /** 指定已有目标表；留空按平台自动匹配/新建 */
+  tableName?: string
+  displayName?: string
+  /** 默认 true：按日期合并；false 时保留旧的整表覆盖逻辑 */
+  merge?: boolean
+  replace?: boolean
+}
 
 export async function importData(
   file: File,
-  displayName = '',
+  options: ImportDataOptions = {},
 ): Promise<ImportResult> {
   const form = new FormData()
   form.append('file', file)
-  if (displayName.trim()) form.append('display_name', displayName.trim())
+  if (options.platform?.trim()) form.append('platform', options.platform.trim())
+  if (options.tableName?.trim()) form.append('table_name', options.tableName.trim())
+  if (options.displayName?.trim()) form.append('display_name', options.displayName.trim())
+  if (options.merge !== false) form.append('merge', 'true')
+  if (options.replace) form.append('replace', 'true')
   // multipart 需覆盖实例默认 JSON Content-Type，让浏览器自动生成 boundary
   const { data } = await http.post<RawObject>('/data/import', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
@@ -777,13 +1018,44 @@ export async function importData(
   return {
     table_name: String(data.table_name ?? ''),
     display_name: String(data.display_name ?? ''),
+    platform: String(data.platform ?? ''),
     row_count: Number(data.row_count ?? 0),
+    imported_rows: Number(data.imported_rows ?? data.row_count ?? 0),
+    replaced_rows: Number(data.replaced_rows ?? 0),
     date_column: data.date_column ? String(data.date_column) : null,
+    dates: Array.isArray(data.dates) ? (data.dates as unknown[]).map((item) => String(item)) : [],
+    created: Boolean(data.created),
     columns: columns.map((col) => ({
       name: String(col.name ?? ''),
       type: String(col.type ?? ''),
       original: String(col.original ?? ''),
     })),
+  }
+}
+
+/** 预览导入表前 N 行（后端仅放行已登记的 imp_ 表） */
+export async function previewImportedTable(
+  tableName: string,
+  limit = 20,
+): Promise<ImportPreview> {
+  const { data } = await http.get<RawObject>(
+    `/data/tables/${encodeURIComponent(tableName)}/preview`,
+    { params: { limit } },
+  )
+  const rows = Array.isArray(data.rows) ? (data.rows as RawObject[]) : []
+  return {
+    table_name: String(data.table_name ?? tableName),
+    display_name: String(data.display_name ?? ''),
+    row_count: Number(data.row_count ?? 0),
+    columns: Array.isArray(data.columns) ? (data.columns as string[]) : [],
+    labels: (data.labels && typeof data.labels === 'object'
+      ? (data.labels as Record<string, string>)
+      : {}) as Record<string, string>,
+    rows: rows.map((row) => {
+      const flat: Record<string, unknown> = {}
+      for (const key of Object.keys(row)) flat[key] = row[key]
+      return flat
+    }),
   }
 }
 
@@ -796,6 +1068,8 @@ export async function getImportedTables(): Promise<ImportTablesResponse> {
       display_name: String(item.display_name ?? ''),
       source_file: String(item.source_file ?? ''),
       row_count: Number(item.row_count ?? 0),
+      platform: String(item.platform ?? ''),
+      last_import_at: String(item.last_import_at ?? ''),
       created_at: String(item.created_at ?? ''),
     })),
   }
@@ -841,4 +1115,50 @@ export async function searchSessions(q: string, limit = 20): Promise<SessionSear
       created_at: String(item.created_at ?? ''),
     })),
   }
+}
+
+/* ---------- 用户长期记忆 ---------- */
+
+function normalizeMemory(item: RawObject): MemoryItem {
+  return {
+    id: String(item.id ?? ''),
+    user_id: String(item.user_id ?? ''),
+    content: String(item.content ?? ''),
+    kind: String(item.kind ?? 'fact'),
+    importance: Number(item.importance ?? 0),
+    source_session_id: String(item.source_session_id ?? ''),
+    source_request_id: String(item.source_request_id ?? ''),
+    created_at: String(item.created_at ?? ''),
+    updated_at: String(item.updated_at ?? ''),
+    last_used_at: item.last_used_at ? String(item.last_used_at) : null,
+    expires_at: item.expires_at ? String(item.expires_at) : null,
+    deleted_at: item.deleted_at ? String(item.deleted_at) : null,
+  }
+}
+
+export async function listMemories(): Promise<MemoryListResponse> {
+  const { data } = await http.get<RawObject>('/memory')
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return {
+    items: items.map(normalizeMemory),
+    count: Number(data.count ?? items.length),
+    user_id: String(data.user_id ?? ''),
+  }
+}
+
+export async function createMemory(
+  content: string,
+  kind: MemoryItem['kind'] = 'fact',
+): Promise<MemoryItem> {
+  const { data } = await http.post<RawObject>('/memory', { content, kind })
+  return normalizeMemory(data)
+}
+
+export async function deleteMemory(id: string): Promise<void> {
+  await http.delete(`/memory/${encodeURIComponent(id)}`)
+}
+
+export async function clearMemories(): Promise<number> {
+  const { data } = await http.delete<RawObject>('/memory')
+  return Number(data.deleted ?? 0)
 }

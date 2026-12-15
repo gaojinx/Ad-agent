@@ -140,39 +140,52 @@ export const useSkillsStore = defineStore('skills', () => {
     }
   }
 
-  async function restoreFromTrash(skill: TrashedSkill): Promise<void> {
-    if (trashBusy.value) return
+  async function restoreFromTrash(
+    skill: TrashedSkill,
+    options: { silent?: boolean } = {},
+  ): Promise<boolean> {
+    if (trashBusy.value) return false
     trashBusy.value = skill.name
     try {
       const restored = await restoreSkill(skill.name)
       trash.value = trash.value.filter((item) => item.name !== skill.name)
       skills.value = [restored, ...skills.value]
-      ElMessage.success(`已恢复技能「${skill.title}」`)
+      if (!options.silent) ElMessage.success(`已恢复技能「${skill.title}」`)
+      return true
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '恢复技能失败')
+      return false
     } finally {
       trashBusy.value = ''
     }
   }
 
-  async function purgeFromTrash(skill: TrashedSkill): Promise<void> {
-    if (trashBusy.value) return
-    try {
-      await ElMessageBox.confirm(
-        `彻底删除技能「${skill.title}」？删除后不可恢复。`,
-        '彻底删除',
-        { confirmButtonText: '彻底删除', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
-      return
+  async function purgeFromTrash(
+    skill: TrashedSkill,
+    options: { confirm?: boolean; silent?: boolean } = {},
+  ): Promise<boolean> {
+    const { confirm = true, silent = false } = options
+    if (trashBusy.value) return false
+    if (confirm) {
+      try {
+        await ElMessageBox.confirm(
+          `彻底删除技能「${skill.title}」？删除后不可恢复。`,
+          '彻底删除',
+          { confirmButtonText: '彻底删除', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        return false
+      }
     }
     trashBusy.value = skill.name
     try {
       await purgeSkill(skill.name)
       trash.value = trash.value.filter((item) => item.name !== skill.name)
-      ElMessage.success('已彻底删除')
+      if (!silent) ElMessage.success('已彻底删除')
+      return true
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : '彻底删除失败')
+      return false
     } finally {
       trashBusy.value = ''
     }

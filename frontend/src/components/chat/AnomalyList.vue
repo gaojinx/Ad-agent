@@ -1,8 +1,51 @@
 <script setup lang="ts">
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
 import type { Anomaly } from '@/api/types'
 
-defineProps<{ anomalies: Anomaly[] }>()
+const props = defineProps<{ anomalies: Anomaly[] }>()
 const emit = defineEmits<{ (event: 'drill', question: string): void }>()
+
+/** 列表最多露出 10 条；超出的靠框内滚动，避免上百条异常把回答撑得极长 */
+const VISIBLE_LIMIT = 10
+const listRef = ref<HTMLElement | null>(null)
+/** null 表示不限制（10 条以内按内容自然铺开） */
+const limitHeight = ref<number | null>(null)
+
+function syncLimitHeight(): void {
+  const element = listRef.value
+  if (!element) return
+  const items = Array.from(element.querySelectorAll<HTMLElement>('.anomaly-item'))
+  if (items.length <= VISIBLE_LIMIT) {
+    limitHeight.value = null
+    return
+  }
+  // 用第 1 条到第 10 条的实测高度做上限，长名称换行时也能刚好露出 10 条
+  const first = items[0].getBoundingClientRect()
+  const last = items[VISIBLE_LIMIT - 1].getBoundingClientRect()
+  limitHeight.value = Math.ceil(last.bottom - first.top)
+}
+
+let observer: ResizeObserver | null = null
+
+onMounted(() => {
+  void nextTick(syncLimitHeight)
+  const element = listRef.value
+  if (element && typeof ResizeObserver !== 'undefined') {
+    observer = new ResizeObserver(() => syncLimitHeight())
+    observer.observe(element)
+  }
+})
+
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
+
+watch(
+  () => props.anomalies.length,
+  () => void nextTick(syncLimitHeight),
+)
 
 const CHANNEL_LABELS: Record<string, string> = {
   douyin: '抖音',
@@ -60,7 +103,13 @@ function followupQuestion(item: Anomaly): string {
 
     <p v-if="!anomalies.length" class="muted">未发现指标异常</p>
 
-    <div v-else class="anomaly-list">
+    <div
+      v-else
+      ref="listRef"
+      class="anomaly-list"
+      :class="{ scrollable: limitHeight !== null }"
+      :style="limitHeight !== null ? { maxHeight: `${limitHeight}px` } : undefined"
+    >
       <div
         v-for="(item, index) in anomalies"
         :key="`${item.metric}-${item.object}-${index}`"
@@ -101,5 +150,55 @@ function followupQuestion(item: Anomaly): string {
 .anomaly-hint {
   margin: 6px 0 0;
   font-size: 12px;
+}
+
+/* 超出 10 条时由脚本按实测高度限制，超出部分在框内滚动 */
+.anomaly-list.scrollable {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 10px;
+}
+
+/* 滚动条：上下箭头 + 胶囊滑块（不用 scrollbar-width，否则自定义样式会失效） */
+.anomaly-list.scrollable::-webkit-scrollbar {
+  width: 12px;
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 60%, transparent);
+  background-clip: padding-box;
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 85%, transparent);
+  background-clip: padding-box;
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-button:single-button {
+  display: block;
+  height: 13px;
+  background-color: transparent;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 9px 6px;
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6'%3E%3Cpath d='M4.5 0.5 9 6H0z' fill='%238b949e'/%3E%3C/svg%3E");
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6'%3E%3Cpath d='M0 0h9L4.5 5.5z' fill='%238b949e'/%3E%3C/svg%3E");
+}
+
+.anomaly-list.scrollable::-webkit-scrollbar-button:single-button:vertical:decrement:hover,
+.anomaly-list.scrollable::-webkit-scrollbar-button:single-button:vertical:increment:hover {
+  background-color: color-mix(in srgb, var(--muted) 16%, transparent);
 }
 </style>

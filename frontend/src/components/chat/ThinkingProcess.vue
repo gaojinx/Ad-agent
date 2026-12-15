@@ -55,6 +55,7 @@ const PENDING_ACTIONS: Record<string, string> = {
   gen_report: '生成结论',
   answer_attachment: '解读附件',
   general_answer: '组织回答',
+  config_answer: '读取项目配置',
   mcp_answer: '调用外部工具',
   action: '执行操作',
   trace_log: '整理结果',

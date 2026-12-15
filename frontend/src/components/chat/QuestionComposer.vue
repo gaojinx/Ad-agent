@@ -2,18 +2,19 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import { Check, Close, Document, Loading, Paperclip, Picture, Plus, Search, Top } from '@element-plus/icons-vue'
-
 import { ElMessage } from 'element-plus'
 
-import { getKnowledge, getSkills } from '@/api'
+import { getImportedTables, getKnowledge, getSkills } from '@/api'
 import type {
   AttachmentKind,
   AttachmentMeta,
   ChatReference,
+  ImportedTableItem,
   KnowledgeItem,
   QuoteRef,
   ScheduledTask,
   SkillItem,
+  ThinkingMode,
 } from '@/api/types'
 import { useHealthStore } from '@/stores/health'
 import { useTasksStore } from '@/stores/tasks'
@@ -26,7 +27,13 @@ const props = defineProps<{
   quote?: QuoteRef | null
 }>()
 const emit = defineEmits<{
-  (event: 'submit', question: string, attachments: AttachmentMeta[], references: ChatReference[]): void
+  (
+    event: 'submit',
+    question: string,
+    attachments: AttachmentMeta[],
+    references: ChatReference[],
+    thinkingMode: ThinkingMode,
+  ): void
   (event: 'remove-quote'): void
 }>()
 
@@ -41,6 +48,47 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const inputRef = ref<{ focus: () => void } | null>(null)
 const dragging = ref(false)
 const healthStore = useHealthStore()
+
+/* ---------- 回答模式：快速 / 深度思考 / 自动（记住上次选择） ---------- */
+const THINKING_MODE_KEY = 'ad-agent:thinking-mode'
+const THINKING_MODES: { value: ThinkingMode; label: string; hint: string }[] = [
+  { value: 'fast', label: '快速', hint: '直接作答，不产生思考 token，速度最快' },
+  { value: 'deep', label: '深度思考', hint: '先推理再作答，归因和对比更充分，耗时更长' },
+  { value: 'auto', label: '自动', hint: '由模型按问题难度与数据复杂度决定，必要时中途升级' },
+]
+// 归因、对比、诊断类问题开深度思考收益最大，命中时在快速模式下给一次轻提示
+const DEEP_HINT_PATTERN = /归因|原因|为什么|咋回事|对比|诊断|异常|排查|哪个计划|决策|策略|优化建议/
+
+function loadThinkingMode(): ThinkingMode {
+  try {
+    const saved = window.localStorage.getItem(THINKING_MODE_KEY)
+    return saved === 'deep' || saved === 'auto' ? saved : 'fast'
+  } catch {
+    return 'fast'
+  }
+}
+
+const thinkingMode = ref<ThinkingMode>(loadThinkingMode())
+const deepSuggested = computed(
+  () => thinkingMode.value === 'fast' && DEEP_HINT_PATTERN.test(text.value),
+)
+const thinkingHint = computed(() => {
+  const current = THINKING_MODES.find((item) => item.value === thinkingMode.value)
+  const base = current?.hint ?? ''
+  // 快速模式下命中归因/对比问句时，在提示里给一句切换建议，不打断输入
+  return deepSuggested.value ? `${base}；这类问题可切到深度思考` : base
+})
+
+function setThinkingMode(mode: ThinkingMode): void {
+  if (thinkingMode.value === mode) return
+  thinkingMode.value = mode
+  try {
+    window.localStorage.setItem(THINKING_MODE_KEY, mode)
+  } catch {
+    /* 隐私模式下写不进去，仅本次会话生效 */
+  }
+  focusInput()
+}
 
 /* ---------- 引用：技能 / 知识 / 指标口径 / 数据表 / 定时任务 ---------- */
 const MAX_REFS = 6
@@ -69,11 +117,19 @@ const METRICS: MetricOption[] = [
   { value: 'leads', label: '线索数', desc: '有效线索量' },
   { value: 'cpm', label: '千次展现成本', desc: '消耗 / 展现 × 1000' },
 ]
-const TABLES = [
+interface TableOption {
+  value: string
+  label: string
+  desc: string
+}
+const TABLES: TableOption[] = [
   { value: 'ad_stat', label: '投放明细表', desc: '按日 × 计划 × 创意' },
   { value: 'ad_plan', label: '计划表', desc: '计划名称、状态、出价' },
   { value: 'ad_creative', label: '创意表', desc: '素材、标题、类型' },
 ]
+const importedTables = ref<ImportedTableItem[]>([])
+const importedTablesLoading = ref(false)
+const PENDING_IMPORTED_TABLE_KEY = 'ad-agent:pending-imported-table'
 const TIME_OPTIONS = ['今天', '近 7 天', '近 30 天', '本月']
 
 const kindLabel: Record<ChatReference['type'], string> = {
@@ -99,10 +155,18 @@ const filteredMetrics = computed(() => {
     [item.label, item.value, item.desc].some((field) => field.toLowerCase().includes(query)),
   )
 })
+const tableOptions = computed<TableOption[]>(() => [
+  ...importedTables.value.map((item) => ({
+    value: item.table_name,
+    label: item.display_name || item.table_name,
+    desc: `数据源导入 · ${item.row_count} 行${item.source_file ? ` · ${item.source_file}` : ''}`,
+  })),
+  ...TABLES,
+])
 const filteredTables = computed(() => {
   const query = refQuery.value.trim().toLowerCase()
-  if (!query) return TABLES
-  return TABLES.filter((item) =>
+  if (!query) return tableOptions.value
+  return tableOptions.value.filter((item) =>
     [item.label, item.value, item.desc].some((field) => field.toLowerCase().includes(query)),
   )
 })
@@ -208,9 +272,23 @@ async function ensureKnowledge(): Promise<void> {
   }
 }
 
+/** 数据源导入表是动态的，打开引用菜单时刷新，导入后无需重载页面。 */
+async function ensureImportedTables(): Promise<void> {
+  if (importedTablesLoading.value) return
+  importedTablesLoading.value = true
+  try {
+    importedTables.value = (await getImportedTables()).items
+  } catch {
+    // 导入表加载失败不阻塞提问，仍可使用核心表
+  } finally {
+    importedTablesLoading.value = false
+  }
+}
+
 function openMenu(): void {
   void ensureSkills()
   void ensureKnowledge()
+  void ensureImportedTables()
   // 定时任务与侧栏共用 store；已加载时直接复用，避免每次打开菜单都请求
   if (!tasksStore.loaded && !tasksStore.loading) {
     void tasksStore.load()
@@ -229,7 +307,37 @@ function focusInput(): void {
   void nextTick(() => inputRef.value?.focus())
 }
 
-onMounted(focusInput)
+/** 数据源导入成功后，下一条问题自动带上刚导入的数据表引用。 */
+function consumePendingImportedTable(): void {
+  try {
+    const raw = window.localStorage.getItem(PENDING_IMPORTED_TABLE_KEY)
+    if (!raw) return
+    const item = JSON.parse(raw) as {
+      table_name?: string
+      display_name?: string
+      row_count?: number
+    }
+    if (item.table_name) {
+      const reference: ChatReference = {
+        type: 'table',
+        label: item.display_name || item.table_name,
+        value: item.table_name,
+      }
+      if (!isPicked(reference.type, reference.value, reference.label)) {
+        references.value = [...references.value, reference]
+      }
+      ElMessage({ message: `已带入刚导入的数据表：${reference.label}`, type: 'info', duration: 2200 })
+    }
+    window.localStorage.removeItem(PENDING_IMPORTED_TABLE_KEY)
+  } catch {
+    /* 损坏的本地缓存直接忽略 */
+  }
+}
+
+onMounted(() => {
+  focusInput()
+  consumePendingImportedTable()
+})
 
 watch(
   () => props.prefill,
@@ -335,7 +443,13 @@ function onPaste(event: ClipboardEvent): void {
 function submit(): void {
   if (!canSubmit.value) return
   // preview_url 所有权随消息移交（气泡内继续展示图片缩略图），发送前取消的附件才回收
-  emit('submit', text.value.trim(), [...attachments.value], [...references.value])
+  emit(
+    'submit',
+    text.value.trim(),
+    [...attachments.value],
+    [...references.value],
+    thinkingMode.value,
+  )
   attachments.value = []
   references.value = []
   text.value = ''
@@ -586,6 +700,28 @@ function onKeydown(event: KeyboardEvent): void {
       </el-popover>
 
       <span class="composer-hint">Enter 发送 · Ctrl + Enter 换行</span>
+
+      <el-tooltip
+        :content="thinkingHint"
+        placement="top"
+        :show-after="200"
+        :hide-after="0"
+      >
+        <div class="mode-capsule" role="group" aria-label="回答模式">
+          <button
+            v-for="item in THINKING_MODES"
+            :key="item.value"
+            type="button"
+            class="mode-btn"
+            :class="{ active: thinkingMode === item.value }"
+            :aria-pressed="thinkingMode === item.value"
+            @click="setThinkingMode(item.value)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+      </el-tooltip>
+
       <el-tooltip content="发送" placement="top" :show-after="150" :hide-after="0">
         <button
           class="send-btn"

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 
-import { Connection, Delete, EditPen, Plus, Upload } from '@element-plus/icons-vue'
+import { Connection, Delete, EditPen, Plus, Upload, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import {
@@ -11,6 +11,7 @@ import {
   getMcpServers,
   getSettings,
   importData,
+  previewImportedTable,
   testDbConnection,
   testMcpServer,
   updateMcpServers,
@@ -20,6 +21,7 @@ import {
 import { ApiError, setSettingsToken } from '@/api/http'
 import type {
   DbTestResult,
+  ImportPreview,
   ImportResult,
   ImportedTableItem,
   McpServerProfile,
@@ -32,7 +34,7 @@ const settings = ref<SettingsResponse | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const testingDb = ref(false)
-const dbTestResult = ref<DbTestResult | null>(null)
+let dbToast: { close: () => void } | null = null
 
 const form = reactive({
   sql_timeout_sec: 10,
@@ -41,10 +43,6 @@ const form = reactive({
   mysql_port: 3306,
   mysql_db: '',
 })
-
-const sourceLabel = computed(() =>
-  settings.value?.source === 'browser' ? '浏览器本地' : '后端持久化',
-)
 
 const baseline = ref('')
 
@@ -116,6 +114,9 @@ function validateForm(): string | null {
 }
 
 async function save(silent = false): Promise<boolean> {
+  // 防止快速连点造成多次保存请求互相覆盖
+  if (saving.value) return false
+
   const message = validateForm()
   if (message) {
     if (!silent) ElMessage.warning(message)
@@ -148,29 +149,54 @@ async function save(silent = false): Promise<boolean> {
   }
 }
 
+function notifyDbTest(result: DbTestResult): void {
+  const latency = result.latency_ms > 0 ? `延迟 ${result.latency_ms} ms` : '连接正常'
+  dbToast?.close()
+  dbToast = ElMessage({
+    type: result.ok ? 'success' : 'error',
+    message: result.ok
+      ? `数据库连接成功 · ${latency}`
+      : `数据库连接失败 · ${result.message || '请检查数据库配置'}`,
+    duration: result.ok ? 2200 : 4200,
+    showClose: !result.ok,
+    grouping: true,
+  })
+}
+
 /** 用当前（未保存的）表单值直接测连通性，便于先验证再保存 */
 async function runDbTest(useForm: boolean): Promise<void> {
+  // 同一时间只允许一次“保存 + 测试”，避免连点时请求重叠、提示反复出现
+  if (testingDb.value || saving.value) return
+
   testingDb.value = true
-  dbTestResult.value = null
   try {
     if (useForm) {
       // 先保存再测试：/settings/test-db 读取的是后端生效配置
-      const saved = await save(true)
-      if (!saved) return
+      // 表单没有改动时不重复保存，直接测试当前后端配置
+      const needsSave = !settings.value || dirty.value
+      if (needsSave) {
+        const saved = await save(true)
+        if (!saved) return
+      }
     }
-    dbTestResult.value = await testDbConnection()
+    notifyDbTest(await testDbConnection())
   } catch (error) {
     if (!(error instanceof ApiError) || error.status !== 401) {
-      dbTestResult.value = {
+      notifyDbTest({
         ok: false,
         latency_ms: 0,
         message: error instanceof Error ? error.message : '连接失败',
-      }
+      })
     }
   } finally {
     testingDb.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  dbToast?.close()
+  dbToast = null
+})
 
 onBeforeRouteLeave(async () => {
   if (!dirty.value) return true
@@ -195,10 +221,48 @@ onMounted(() => {
 /* ---------- 真实数据导入 ---------- */
 
 const IMPORT_ACCEPT = '.csv,.tsv,.xlsx,.xls'
+const IMPORT_PLATFORMS = [
+  '巨量引擎',
+  '巨量千川',
+  '抖音',
+  '快手',
+  '小红书',
+  '腾讯广告',
+  '百度营销',
+  '哔哩哔哩',
+  '知乎',
+  '微博',
+]
 const importing = ref(false)
 const importDisplayName = ref('')
+const importPlatform = ref('')
+const importTarget = ref('')
 const importResult = ref<ImportResult | null>(null)
 const importedTables = ref<ImportedTableItem[]>([])
+
+const selectedImportTarget = computed(() =>
+  importedTables.value.find((item) => item.table_name === importTarget.value),
+)
+const effectiveImportPlatform = computed(
+  () => importPlatform.value.trim() || selectedImportTarget.value?.platform || '',
+)
+const autoMatchedTable = computed(() =>
+  importedTables.value.find(
+    (item) => item.platform && item.platform === importPlatform.value.trim(),
+  ),
+)
+const importReady = computed(() => Boolean(effectiveImportPlatform.value))
+
+function onImportTargetChange(): void {
+  importResult.value = null
+  if (selectedImportTarget.value?.platform) {
+    importPlatform.value = selectedImportTarget.value.platform
+  }
+}
+
+function onImportPlatformChange(): void {
+  importResult.value = null
+}
 
 async function loadImported(): Promise<void> {
   try {
@@ -208,13 +272,49 @@ async function loadImported(): Promise<void> {
   }
 }
 
-/** el-upload 自定义上传：文件 + 可选展示名 -> 后端建表 */
+/** 从已有表行直接进入“追加今天数据”，避免再去下拉里找表 */
+function prepareImport(item: ImportedTableItem): void {
+  importTarget.value = item.table_name
+  if (item.platform) importPlatform.value = item.platform
+  importResult.value = null
+  ElMessage.info(`已选择「${item.display_name || item.table_name}」，请选择要合并的文件`)
+}
+
+/** el-upload 自定义上传：平台 + 文件 -> 按日期合并到平台表；同一天覆盖，新日期追加 */
 async function runImport(options: { file: File }): Promise<void> {
+  const platform = effectiveImportPlatform.value
+  if (!platform) {
+    ElMessage.warning('请先选择或输入平台，才能按平台合并到一张表')
+    return
+  }
   importing.value = true
   importResult.value = null
   try {
-    importResult.value = await importData(options.file, importDisplayName.value)
-    ElMessage.success(`已导入 ${importResult.value.row_count} 行，现在可以直接问它了`)
+    const result = await importData(options.file, {
+      platform,
+      tableName: importTarget.value || undefined,
+      displayName: importDisplayName.value,
+      merge: true,
+    })
+    importResult.value = result
+    // 导入后下一条对话自动带入这张表，避免“数据源导入的”仍被旧表/核心表抢走
+    try {
+      localStorage.setItem(
+        'ad-agent:pending-imported-table',
+        JSON.stringify({
+          table_name: result.table_name,
+          display_name: result.display_name,
+          row_count: result.row_count,
+        }),
+      )
+    } catch {
+      /* localStorage 不可用时忽略，不阻塞导入 */
+    }
+    ElMessage.success(
+      result.created
+        ? `已创建 ${result.table_name}，导入 ${result.imported_rows} 行`
+        : `已合并到 ${result.table_name}：导入 ${result.imported_rows} 行，替换旧数据 ${result.replaced_rows} 行`,
+    )
     importDisplayName.value = ''
     await loadImported()
   } catch (error) {
@@ -223,6 +323,34 @@ async function runImport(options: { file: File }): Promise<void> {
     }
   } finally {
     importing.value = false
+  }
+}
+
+/* ---------- 导入表预览 ---------- */
+
+const previewVisible = ref(false)
+const previewLoading = ref(false)
+const previewData = ref<ImportPreview | null>(null)
+const PREVIEW_LIMIT = 20
+
+/** 列头优先显示原始中文列名，无映射时退化字段名 */
+function previewLabel(column: string): string {
+  return previewData.value?.labels?.[column] ?? column
+}
+
+async function openPreview(item: ImportedTableItem): Promise<void> {
+  previewData.value = null
+  previewVisible.value = true
+  previewLoading.value = true
+  try {
+    previewData.value = await previewImportedTable(item.table_name, PREVIEW_LIMIT)
+  } catch (error) {
+    previewVisible.value = false
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '预览失败')
+    }
+  } finally {
+    previewLoading.value = false
   }
 }
 
@@ -252,6 +380,8 @@ const mcpServers = ref<McpServerProfile[]>([])
 const mcpLoading = ref(false)
 const mcpTestingName = ref('')
 const mcpTestResult = ref<{ name: string; result: McpTestResult } | null>(null)
+const batchTesting = ref(false)
+const mcpTestStatuses = ref<Record<string, McpTestResult>>({})
 
 const mcpEditorVisible = ref(false)
 const mcpEditingIndex = ref(-1)
@@ -445,6 +575,10 @@ async function toggleMcp(index: number): Promise<void> {
   }
 }
 
+function rememberMcpTest(name: string, result: McpTestResult): void {
+  mcpTestStatuses.value = { ...mcpTestStatuses.value, [name]: result }
+}
+
 async function runMcpTest(index: number): Promise<void> {
   const server = mcpServers.value[index]
   if (!server) return
@@ -452,22 +586,93 @@ async function runMcpTest(index: number): Promise<void> {
   mcpTestResult.value = null
   try {
     const result = await testMcpServer(server.name)
+    rememberMcpTest(server.name, result)
     mcpTestResult.value = { name: server.name, result }
   } catch (error) {
     if (!(await handleAuthError(error))) {
-      mcpTestResult.value = {
-        name: server.name,
-        result: {
-          ok: false,
-          latency_ms: 0,
-          tools: [],
-          error: error instanceof Error ? error.message : '连接失败',
-        },
+      const result: McpTestResult = {
+        ok: false,
+        latency_ms: 0,
+        tools: [],
+        error: error instanceof Error ? error.message : '连接失败',
       }
+      rememberMcpTest(server.name, result)
+      mcpTestResult.value = { name: server.name, result }
     }
   } finally {
     mcpTestingName.value = ''
   }
+}
+
+/** 一键测试数据库和全部启用的 MCP 服务，结果保留在每行状态里 */
+async function runAllTests(): Promise<void> {
+  if (batchTesting.value || mcpTestingName.value || testingDb.value || saving.value) return
+  const targets = mcpServers.value.filter((server) => server.enabled)
+
+  batchTesting.value = true
+  const failed: string[] = []
+  let passed = 0
+  try {
+    // 数据库测试读取后端已保存的配置；表单有改动时先静默保存
+    if (!settings.value || dirty.value) {
+      const saved = await save(true)
+      if (!saved) {
+        ElMessage.warning('数据库配置保存失败，已取消一键测试')
+        return
+      }
+    }
+
+    testingDb.value = true
+    try {
+      const dbResult = await testDbConnection()
+      if (dbResult.ok) passed += 1
+      else failed.push('数据库')
+    } catch {
+      failed.push('数据库')
+    } finally {
+      testingDb.value = false
+    }
+
+    for (const server of targets) {
+      mcpTestingName.value = server.name
+      try {
+        const result = await testMcpServer(server.name)
+        rememberMcpTest(server.name, result)
+        if (result.ok) passed += 1
+        else failed.push(server.name)
+      } catch (error) {
+        rememberMcpTest(server.name, {
+          ok: false,
+          latency_ms: 0,
+          tools: [],
+          error: error instanceof Error ? error.message : '连接失败',
+        })
+        failed.push(server.name)
+      }
+    }
+  } finally {
+    mcpTestingName.value = ''
+    testingDb.value = false
+    batchTesting.value = false
+  }
+
+  const total = 1 + targets.length
+  if (!failed.length) {
+    ElMessage({
+      type: 'success',
+      message: `已测试 ${total} 项服务（数据库 + MCP），全部通过`,
+      duration: 2600,
+      grouping: true,
+    })
+    return
+  }
+  ElMessage({
+    type: passed ? 'warning' : 'error',
+    message: `已测试 ${total} 项服务：${passed} 个通过，${failed.length} 个失败（${failed.join('、')}）`,
+    duration: 4600,
+    showClose: true,
+    grouping: true,
+  })
 }
 </script>
 
@@ -480,22 +685,31 @@ async function runMcpTest(index: number): Promise<void> {
           <p>配置数据库连接与查询约束，保存后对新请求生效。</p>
         </div>
         <div class="page-actions">
-          <el-tag size="small" effect="plain">{{ sourceLabel }}</el-tag>
           <el-tag v-if="dirty" size="small" type="warning" effect="light">未保存</el-tag>
-          <el-button :loading="loading" @click="load">重置</el-button>
-          <el-button :loading="testingDb || saving" @click="runDbTest(true)">保存并测试连接</el-button>
-          <el-button type="primary" :loading="saving" :disabled="!dirty" @click="save()">
+          <el-button
+            :loading="loading"
+            :disabled="testingDb || batchTesting"
+            @click="load"
+          >重置</el-button>
+          <el-button
+            class="batch-test-button"
+            title="测试数据库和全部启用的 MCP 服务"
+            :loading="batchTesting"
+            :disabled="batchTesting || Boolean(mcpTestingName) || testingDb || saving"
+            @click="runAllTests"
+          >
+            一键测试
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="saving"
+            :disabled="!dirty || saving || testingDb || batchTesting"
+            @click="save()"
+          >
             保存设置
           </el-button>
         </div>
       </header>
-
-      <div v-if="dbTestResult" class="callout" :class="dbTestResult.ok ? '' : 'danger'">
-        <strong>
-          {{ dbTestResult.ok ? '数据库连接成功' : '数据库连接失败' }}
-        </strong>
-        <p>{{ dbTestResult.message || `延迟 ${dbTestResult.latency_ms} ms` }}</p>
-      </div>
 
       <el-alert
         v-if="usingMock"
@@ -511,7 +725,14 @@ async function runMcpTest(index: number): Promise<void> {
           <section class="settings-card">
             <div class="settings-card-head">
               <h2>数据库</h2>
-              <span class="muted">MySQL 连接目标（账号密码请改 .env）</span>
+              <el-button
+                size="small"
+                :loading="testingDb"
+                :disabled="saving || batchTesting"
+                @click="runDbTest(true)"
+              >
+                测试数据库
+              </el-button>
             </div>
 
             <el-form-item label="主机">
@@ -571,38 +792,95 @@ async function runMcpTest(index: number): Promise<void> {
       <section class="settings-card import-card">
         <div class="settings-card-head">
           <h2>导入真实数据</h2>
-          <span class="muted">投放后台导出的 Excel/CSV 直接变成可问数的表（列名自动转写为英文）</span>
+          <span class="muted">同一平台每天导入一次，自动按日期合并到一张表</span>
         </div>
 
         <div class="import-controls">
-          <el-input
-            v-model="importDisplayName"
-            placeholder="展示名（可选，如：巨量引擎周报）"
-            maxlength="64"
-            class="import-name"
-          />
+          <div class="import-field import-platform">
+            <span class="import-label">平台 <em>*</em></span>
+            <el-select
+              v-model="importPlatform"
+              filterable
+              allow-create
+              default-first-option
+              placeholder="选择或输入平台"
+              class="full-width"
+              @change="onImportPlatformChange"
+            >
+              <el-option
+                v-for="platform in IMPORT_PLATFORMS"
+                :key="platform"
+                :label="platform"
+                :value="platform"
+              />
+            </el-select>
+          </div>
+          <div class="import-field import-target">
+            <span class="import-label">导入到</span>
+            <el-select
+              v-model="importTarget"
+              clearable
+              placeholder="自动匹配平台表"
+              class="full-width"
+              @change="onImportTargetChange"
+            >
+              <el-option label="自动（同一平台一张表）" value="" />
+              <el-option
+                v-for="item in importedTables"
+                :key="item.table_name"
+                :label="`${item.display_name || item.table_name} · ${item.table_name}${item.platform ? '' : '（未标记平台）'}`"
+                :value="item.table_name"
+              />
+            </el-select>
+          </div>
+          <div class="import-field import-name">
+            <span class="import-label">展示名</span>
+            <el-input
+              v-model="importDisplayName"
+              placeholder="可选，如：巨量引擎投放"
+              maxlength="64"
+            />
+          </div>
           <el-upload
             :accept="IMPORT_ACCEPT"
             :show-file-list="false"
             :http-request="runImport"
-            :disabled="importing"
+            :disabled="importing || !importReady"
             class="import-uploader"
           >
-            <el-button type="primary" plain :icon="Upload" :loading="importing">
+            <el-button type="primary" plain :icon="Upload" :loading="importing" :disabled="!importReady">
               {{ importing ? '导入中…' : '选择文件导入' }}
             </el-button>
           </el-upload>
         </div>
         <div class="field-hint">
-          <span>支持 CSV/TSV/Excel，≤10MB、≤20 万行；中文列名自动映射为语义英文（消耗→cost、日期→stat_date）</span>
+          <span>
+            按「平台 + 日期」合并：重复导入同一天会替换当天旧数据，新日期自动追加，不会重复；文件没有平台列时自动补 platform。
+          </span>
+        </div>
+        <div
+          v-if="importPlatform && autoMatchedTable && !importTarget && !importResult"
+          class="field-hint import-match-hint"
+        >
+          <span>将合并到已有表 <code>{{ autoMatchedTable.table_name }}</code>（{{ autoMatchedTable.row_count }} 行）</span>
+        </div>
+        <div v-if="selectedImportTarget && !selectedImportTarget.platform" class="field-hint import-warn-hint">
+          <span>该表尚未标记平台；首次合并会按上方平台归组，请确认平台选择正确。</span>
         </div>
 
         <div v-if="importResult" class="callout import-result">
           <strong>
-            已导入 {{ importResult.display_name }} → 表 {{ importResult.table_name }}
-            （{{ importResult.row_count }} 行{{ importResult.date_column ? '，日期列 ' + importResult.date_column : '' }}）
+            {{ importResult.created ? '已创建' : '已合并' }}
+            {{ importResult.display_name }} → 表 {{ importResult.table_name }}
           </strong>
-          <p class="muted">现在可以去「智能问数」直接问它，例如：{{ importResult.display_name }}里消耗最高的是哪个？</p>
+          <p class="muted">
+            本次 {{ importResult.imported_rows }} 行<template v-if="importResult.replaced_rows">，
+            替换同日期旧数据 {{ importResult.replaced_rows }} 行</template>；表内共 {{ importResult.row_count }} 行
+          </p>
+          <p v-if="importResult.dates.length" class="muted">
+            覆盖日期：{{ importResult.dates.join('、') }}
+          </p>
+          <p class="muted">以后每天继续导入同一平台，会自动合并进这张表，直接问整张表即可。</p>
           <div class="import-mapping">
             <span v-for="col in importResult.columns" :key="col.name" class="import-map-chip">
               {{ col.original }} → <code>{{ col.name }}</code>
@@ -611,17 +889,66 @@ async function runMcpTest(index: number): Promise<void> {
         </div>
 
         <div v-if="importedTables.length" class="import-list">
-          <div v-for="item in importedTables" :key="item.table_name" class="import-row">
+          <div v-for="item in importedTables" class="import-row">
             <div class="import-row-main">
-              <strong>{{ item.display_name || item.table_name }}</strong>
+              <div class="import-row-title">
+                <strong>{{ item.display_name || item.table_name }}</strong>
+                <el-tag v-if="item.platform" size="small" effect="plain" round>
+                  {{ item.platform }}
+                </el-tag>
+              </div>
               <span class="muted">
-                {{ item.table_name }} · {{ item.row_count }} 行 · {{ item.source_file || '手工导入' }}
+                {{ item.table_name }} · {{ item.row_count }} 行 ·
+                {{ item.source_file || '手工导入' }}
               </span>
             </div>
-            <el-button size="small" :icon="Delete" type="danger" plain @click="removeImported(item)" />
+            <div class="import-row-actions">
+              <el-button size="small" @click="prepareImport(item)">追加数据</el-button>
+              <el-button
+                size="small"
+                :icon="View"
+                type="primary"
+                plain
+                @click="openPreview(item)"
+              >
+                预览
+              </el-button>
+              <el-button size="small" :icon="Delete" type="danger" plain @click="removeImported(item)" />
+            </div>
           </div>
         </div>
       </section>
+
+      <el-dialog
+        v-model="previewVisible"
+        :title="previewData ? `预览 ${previewData.display_name || previewData.table_name}` : '预览'"
+        width="72%"
+        top="6vh"
+        append-to-body
+      >
+        <div v-loading="previewLoading" class="preview-body">
+          <el-table
+            v-if="previewData"
+            :data="previewData.rows"
+            size="small"
+            border
+            stripe
+            max-height="60vh"
+          >
+            <el-table-column
+              v-for="column in previewData.columns"
+              :key="column"
+              :prop="column"
+              :label="previewLabel(column)"
+              min-width="120"
+              show-overflow-tooltip
+            />
+          </el-table>
+          <p v-if="previewData" class="muted preview-note">
+            共 {{ previewData.row_count }} 行，预览前 {{ previewData.rows.length }} 行；完整数据去「智能问数」查询
+          </p>
+        </div>
+      </el-dialog>
 
       <section class="settings-card mcp-card">
         <div class="settings-card-head">
@@ -633,6 +960,7 @@ async function runMcpTest(index: number): Promise<void> {
             type="primary"
             plain
             :icon="Plus"
+            :disabled="batchTesting"
             @click="openAddMcp"
           >
             添加服务
@@ -654,6 +982,17 @@ async function runMcpTest(index: number): Promise<void> {
                 >
                   {{ server.enabled ? '启用中' : '已停用' }}
                 </el-tag>
+                <span
+                  v-if="mcpTestStatuses[server.name]"
+                  class="mcp-status"
+                  :class="mcpTestStatuses[server.name].ok ? 'ok' : 'bad'"
+                >
+                  {{
+                    mcpTestStatuses[server.name].ok
+                      ? `测试通过 · ${mcpTestStatuses[server.name].latency_ms} ms`
+                      : '测试失败'
+                  }}
+                </span>
               </div>
               <p class="mcp-desc" :title="server.transport === 'stdio' ? `${server.command} ${server.args.join(' ')}` : server.url">
                 {{ server.transport === 'stdio' ? `${server.command} ${server.args.join(' ')}` : server.url }}
@@ -663,16 +1002,29 @@ async function runMcpTest(index: number): Promise<void> {
               <el-button
                 size="small"
                 :loading="mcpTestingName === server.name"
+                :disabled="batchTesting"
                 :icon="Connection"
                 @click="runMcpTest(index)"
               >
                 测试
               </el-button>
-              <el-button size="small" @click="toggleMcp(index)">
+              <el-button size="small" :disabled="batchTesting" @click="toggleMcp(index)">
                 {{ server.enabled ? '停用' : '启用' }}
               </el-button>
-              <el-button size="small" :icon="EditPen" @click="openEditMcp(index)" />
-              <el-button size="small" :icon="Delete" type="danger" plain @click="removeMcp(index)" />
+              <el-button
+                size="small"
+                :icon="EditPen"
+                :disabled="batchTesting"
+                @click="openEditMcp(index)"
+              />
+              <el-button
+                size="small"
+                :icon="Delete"
+                type="danger"
+                plain
+                :disabled="batchTesting"
+                @click="removeMcp(index)"
+              />
             </div>
           </div>
           <p v-if="!mcpServers.length && !mcpLoading" class="muted mcp-empty">

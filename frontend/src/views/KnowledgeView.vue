@@ -322,7 +322,7 @@ onMounted(() => {
 }
 
 .knowledge-section {
-  margin-top: 26px;
+  margin-top: 16px;
 }
 
 .knowledge-section-head {
@@ -330,7 +330,7 @@ onMounted(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 12px;
+  margin-bottom: 16px;
 }
 
 .knowledge-section-head h2 {

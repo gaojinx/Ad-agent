@@ -18,7 +18,7 @@ import AnswerCard from '@/components/chat/AnswerCard.vue'
 import ContextCarryCard from '@/components/chat/ContextCarryCard.vue'
 import QuestionComposer from '@/components/chat/QuestionComposer.vue'
 import { WELCOME_GROUPS } from '@/constants/examples'
-import type { AttachmentMeta, ChatReference, QuoteRef } from '@/api/types'
+import type { AttachmentMeta, ChatReference, QuoteRef, ThinkingMode } from '@/api/types'
 import type { ChatMessage, QueuedItem } from '@/stores/chat'
 import { useChatStore } from '@/stores/chat'
 import { useHealthStore } from '@/stores/health'
@@ -45,6 +45,50 @@ const contextWindowTip = computed(() => {
   return `模型 ${meta.model || '-'} · 约 ${usedK}K / ${windowK}K tokens · 接近预算时自动压缩旧轮次${compactNote}`
 })
 
+/** 接近窗口上限时提醒续开；上下文窗口在「设置 → AI 模型」中按模型调整。 */
+const contextPressure = computed(() => {
+  const meta = store.activeContextMeta
+  if (!meta?.window || !store.hasMessages) return null
+  const used = Math.max(0, Number(meta.used_tokens) || 0)
+  const ratio = Math.max(0, Math.min(1, Number(meta.ratio) || used / meta.window || 0))
+  return {
+    ratio,
+    percent: Math.max(1, Math.round(ratio * 100)),
+    usedK: Math.max(1, Math.round(used / 1000)),
+    windowK: Math.max(1, Math.round(meta.window / 1000)),
+  }
+})
+const showContextWarning = computed(
+  () => !!contextPressure.value && contextPressure.value.ratio >= 0.75 && !store.activeTask,
+)
+const taskContextHint = computed(() =>
+  contextPressure.value && contextPressure.value.ratio >= 0.75
+    ? '上下文接近上限，建议新建对话继续'
+    : '已在任务上下文中，直接说「运行」「停用」或继续追问',
+)
+const carryingConversation = ref(false)
+
+async function startCarryConversation(): Promise<void> {
+  if (carryingConversation.value) return
+  carryingConversation.value = true
+  try {
+    if (store.activeTask) {
+      await startNewTaskConversation()
+      return
+    }
+    const carried = await store.newConversationWithContext()
+    if (carried) {
+      ElMessage.success(
+        store.activeContextCarry
+          ? '已新建对话，并带入压缩后的上下文'
+          : '上下文较短，已新建空白对话',
+      )
+    }
+  } finally {
+    carryingConversation.value = false
+  }
+}
+
 /* 外部填充输入框：欢迎页文件示例 / 编辑重发 */
 const prefill = ref<{ text: string; ts: number } | null>(null)
 const composerRef = ref<{ focus: () => void } | null>(null)
@@ -52,6 +96,15 @@ const quoted = ref<QuoteRef | null>(null)
 
 function fillComposer(question: string): void {
   prefill.value = { text: question, ts: Date.now() }
+}
+
+/** 任务上下文里的“新建对话”：已经是空白任务会话时不再重复创建。 */
+async function startNewTaskConversation(): Promise<void> {
+  const before = store.activeConversationId
+  await store.newTaskConversation()
+  if (store.activeConversationId === before) {
+    ElMessage({ message: '当前已是新的任务对话，直接输入即可', type: 'info', duration: 1600 })
+  }
 }
 
 /** 任务报告和普通回答共用同一套操作栏；重新生成时按任务 ID 重跑，而不是重发文本。 */
@@ -85,6 +138,7 @@ function onSubmit(
   question: string,
   attachments?: AttachmentMeta[],
   references?: ChatReference[],
+  thinkingMode?: ThinkingMode,
 ): void {
   const refs = [...(references ?? [])]
   const task = store.activeTask
@@ -98,7 +152,7 @@ function onSubmit(
   const skill = refs.find((item) => item.type === 'skill')?.value
   const quote = quoted.value ?? undefined
   quoted.value = null
-  void store.ask(question, attachments, { skill, references: refs, quote })
+  void store.ask(question, attachments, { skill, references: refs, quote, thinkingMode })
 }
 
 /** 欢迎页示例点击：prefill 项只填入输入框，其余直接发送 */
@@ -221,14 +275,6 @@ watch(
   },
 )
 
-// 打字机渐进输出期间持续贴底，避免文字变长把最新内容顶出可视区
-watch(
-  () => store.messages.map((message) => `${message.status}:${message.revealLen ?? ''}`).join('|'),
-  () => {
-    if (atBottom.value) void nextTick(scrollToBottom)
-  },
-)
-
 // 切换对话后回到最新消息
 watch(
   () => store.activeConversationId,
@@ -240,6 +286,8 @@ watch(
 
 onMounted(() => {
   void store.loadExamples()
+  // 会话列表由侧栏统一同步；这里只负责把当前会话的消息补全（占位会话首次点开时为空）
+  void store.hydrateConversation(store.activeConversationId)
   // 其他页面（看板异常等）跳转过来只填输入框，不自动发送
   const pending = store.takePendingPrefill()
   if (pending) fillComposer(pending)
@@ -289,6 +337,27 @@ watch(
 
 <template>
   <div class="chat-view" :style="{ '--composer-h': `${composerH}px` }">
+    <div v-if="showContextWarning && contextPressure" class="context-warning-wrap" aria-live="polite">
+      <div class="context-warning">
+        <span class="context-warning-dot" aria-hidden="true"></span>
+        <div class="context-warning-copy">
+          <strong>当前对话上下文已接近上限</strong>
+          <p>
+            已用约 {{ contextPressure.percent }}%（{{ contextPressure.usedK }}K /
+            {{ contextPressure.windowK }}K tokens）。新建对话会带入压缩后的上下文，删除旧对话不影响新对话。
+          </p>
+        </div>
+        <el-button
+          class="context-warning-action"
+          size="small"
+          type="primary"
+          :loading="carryingConversation"
+          @click="startCarryConversation"
+        >
+          新建对话
+        </el-button>
+      </div>
+    </div>
     <div ref="scroller" class="chat-scroll" @scroll="onScroll">
       <div class="chat-inner">
         <div v-if="store.activeTask" class="chat-task-context">
@@ -300,13 +369,13 @@ watch(
           <span class="chat-task-name" :title="store.activeTask.name">
             {{ store.activeTask.name }}
           </span>
-          <span class="chat-task-hint">
-            已在任务上下文中，直接说「运行」「停用」或继续追问
+          <span class="chat-task-hint" :class="{ warn: contextPressure && contextPressure.ratio >= 0.75 }">
+            {{ taskContextHint }}
           </span>
           <el-tooltip v-if="contextWindowLabel" :content="contextWindowTip" placement="top">
             <span class="chat-task-window">{{ contextWindowLabel }}</span>
           </el-tooltip>
-          <button type="button" class="chat-task-exit" @click="store.newTaskConversation()">
+          <button type="button" class="chat-task-exit" @click="startNewTaskConversation">
             新建对话
           </button>
         </div>
@@ -379,6 +448,12 @@ watch(
         >
           <div v-if="message.role === 'user'" class="user-bubble-wrap">
             <div class="user-bubble">
+              <span
+                v-if="message.thinkingMode === 'deep' || message.thinkingMode === 'auto'"
+                class="bubble-mode"
+              >
+                {{ message.thinkingMode === 'auto' ? '自动' : '深度思考' }}
+              </span>
               <div v-if="message.quote" class="bubble-quote" :title="message.quote.text">
                 <span class="bubble-quote-label">引用</span>
                 <span class="bubble-quote-text">{{ message.quote.label }}</span>

@@ -14,7 +14,7 @@ import type { EChartsCoreOption } from 'echarts/core'
 import type { ColumnMeta } from '@/api/types'
 import ExportMenu from '@/components/common/ExportMenu.vue'
 import { AG_GRID_LOCALE_CN } from '@/constants/agGridLocale'
-import { cellLabel, fieldLabel } from '@/constants/fieldLabels'
+import { cellLabel, displayLabel } from '@/constants/fieldLabels'
 import { columnsFromMeta } from '@/utils/exportFile'
 
 /** ECharts 体积较大，仅在切到图表视图时加载 */
@@ -90,7 +90,7 @@ const columnDefs = computed<ColDef[]>(() =>
     const numeric = meta?.type === 'currency' || meta?.type === 'percent' || meta?.type === 'number'
     return {
       field: key,
-      headerName: meta?.label ?? fieldLabel(key),
+      headerName: displayLabel(key, meta?.label),
       minWidth: 120,
       flex: 1,
       // 列宽由 flex 自适应，禁止手动拖拽，避免拖窄后右侧留白或列被拖出隐藏
@@ -109,8 +109,55 @@ const localeText = AG_GRID_LOCALE_CN
 
 const pagination = computed(() => props.rows.length > 50)
 
-/** 表格高度按行数自适应：表头 48 + 每行 42，并预留 4px 边框余量；超过 520 后内部滚动 */
-const gridHeight = computed(() => Math.min(520, Math.max(94, 52 + props.rows.length * 42)))
+/* ---------- 表格高度策略：1~5 行贴合数据（无滚动条），超过 5 行固定 5 行高、内部滚动 ---------- */
+const MAX_TABLE_ROWS = 5
+const HEADER_H = 48
+const ROW_H = 41
+
+/** 1~5 行：高度精确贴合内容；列多出现横向滚动条时按需补足，避免挤压行高冒出纵向滚动条 */
+const autoFitRows = computed(() => props.rows.length > 0 && props.rows.length <= MAX_TABLE_ROWS)
+
+const gridEl = ref<HTMLElement | null>(null)
+const hScrollPad = ref(0)
+
+/** 渲染后测量横向滚动条实际占用高度（未出现则为 0），补进舞台高度 */
+function syncHScrollPad(): void {
+  requestAnimationFrame(() => {
+    const scroller = gridEl.value?.querySelector('.ag-body-horizontal-scroll-viewport')
+    const shown =
+      scroller && scroller.scrollWidth > scroller.clientWidth + 1
+        ? Math.ceil(scroller.getBoundingClientRect().height) + 2
+        : 0
+    hScrollPad.value = shown
+  })
+}
+
+/** 行数或列变化后重测（新结果先按 0 占位，渲染完成再校正） */
+watch([() => props.columns, () => props.rows], () => {
+  hScrollPad.value = 0
+})
+
+/** 超过 5 行：固定显示 5 行高度（表头 48 + 5×41 + 滚动条与边框余量） */
+const tableScrollHeight = HEADER_H + MAX_TABLE_ROWS * ROW_H + 16
+
+/** 1~5 行的贴合高度：表头 + 行高 + 边框与内框余量 6 + 横向滚动条占用 */
+const tableFitHeight = computed(
+  () => HEADER_H + Math.min(props.rows.length, MAX_TABLE_ROWS) * ROW_H + 6 + hScrollPad.value,
+)
+const chartHeight = computed(
+  () => Math.min(520, Math.max(280, HEADER_H + props.rows.length * ROW_H + 4)),
+)
+
+/** 图表 / 表格切换瞬间两种模式并存，先按较高者撑住舞台，避免交叉淡入时挤压变形 */
+const swapping = ref(false)
+const stageStyle = computed(() => {
+  if (swapping.value) {
+    return { height: `${Math.max(chartHeight.value, tableFitHeight.value)}px` }
+  }
+  if (viewMode.value === 'chart') return { height: `${chartHeight.value}px` }
+  if (autoFitRows.value) return { height: `${tableFitHeight.value}px` }
+  return { height: `${tableScrollHeight}px` }
+})
 
 function onGridReady(event: GridReadyEvent): void {
   gridApi.value = event.api
@@ -137,7 +184,7 @@ function rowMetrics(row: Record<string, unknown>): string {
     if (!meta || !METRIC_TYPES.includes(meta.type)) continue
     const value = row[key]
     if (value === null || value === undefined || value === '') continue
-    parts.push(`${meta.label ?? fieldLabel(key)} ${formatCell(value, meta)}`)
+    parts.push(`${displayLabel(key, meta.label)} ${formatCell(value, meta)}`)
     if (parts.length >= 6) break
   }
   return parts.join('、')
@@ -221,14 +268,14 @@ watch([() => props.columns, () => props.rows], () => {
 const chartMetricOptions = computed(() =>
   numericColumns.value.map((key) => ({
     value: key,
-    label: metaMap.value.get(key)?.label ?? fieldLabel(key),
+    label: displayLabel(key, metaMap.value.get(key)?.label),
   })),
 )
 
 const chartOption = computed<EChartsCoreOption | null>(() => {
   if (!chartable.value || !activeChartMetric.value || !dimensionColumn.value) return null
   const meta = metaMap.value.get(activeChartMetric.value)
-  const metricLabel = meta?.label ?? fieldLabel(activeChartMetric.value)
+  const metricLabel = displayLabel(activeChartMetric.value, meta?.label)
   const horizontal = props.rows.length > 8
   const points = props.rows.map((row) => {
     const raw = row[dimensionColumn.value]
@@ -321,15 +368,21 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
     <div
       v-if="rows.length"
       class="view-stage"
-      :class="{ 'is-chart': viewMode === 'chart' }"
-      :style="{ height: `${gridHeight}px` }"
+      :class="{ 'is-chart': viewMode === 'chart', swapping: swapping }"
+      :style="stageStyle"
     >
-      <Transition name="view-swap">
+      <Transition
+        name="view-swap"
+        @before-enter="swapping = true"
+        @after-enter="swapping = false"
+        @after-leave="swapping = false"
+        @leave-cancelled="swapping = false"
+      >
         <div v-if="viewMode === 'chart' && chartOption" key="chart" class="view-pane">
           <EChart :option="chartOption" height="100%" />
         </div>
 
-        <div v-else key="table" class="ag-theme-quartz grid-box view-pane">
+        <div v-else ref="gridEl" key="table" class="ag-theme-quartz grid-box view-pane">
           <AgGridVue
             :column-defs="columnDefs"
             :row-data="rows"
@@ -342,6 +395,9 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
             :suppress-drag-leave-hides-columns="true"
             :animate-rows="true"
             @grid-ready="onGridReady"
+            @first-data-rendered="syncHScrollPad"
+            @displayed-columns-changed="syncHScrollPad"
+            @grid-size-changed="syncHScrollPad"
             @cell-double-clicked="onCellDoubleClicked"
           />
         </div>
@@ -375,8 +431,13 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
   min-height: 280px;
 }
 
-/* 新旧视图叠放交叉淡入淡出，切换过程中不出现空白帧 */
-.view-stage > * {
+/* 平时静态布局：autoFit 表格高度贴合内容；固定高度舞台内填满 */
+.view-stage:not(.swapping) > .view-pane {
+  height: 100%;
+}
+
+/* 切换瞬间新旧视图叠放交叉淡入淡出，不出现空白帧 */
+.view-stage.swapping > * {
   position: absolute;
   inset: 0;
 }

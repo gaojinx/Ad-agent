@@ -123,8 +123,21 @@ export interface ChatRequest {
   context_seed?: string
   /** app = 软件内跳转产生的问题（看板下钻/评估试问）：通用回答不附投放域引导语 */
   source?: string
+  /** 回答模式：fast=快速（默认），deep=深度思考（仅最终作答阶段开启模型推理） */
+  thinking_mode?: ThinkingMode
 }
 
+/** 回答模式：快速直出 / 深度思考（更慢但归因更充分）/ 自动（按难度自行判断） */
+export type ThinkingMode = 'fast' | 'deep' | 'auto'
+
+/** 本轮思考过程：仅深度思考有 text，快速模式只有耗时 */
+export interface ThinkingTrace {
+  mode?: ThinkingMode
+  text?: string
+  chars?: number
+  tokens?: number
+  seconds?: number
+}
 /** 当前模型上下文预算与自动压缩状态 */
 export interface ContextMeta {
   window: number
@@ -173,6 +186,39 @@ export interface StreamNodeEvent {
   row_count?: number
   anomaly_count?: number
 }
+
+/** 模型思考增量：深度思考模式下的推理过程 */
+export interface StreamThinkingEvent {
+  type: 'thinking'
+  text: string
+}
+
+/** 正文增量：按 token 推送的回答文本 */
+export interface StreamContentEvent {
+  type: 'content'
+  text: string
+}
+
+/** 工具调用过程：running → success / failed */
+export interface StreamToolEvent {
+  type: 'tool'
+  id: string
+  name: string
+  args: string
+  status: 'running' | 'success' | 'failed'
+  summary: string
+}
+
+/** 重试/降级时要求前端清空已渲染的流式正文 */
+export interface StreamResetEvent {
+  type: 'reset'
+}
+
+export type StreamDeltaEvent =
+  | StreamThinkingEvent
+  | StreamContentEvent
+  | StreamToolEvent
+  | StreamResetEvent
 
 export interface ChatResponse {
   request_id: string
@@ -232,6 +278,19 @@ export interface ChatResponse {
   trace: TraceStep[]
   latency_ms: number
   model: string
+  /** 实际作答的模型配置名（兜底接管时与 model 不同源） */
+  answer_profile?: string
+  /** 本轮回复由兜底模型生成 */
+  fallback_used?: boolean
+  /** 联网检索结果：ok=true 表示本轮确实检索到外部资料 */
+  web_lookup?: { ok?: boolean; provider?: string; count?: number; urls?: string[]; error?: string }
+  /** 本轮回答模式与思考过程；deep/auto 时 answer 卡片展示可折叠的推理摘要 */
+  thinking_mode?: ThinkingMode
+  /** auto 落地后的实际模式（fast/deep）：用于如实告诉用户自动判断结果 */
+  thinking_resolved?: 'fast' | 'deep'
+  /** 自动模式判断依据（如「归因类问句、2 条异常」） */
+  thinking_reason?: string
+  reasoning?: ThinkingTrace
   context_meta?: ContextMeta
   created_at: string
 }
@@ -292,8 +351,23 @@ export interface SettingsResponse {
   llm_configured: boolean
   llm_models: ModelProfile[]
   llm_active_model: string
+  /** 模型角色：引用 llm_models 中的配置名；留空表示沿用主模型 / 不启用 */
+  llm_vision_profile: string
+  llm_web_profile: string
+  llm_fallback_profile: string
   /** 当前模型的上下文窗口（tokens） */
   llm_context_window: number
+  /** 联网检索开关：开启后 AI 回复可调用外部实时信息 */
+  web_search_enabled?: boolean
+  /** 当前搜索源：bocha（博查）/ doubao（火山方舟） */
+  web_search_provider?: string
+  web_search_api_key_masked?: string
+  /** 各搜索源已保存的密钥掩码 */
+  web_search_keys_masked?: Record<string, string>
+  web_search_configured?: boolean
+  web_search_max_results?: number
+  web_search_recency?: string
+  web_search_doubao_model?: string
   /** 视觉模型名（图片解析用），空表示未配置 */
   vision_model: string
   vision_configured: boolean
@@ -302,6 +376,11 @@ export interface SettingsResponse {
   mysql_host: string
   mysql_port: number
   mysql_db: string
+  /** 通知外发地址：只回显掩码，未配置时为空 */
+  notify_webhook_masked?: string
+  notify_webhook_configured?: boolean
+  /** 识别出的平台：wecom / feishu / dingtalk / generic */
+  notify_webhook_platform?: string
   source?: 'backend' | 'browser'
 }
 
@@ -317,6 +396,19 @@ export interface ModelProfile {
   configured?: boolean
 }
 
+export interface ModelListRequest {
+  base_url: string
+  api_key?: string
+  /** 编辑已有配置时传原配置名，密钥留空则复用后端已保存的 Key */
+  profile_name?: string
+}
+
+export interface ModelListResult {
+  ok: boolean
+  models: string[]
+  error: string
+}
+
 export interface SettingsUpdate {
   llm_base_url?: string
   llm_api_key?: string
@@ -324,12 +416,24 @@ export interface SettingsUpdate {
   llm_timeout_sec?: number
   llm_models?: ModelProfile[]
   llm_active_model?: string
+  llm_vision_profile?: string
+  llm_web_profile?: string
+  llm_fallback_profile?: string
+  web_search_enabled?: boolean
+  web_search_provider?: string
+  web_search_api_key?: string
+  web_search_keys?: Record<string, string>
+  web_search_max_results?: number
+  web_search_recency?: string
+  web_search_doubao_model?: string
   vision_model?: string
   sql_timeout_sec?: number
   sql_max_rows?: number
   mysql_host?: string
   mysql_port?: number
   mysql_db?: string
+  /** 通知外发地址：留空表示不修改，传 "-" 表示清除 */
+  notify_webhook_url?: string
 }
 
 export interface TaskScript {
@@ -397,6 +501,15 @@ export interface TrashedTask extends ScheduledTask {
 
 export interface TaskTrashResponse {
   items: TrashedTask[]
+}
+
+/** /settings/test 的入参：不传时测试当前激活模型 */
+export interface SettingsTestRequest {
+  profile_name?: string
+  base_url?: string
+  api_key?: string
+  model?: string
+  timeout_sec?: number
 }
 
 export interface SettingsTestResult {
@@ -582,6 +695,29 @@ export interface SessionSummary {
   title: string
   turn_count: number
   updated_at: string
+  /** 服务端持久化的置顶状态 */
+  pinned?: boolean
+  /** 会话归属账号（管理员查看全部会话时使用） */
+  owner_id?: string
+  owner_name?: string
+  /** 归属账号角色，列表里据此渲染管理员/普通用户头像 */
+  owner_role?: string
+}
+
+/** 会话列表范围：mine 只看自己，all 仅管理员可见全部账号 */
+export type SessionScope = 'mine' | 'all'
+
+/** 回收站会话（服务端软删除，保留 30 天） */
+export interface SessionTrashItem {
+  session_id: string
+  title: string
+  turn_count: number
+  updated_at: string
+  deleted_at: string
+}
+
+export interface SessionTrashResponse {
+  items: SessionTrashItem[]
 }
 
 export interface SessionTurn {
@@ -592,6 +728,8 @@ export interface SessionTurn {
   sql: string
   intent: string
   created_at: string
+  /** 该轮回答的追踪码；老数据可能为空 */
+  request_id?: string
 }
 
 export interface SessionListResponse {
@@ -614,8 +752,18 @@ export interface ImportedColumn {
 export interface ImportResult {
   table_name: string
   display_name: string
+  platform: string
+  /** 合并后表内总行数 */
   row_count: number
+  /** 本次文件行数 */
+  imported_rows: number
+  /** 同日期被替换掉的旧行数 */
+  replaced_rows: number
   date_column: string | null
+  /** 本次覆盖的日期 YYYY-MM-DD */
+  dates: string[]
+  /** 是否新建了表 */
+  created: boolean
   columns: ImportedColumn[]
 }
 
@@ -624,11 +772,23 @@ export interface ImportedTableItem {
   display_name: string
   source_file: string
   row_count: number
+  platform: string
+  last_import_at: string
   created_at: string
 }
 
 export interface ImportTablesResponse {
   items: ImportedTableItem[]
+}
+
+/** 导入表预览：前 N 行原始数据（列名即表字段，labels 为字段名 -> 原始中文列头） */
+export interface ImportPreview {
+  table_name: string
+  display_name: string
+  row_count: number
+  columns: string[]
+  labels: Record<string, string>
+  rows: Record<string, unknown>[]
 }
 
 /* ---------- LLM 用量统计 ---------- */
@@ -663,4 +823,106 @@ export interface SessionSearchItem {
 
 export interface SessionSearchResponse {
   items: SessionSearchItem[]
+}
+
+/* ---------- 用户长期记忆 ---------- */
+
+export interface MemoryItem {
+  id: string
+  user_id: string
+  content: string
+  kind: 'preference' | 'profile' | 'instruction' | 'fact' | string
+  importance: number
+  source_session_id: string
+  source_request_id: string
+  created_at: string
+  updated_at: string
+  last_used_at: string | null
+  expires_at: string | null
+  deleted_at: string | null
+}
+
+export interface MemoryListResponse {
+  items: MemoryItem[]
+  count: number
+  user_id: string
+}
+
+/** 回答反馈单条记录：对应 MySQL suggestion_feedback 表 */
+export interface FeedbackRecord {
+  id: number
+  request_id: string
+  question: string
+  answer: string
+  suggestions: string[]
+  rating: 'good' | 'bad' | string
+  reason: string
+  created_at: string
+}
+
+export interface FeedbackRecordsResponse {
+  enabled: boolean
+  total: number
+  good: number
+  bad: number
+  items: FeedbackRecord[]
+  has_more: boolean
+}
+
+/* ---------- 账号体系 ---------- */
+
+export type AuthRole = 'admin' | 'user'
+export type AuthStatus = 'active' | 'disabled'
+
+export interface AuthUser {
+  id: string
+  username: string
+  role: AuthRole
+  status: AuthStatus
+  created_at: string
+  last_login_at: string
+}
+
+export interface AuthConfig {
+  auth_enabled: boolean
+  captcha_ttl_sec: number
+  token_ttl_hours: number
+}
+
+export interface CaptchaResponse {
+  captcha_id: string
+  svg: string
+  expires_in: string | number
+}
+
+export interface LoginPayload {
+  username: string
+  password: string
+  captcha_id: string
+  captcha_code: string
+}
+
+export interface LoginResponse {
+  token: string
+  user: AuthUser
+}
+
+export interface AuthMeResponse {
+  user: AuthUser
+}
+
+export interface AuthUserListResponse {
+  items: AuthUser[]
+}
+
+export interface AuthUserCreatePayload {
+  username: string
+  password: string
+  role: AuthRole
+}
+
+export interface AuthUserUpdatePayload {
+  role?: AuthRole
+  status?: AuthStatus
+  password?: string
 }

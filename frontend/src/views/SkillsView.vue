@@ -4,9 +4,13 @@ import { computed, onMounted, ref } from 'vue'
 import { Refresh, Search } from '@element-plus/icons-vue'
 
 import type { SkillItem } from '@/api/types'
+import { useAuthStore } from '@/stores/auth'
 import { useSkillsStore } from '@/stores/skills'
 
 const store = useSkillsStore()
+const authStore = useAuthStore()
+/** 技能属于全局配置：普通用户只能查看，启停/删除/重载仅管理员可用 */
+const canManage = computed(() => authStore.isAdmin || !authStore.authEnabled)
 const keyword = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 const detailVisible = ref(false)
@@ -48,7 +52,13 @@ onMounted(() => {
           </p>
         </div>
         <div class="page-actions">
-          <el-button type="primary" :icon="Refresh" :loading="store.reloading" @click="store.reload">
+          <el-button
+            v-if="canManage"
+            type="primary"
+            :icon="Refresh"
+            :loading="store.reloading"
+            @click="store.reload"
+          >
             重新加载
           </el-button>
         </div>
@@ -108,6 +118,7 @@ onMounted(() => {
             <div class="list-cell list-actions">
               <button class="row-action" type="button" @click="openDetail(skill)">查看指引</button>
               <button
+                v-if="canManage"
                 class="row-action pill"
                 type="button"
                 :disabled="store.savingName === skill.name"
@@ -116,6 +127,7 @@ onMounted(() => {
                 {{ skill.enabled ? '停用' : '启用' }}
               </button>
               <button
+                v-if="canManage"
                 class="row-action danger"
                 type="button"
                 :disabled="store.savingName === skill.name"

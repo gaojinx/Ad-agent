@@ -92,7 +92,7 @@ watch([keyword, searchAll], async ([kw, all]) => {
 /** 全库结果点击：切换到对应会话（消息按时间就近展示，不逐条高亮） */
 function openRemoteSession(item: SessionSearchItem): void {
   if (store.activeConversationId !== item.session_id) {
-    store.openConversation(item.session_id)
+    void store.openConversation(item.session_id, item.title)
   }
 }
 

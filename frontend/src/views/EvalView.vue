@@ -512,7 +512,7 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
         </section>
 
         <section class="kpi-grid">
-          <article v-for="item in kpiStats" :key="item.key" class="kpi-card biz-kpi" :class="item.tone">
+          <article v-for="item in kpiStats" :key="item.key" class="kpi-card">
             <div class="kpi-label">{{ item.label }}</div>
             <div class="kpi-value">{{ item.value }}</div>
             <div class="kpi-hint" :title="item.hint">{{ item.hint }}</div>
@@ -685,19 +685,20 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
   gap: 24px;
   padding: 20px 22px;
   margin-bottom: 16px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--success);
+  background: color-mix(in srgb, var(--success) 4%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--success) 18%, var(--border));
   border-radius: 12px;
   box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
 }
 
 .biz-verdict.warn {
-  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 5%, var(--panel));
+  border-color: color-mix(in srgb, var(--warning) 20%, var(--border));
 }
 
 .biz-verdict.risk {
-  border-left-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 5%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 20%, var(--border));
 }
 
 .biz-eyebrow {
@@ -778,28 +779,6 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
 
 .biz-watch li + li {
   margin-top: 5px;
-}
-
-/* KPI 轻状态条 */
-.biz-kpi {
-  position: relative;
-  overflow: hidden;
-}
-
-.biz-kpi::before {
-  content: '';
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 3px;
-  background: var(--success);
-}
-
-.biz-kpi.warn::before {
-  background: var(--warning);
-}
-
-.biz-kpi.risk::before {
-  background: var(--danger);
 }
 
 /* 业务能力 */

@@ -4,7 +4,28 @@ import { defineStore } from 'pinia'
 import { ElMessageBox } from 'element-plus'
 
 import router from '@/router'
-import { cancelChatStream, compactContext, getExamples, parseFile, postChatStream } from '@/api'
+import {
+  cancelChatStream,
+  cancelFeedback,
+  clearNoticesRemote,
+  clearSessionTrashRemote,
+  compactContext,
+  createNotice,
+  deleteSessionRemote,
+  getExamples,
+  getNotices,
+  getSessions,
+  getSessionTurns,
+  getSessionTrash,
+  markNoticeReadRemote,
+  markNoticesReadRemote,
+  parseFile,
+  postChatStream,
+  purgeSessionRemote,
+  removeNoticeRemote,
+  restoreSessionRemote,
+  updateSessionMeta,
+} from '@/api'
 import type {
   AttachmentMeta,
   ChatReference,
@@ -14,7 +35,9 @@ import type {
   ExampleItem,
   QuoteRef,
   ScheduledTask,
+  SessionTurn,
   StreamNodeEvent,
+  ThinkingMode,
 } from '@/api/types'
 import { ApiError, setApiToken } from '@/api/http'
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
@@ -27,6 +50,15 @@ export interface TaskContext {
   question: string
 }
 
+/** 工具调用过程卡片：外部队列（MCP 等）调用的实时状态 */
+export interface ToolCallView {
+  id: string
+  name: string
+  args: string
+  status: 'running' | 'success' | 'failed'
+  summary: string
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
@@ -35,6 +67,15 @@ export interface ChatMessage {
   status: 'pending' | 'success' | 'error'
   response?: ChatResponse
   error?: string
+  /** 流式过程中的思考增量；完成时清空（历史消息从 response.reasoning 读） */
+  streamThinking?: string
+  /** 思考阶段的开始时刻与结束耗时（毫秒），用于“已深度思考（用时 Ns）” */
+  thinkingStartedAt?: number
+  thinkingMs?: number
+  /** 流式过程中的正文增量；与最终 report 一致时保留，避免收尾整段重排 */
+  streamText?: string
+  /** 本轮工具调用过程卡片 */
+  toolCalls?: ToolCallView[]
   attachments?: AttachmentMeta[]
   /** 用户引用上一条问答继续追问时的引用摘要 */
   quote?: QuoteRef
@@ -46,6 +87,8 @@ export interface ChatMessage {
   source?: string
   /** 本轮实际发送的上下文种子；重新生成时优先复用 */
   contextSeed?: string
+  /** 本轮回答模式：fast=快速，deep=深度思考；重新生成沿用 */
+  thinkingMode?: ThinkingMode
   ts?: number
   /** 本轮后端返回的上下文预算 / 自动压缩状态 */
   contextMeta?: ContextMeta
@@ -65,10 +108,6 @@ export interface ChatMessage {
   taskPrompt?: boolean
   /** 任务运行批次标识；同一批次重复查看时更新原消息，不重复追加 */
   taskRunAt?: string
-  /** 本条回答完成时置 true，前端渐进展示报告（打字机），完成后清除 */
-  streamOn?: boolean
-  /** 渐进展示已输出的字符数；仅 streamOn 期间有值，不落盘 */
-  revealLen?: number
 }
 
 /** 一个对话会话：侧栏只展示一条入口，内部保存完整消息。 */
@@ -95,6 +134,8 @@ export interface Conversation {
   contextModel?: string
   /** 摘要是否由模型压缩生成 */
   contextCompressed?: boolean
+  /** 会话来自服务端数据库：消息为空时点开会从 /sessions/{id}/turns 懒加载 */
+  serverBacked?: boolean
 }
 
 /** 回收站中的对话：额外记录删除时间，用于计算保留期。 */
@@ -111,6 +152,7 @@ export interface QueuedItem {
   skill?: string
   source?: string
   quote?: QuoteRef
+  thinkingMode?: ThinkingMode
 }
 
 /** 输入框引用随问题一起提交：技能走显式字段，指标/数据表作为提示词上下文 */
@@ -121,6 +163,8 @@ export interface AskOptions {
   quote?: QuoteRef
   /** app = 软件内跳转产生的问题（看板下钻/评估试问）：通用回答不附投放域引导语 */
   source?: string
+  /** 本轮回答模式；不传则走快速模式 */
+  thinkingMode?: ThinkingMode
 }
 
 export interface NoticeItem {
@@ -143,12 +187,27 @@ const CONVERSATIONS_KEY = 'ad-agent:conversations'
 const TRASH_KEY = 'ad-agent:trash-conversations'
 const ACTIVE_CONVERSATION_KEY = 'ad-agent:active-conversation'
 const NOTICES_KEY = 'ad-agent:notices'
+/** 历史本地通知是否已迁移到后端（迁移后本地只做缓存） */
+const NOTICES_MIGRATED_KEY = 'ad-agent:notices-migrated'
+/** 本地删除过的服务端会话，防止同步时又从数据库“复活” */
+const DELETED_SESSIONS_KEY = 'ad-agent:deleted-sessions'
 // 旧版单会话存储：首次启动时迁移为一个对话，迁移后删除
 const LEGACY_HISTORY_KEY = 'ad-agent:chat-history'
 const LEGACY_SESSION_KEY = 'ad-agent:session-id'
 const MAX_CONVERSATIONS = 50
 const MAX_PERSISTED = 20
 const MAX_TRASH = 100
+// 同步服务端会话时跳过自动化测试创建的会话，避免测试标题混进用户侧栏
+const RESTORE_SKIP_PREFIXES = [
+  'auto-',
+  'e2e-',
+  'stream-',
+  'think-',
+  'security-',
+  'freshness-',
+  'mock-',
+  'smoke-',
+]
 
 /** 通知持久化：刷新后仍能看到最近的异常/失败/技能学习提醒 */
 function loadNotices(): NoticeItem[] {
@@ -168,6 +227,23 @@ function loadNotices(): NoticeItem[] {
       .slice(0, 20)
   } catch {
     return []
+  }
+}
+
+function readNoticesMigrated(): boolean {
+  try {
+    return window.localStorage.getItem(NOTICES_MIGRATED_KEY) === '1'
+  } catch {
+    // 本地存储不可用时按已迁移处理，避免每次重复回传
+    return true
+  }
+}
+
+function markNoticesMigrated(): void {
+  try {
+    window.localStorage.setItem(NOTICES_MIGRATED_KEY, '1')
+  } catch {
+    /* 忽略 */
   }
 }
 /** 回收站保留天数：到期后自动清理 */
@@ -193,10 +269,12 @@ function normalizeMessages(input: unknown): ChatMessage[] {
         ((item as ChatMessage).status === 'success' || (item as ChatMessage).status === 'error'),
     )
     .slice(-MAX_PERSISTED)
-    // 打字机状态是纯前端瞬时态：恢复历史时不重播渐进展示
+    // 流式过程字段是纯前端瞬时态：落盘前剥掉，恢复历史时不重放
     .map((item) => {
-      item.streamOn = undefined
-      item.revealLen = undefined
+      item.streamThinking = undefined
+      item.streamText = undefined
+      item.thinkingStartedAt = undefined
+      item.toolCalls = undefined
       return item
     })
 }
@@ -204,6 +282,60 @@ function normalizeMessages(input: unknown): ChatMessage[] {
 function titleFromMessages(messages: ChatMessage[]): string {
   const first = messages.find((message) => message.role === 'user' && message.text.trim())
   return first ? clip(first.text) : '新对话'
+}
+
+/** 服务端 turns 还原成前端消息：一轮 = 提问 + 回答（AnswerCard 依赖 response.report） */
+function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMessage[] {
+  const messages: ChatMessage[] = []
+  for (const turn of turns) {
+    const ts = serverTimeToTs(turn.created_at)
+    const question = turn.question.trim()
+    if (question) {
+      messages.push({
+        id: `${sessionId}:${turn.seq}:u`,
+        role: 'user',
+        text: question,
+        status: 'success',
+        ts,
+      })
+    }
+    const answer = turn.answer.trim()
+    if (answer) {
+      messages.push({
+        id: `${sessionId}:${turn.seq}:a`,
+        role: 'assistant',
+        text: answer,
+        question,
+        status: 'success',
+        ts,
+        // 追踪码落库后，历史回答也能复制定位；老数据为空则按原样不显示
+        requestId: turn.request_id || undefined,
+        response: {
+          request_id: turn.request_id || '',
+          question,
+          intent: 'in_scope',
+          intent_reason: '',
+          sql: turn.sql || '',
+          sql_valid: !!turn.sql,
+          validate_msg: '',
+          retry_count: 0,
+          columns: [],
+          column_meta: [],
+          rows: [],
+          row_count: 0,
+          truncated: false,
+          anomalies: [],
+          period_changes: [],
+          trace: [],
+          latency_ms: 0,
+          model: '',
+          report: answer,
+          created_at: turn.created_at,
+        },
+      })
+    }
+  }
+  return messages
 }
 
 function contextText(message: ChatMessage): string {
@@ -223,7 +355,7 @@ function composeContextSeed(quote?: QuoteRef, previous?: string): string {
     .slice(0, 2000)
 }
 
-/** 任务对话续开：取最近几轮问答生成轻量摘要，不复制完整长报告。 */
+/** 任务对话续开/普通对话续开：取最近几轮问答生成轻量摘要，不复制完整长报告。 */
 function buildContextSeed(conv: Conversation): { summary: string; count: number } {
   const recent = conv.messages
     .filter((message) => message.status === 'success' || message.status === 'error')
@@ -234,9 +366,10 @@ function buildContextSeed(conv: Conversation): { summary: string; count: number 
     (item) => `- ${item.role === 'user' ? '用户' : '助手'}：${clip(item.text, 180)}`,
   )
   const previous = conv.contextSeed ? `更早上下文：${clip(conv.contextSeed, 300)}` : ''
+  const scope = conv.taskId ? '上一段任务对话' : '上一段对话'
   const summary = [
     previous,
-    lines.length ? `【上一段任务对话的最近上下文】\n${lines.join('\n')}` : '',
+    lines.length ? `【${scope}的最近上下文】\n${lines.join('\n')}` : '',
   ]
     .filter(Boolean)
     .join('\n\n')
@@ -245,7 +378,7 @@ function buildContextSeed(conv: Conversation): { summary: string; count: number 
 }
 
 /** 交给当前模型压缩最近对话；失败时回退到本地摘要，不阻断续开。 */
-async function compactTaskContext(conv: Conversation): Promise<{
+async function compactConversationContext(conv: Conversation): Promise<{
   summary: string
   count: number
   model?: string
@@ -269,7 +402,7 @@ async function compactTaskContext(conv: Conversation): Promise<{
   try {
     const result = await compactContext({
       messages: recent,
-      task_name: conv.taskName || '定时任务',
+      task_name: conv.taskName || (conv.taskId ? '定时任务' : conv.title || '当前对话'),
       task_code: conv.taskCode || '',
       max_chars: 1800,
     })
@@ -316,7 +449,28 @@ function normalizeConversation(input: unknown): Conversation | null {
     contextModel: typeof item.contextModel === 'string' ? item.contextModel : undefined,
     contextCompressed:
       typeof item.contextCompressed === 'boolean' ? item.contextCompressed : undefined,
+    serverBacked: item.serverBacked === true ? true : undefined,
   }
+}
+
+/** 清理重复空白会话：同一任务只保留一条空白续聊入口，普通对话只保留一条。
+ *  来自服务端的会话即使还没加载消息，也必须保留（它是一条真实历史）。
+ */
+function pruneEmptyConversations(list: Conversation[]): Conversation[] {
+  let emptyGeneral = false
+  const emptyTasks = new Set<string>()
+  return list.filter((conv) => {
+    if (conv.messages.length) return true
+    if (conv.serverBacked) return true
+    if (conv.taskId) {
+      if (emptyTasks.has(conv.taskId)) return false
+      emptyTasks.add(conv.taskId)
+      return true
+    }
+    if (emptyGeneral) return false
+    emptyGeneral = true
+    return true
+  })
 }
 
 function loadConversations(): Conversation[] {
@@ -328,8 +482,8 @@ function loadConversations(): Conversation[] {
         const list = parsed
           .map((item) => normalizeConversation(item))
           .filter((item): item is Conversation => item !== null)
-          .slice(0, MAX_CONVERSATIONS)
-        if (list.length) return list
+        const cleaned = pruneEmptyConversations(list).slice(0, MAX_CONVERSATIONS)
+        if (cleaned.length) return cleaned
       }
     }
   } catch {
@@ -367,6 +521,20 @@ function loadActiveId(list: Conversation[]): string {
   return list[0]?.id ?? ''
 }
 
+/** 服务端时间（"YYYY-MM-DD HH:MM:SS" 或 ISO）转毫秒时间戳。 */
+function serverTimeToTs(value: string): number {
+  const text = String(value || '').trim()
+  if (!text) return Date.now()
+  const parsed = Date.parse(text.includes('T') ? text : text.replace(' ', 'T'))
+  return Number.isFinite(parsed) ? parsed : Date.now()
+}
+
+function dayKey(ts: number): string {
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return ''
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
+}
+
 function serializeMessage(message: ChatMessage): ChatMessage {
   const copy: ChatMessage = { ...message }
   // 完成后仍保留精简的思考步骤，刷新后“展开全部过程”不会退回只剩最终 trace
@@ -396,8 +564,7 @@ function serializeMessage(message: ChatMessage): ChatMessage {
   }
 }
 
-function persistTrash(list: TrashedConversation[]): void {
-  try {
+function persistTrash(list: TrashedConversation[]): void {  try {
     const payload = list.map((item) => ({
       ...item,
       messages: item.messages.slice(-MAX_PERSISTED).map(serializeMessage),
@@ -436,11 +603,39 @@ function loadTrash(): TrashedConversation[] {
   }
 }
 
+/** 读取本地删除记录：这些服务端会话不再出现在侧栏，直到用户从回收站恢复 */
+function loadDeletedSessionIds(): string[] {
+  try {
+    const raw = window.localStorage.getItem(DELETED_SESSIONS_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string').slice(-1000)
+      : []
+  } catch {
+    return []
+  }
+}
+
+function persistDeletedSessionIds(ids: string[]): void {
+  try {
+    window.localStorage.setItem(DELETED_SESSIONS_KEY, JSON.stringify(ids.slice(-1000)))
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
 export const useChatStore = defineStore('chat', () => {
   const conversations = ref<Conversation[]>(loadConversations())
   if (!conversations.value.length) conversations.value = [createConversation()]
   const trash = ref<TrashedConversation[]>(loadTrash())
   const activeId = ref<string>(loadActiveId(conversations.value))
+  // 本地删除过的服务端会话 id：同步时跳过，避免删掉的会话又从数据库回来
+  const deletedSessionIds = ref<string[]>(loadDeletedSessionIds())
+  watch(deletedSessionIds, (ids) => persistDeletedSessionIds(ids), { deep: true })
+  // 服务端会话列表同步中标记，避免重复请求
+  const syncingSessions = ref(false)
+  const trashSyncing = ref(false)
   if (!conversations.value.some((item) => item.id === activeId.value)) {
     activeId.value = conversations.value[0].id
   }
@@ -542,11 +737,17 @@ export const useChatStore = defineStore('chat', () => {
 
   const examples = ref<ExampleItem[]>(FALLBACK_EXAMPLES)
 
-  /** 开启新对话：保留旧对话，新建一条空白会话并切换过去；排队中的问题不丢弃。 */
+  /** 开启新对话：保留旧对话，新建一条空白会话并切换过去；已有空白会话时直接复用。 */
   function newConversation(): void {
     const current = activeConversation.value
-    if (current && !current.messages.length) {
+    if (current && !current.messages.length && !current.taskId) {
       // 当前已是空白会话，不重复创建入口
+      highlight.value = null
+      return
+    }
+    const empty = conversations.value.find((item) => !item.taskId && !item.messages.length)
+    if (empty) {
+      activeId.value = empty.id
       highlight.value = null
       return
     }
@@ -556,11 +757,65 @@ export const useChatStore = defineStore('chat', () => {
     highlight.value = null
   }
 
+  /** 普通对话续开：把当前对话压缩成独立摘要，带入新会话；旧对话删除不影响新会话。 */
+  const preparingConversation = ref(false)
+
+  async function newConversationWithContext(): Promise<boolean> {
+    if (preparingConversation.value) return false
+    const current = activeConversation.value
+    if (!current || !current.messages.length) {
+      newConversation()
+      return false
+    }
+    if (current.taskId) {
+      await newTaskConversation()
+      return true
+    }
+
+    preparingConversation.value = true
+    try {
+      const carry = await compactConversationContext(current)
+      const summary = (carry.summary || current.contextSeed || '').trim()
+      let target = conversations.value.find(
+        (item) => !item.taskId && !item.messages.length && !item.contextSeed,
+      )
+      if (!target) {
+        target = createConversation()
+        conversations.value = [target, ...conversations.value].slice(0, MAX_CONVERSATIONS)
+      }
+      target.contextSeed = summary || undefined
+      target.contextCarryCount = carry.count || current.contextCarryCount
+      target.contextCarryFrom = current.title
+      target.contextCompressed = carry.compressed
+      target.contextModel = carry.model
+      target.updatedAt = Date.now()
+      target.lastOpenedAt = Date.now()
+      activeId.value = target.id
+      highlight.value = null
+      return true
+    } finally {
+      preparingConversation.value = false
+    }
+  }
+
   /** 任务对话续开：保留任务标识，并由当前模型压缩最近上下文。 */
   async function newTaskConversation(): Promise<void> {
     const current = activeConversation.value
     if (!current?.taskId) {
       newConversation()
+      return
+    }
+    // 当前已经是这条任务的空白会话，或已有其他空白任务会话时，直接复用，避免无限新建
+    if (!current.messages.length) {
+      highlight.value = null
+      return
+    }
+    const empty = conversations.value.find(
+      (item) => item.taskId === current.taskId && !item.messages.length,
+    )
+    if (empty) {
+      activeId.value = empty.id
+      highlight.value = null
       return
     }
     const carry = buildContextSeed(current)
@@ -586,7 +841,7 @@ export const useChatStore = defineStore('chat', () => {
     activeId.value = conv.id
     highlight.value = null
 
-    const compressed = await compactTaskContext(current)
+    const compressed = await compactConversationContext(current)
     const target = conversations.value.find((item) => item.id === conv.id)
     if (!target || !compressed.summary) return
     target.contextSeed = compressed.summary
@@ -596,14 +851,17 @@ export const useChatStore = defineStore('chat', () => {
     target.updatedAt = Date.now()
   }
 
-  function openConversation(id: string): void {
-    const conv = conversations.value.find((item) => item.id === id)
-    if (!conv) return
+  async function openConversation(id: string, title?: string): Promise<void> {
+    // 数据库里的会话可能还没进本地列表（如全库搜索结果），先补一条占位
+    const conv = ensureConversation(id, title)
     // 点击即视为最近使用：只更新排序时间，不改消息时间，让该会话升到未置顶区最上面
     conv.lastOpenedAt = Date.now()
-    if (id === activeId.value) return
-    activeId.value = id
-    highlight.value = null
+    if (id !== activeId.value) {
+      activeId.value = id
+      highlight.value = null
+    }
+    // 服务端会话的消息按需加载，避免侧栏启动时拉全量历史
+    await hydrateConversation(id, title)
   }
 
   function taskContextOf(task: ScheduledTask): TaskContext {
@@ -697,11 +955,6 @@ export const useChatStore = defineStore('chat', () => {
     const error = options.error ?? (task.last_status === 'failed' ? task.last_error : '')
     const requestId = pending ? '' : String(task.last_request_id || '').trim()
     const status: ChatMessage['status'] = pending ? 'pending' : error ? 'error' : 'success'
-    // 运行刚结束写回报告、以及打开/查看报告时都渐进展示；历史对话恢复不重播
-    const streamOn =
-      status === 'success' &&
-      Boolean(report.trim()) &&
-      Boolean(options.finish || options.activate !== false)
 
     const pendingMessage = conv.messages.find(
       (item) => item.task?.id === task.id && item.status === 'pending',
@@ -722,8 +975,6 @@ export const useChatStore = defineStore('chat', () => {
       message.question = task.question || message.question
       if (requestId) message.requestId = requestId
       else if (pending) message.requestId = undefined
-      message.streamOn = streamOn
-      message.revealLen = streamOn ? 0 : undefined
       message.ts = Date.now()
     } else {
       conv.messages.push({
@@ -736,8 +987,6 @@ export const useChatStore = defineStore('chat', () => {
         task: taskCtx,
         taskRunAt: runAt,
         requestId: requestId || undefined,
-        streamOn: streamOn || undefined,
-        revealLen: streamOn ? 0 : undefined,
         ts: Date.now(),
       })
     }
@@ -819,6 +1068,12 @@ export const useChatStore = defineStore('chat', () => {
       .filter((item) => targetIds.has(item.id))
       .map((item) => ({ ...item, deletedAt }))
     trash.value = [...removed, ...trash.value].slice(0, MAX_TRASH)
+    // 记下删除的服务端会话，防止下次同步从数据库拉回来
+    deletedSessionIds.value = [
+      ...new Set([...deletedSessionIds.value, ...targetIds]),
+    ].slice(-1000)
+    // 服务端软删除：换浏览器/清缓存后也不会“复活”，30 天内可从回收站恢复
+    for (const id of targetIds) void deleteSessionRemote(id).catch(() => undefined)
 
     conversations.value = conversations.value.filter((item) => !targetIds.has(item.id))
     if (!conversations.value.length) conversations.value = [createConversation()]
@@ -842,8 +1097,14 @@ export const useChatStore = defineStore('chat', () => {
     if (conversations.value.some((entry) => entry.id === conversation.id)) {
       conversation.id = newId()
     }
+    // 恢复的若是服务端会话，解除删除标记并补回消息
+    if (conversation.id === id) {
+      deletedSessionIds.value = deletedSessionIds.value.filter((entry) => entry !== id)
+    }
+    void restoreSessionRemote(id).catch(() => undefined)
     conversations.value = [conversation, ...conversations.value].slice(0, MAX_CONVERSATIONS)
     activeId.value = conversation.id
+    if (!conversation.messages.length) void hydrateConversation(conversation.id)
     return true
   }
 
@@ -851,6 +1112,8 @@ export const useChatStore = defineStore('chat', () => {
   function purgeConversation(id: string): boolean {
     const before = trash.value.length
     trash.value = trash.value.filter((item) => item.id !== id)
+    // 服务端同步物理删除，避免只删浏览器副本
+    void purgeSessionRemote(id).catch(() => undefined)
     return trash.value.length < before
   }
 
@@ -858,6 +1121,7 @@ export const useChatStore = defineStore('chat', () => {
   function emptyTrash(): number {
     const count = trash.value.length
     trash.value = []
+    void clearSessionTrashRemote().catch(() => undefined)
     return count
   }
 
@@ -867,6 +1131,47 @@ export const useChatStore = defineStore('chat', () => {
     const before = trash.value.length
     trash.value = trash.value.filter((item) => item.deletedAt > deadline)
     return before - trash.value.length
+  }
+
+  /**
+   * 从服务端回收站补回浏览器里缺失的条目。
+   *
+   * 回收站原本只存 localStorage，清缓存后虽然服务端还留着软删除记录，用户却看不到、
+   * 也无法恢复；这里按 id 合并服务端条目（消息为空，恢复后按需从 /turns 加载）。
+   */
+  async function syncTrashFromServer(): Promise<number> {
+    if (trashSyncing.value) return 0
+    trashSyncing.value = true
+    try {
+      const { items } = await getSessionTrash(100)
+      const now = Date.now()
+      let added = 0
+      for (const item of items) {
+        if (!item.session_id) continue
+        if (trash.value.some((entry) => entry.id === item.session_id)) continue
+        const deletedAt = serverTimeToTs(item.deleted_at)
+        if (now - deletedAt >= TRASH_RETENTION_MS) continue
+        const updatedAt = serverTimeToTs(item.updated_at)
+        trash.value = [
+          {
+            id: item.session_id,
+            title: item.title.trim() || '对话',
+            messages: [],
+            createdAt: updatedAt,
+            updatedAt,
+            deletedAt,
+            serverBacked: true,
+          },
+          ...trash.value,
+        ].slice(0, MAX_TRASH)
+        added += 1
+      }
+      return added
+    } catch {
+      return 0
+    } finally {
+      trashSyncing.value = false
+    }
   }
 
   const loading = computed(() =>
@@ -900,21 +1205,73 @@ export const useChatStore = defineStore('chat', () => {
     { deep: true },
   )
 
+  /**
+   * 通知中心同步：服务端为准。
+   *
+   * 历史版本通知只存在 localStorage：首次同步把本地条目补传后端，成功后打上
+   * 迁移标记，之后本地只作为离线缓存，不再回传（避免已删除的通知被“复活”）。
+   */
+  async function syncNoticesFromServer(): Promise<void> {
+    let server: NoticeItem[] = []
+    try {
+      server = (await getNotices(50)).map((item) => ({ ...item })) as NoticeItem[]
+    } catch {
+      // 后端不可达时继续用本地缓存，不阻塞页面
+      return
+    }
+    if (!readNoticesMigrated()) {
+      const serverIds = new Set(server.map((item) => item.id))
+      const pending = loadNotices()
+        .filter((item) => !serverIds.has(item.id))
+        .slice(0, 20)
+      let allOk = true
+      for (const item of pending) {
+        try {
+          await createNotice({
+            id: item.id,
+            type: item.type,
+            title: item.title,
+            detail: item.detail,
+            ts: item.ts,
+          })
+          server.push(item)
+        } catch {
+          allOk = false
+        }
+      }
+      if (allOk) markNoticesMigrated()
+    }
+    notices.value = server.sort((left, right) => right.ts - left.ts).slice(0, 20)
+  }
+
   function pushNotice(type: NoticeItem['type'], title: string, detail: string): void {
-    notices.value = [{ id: newId(), ts: Date.now(), type, title, detail, read: false }, ...notices.value].slice(0, 20)
+    const item: NoticeItem = { id: newId(), ts: Date.now(), type, title, detail, read: false }
+    notices.value = [item, ...notices.value].slice(0, 20)
+    void createNotice({ id: item.id, type, title, detail, ts: item.ts }).catch(() => {
+      /* 后端不可用时先留本地缓存，下次同步会补传 */
+    })
   }
 
   function markNoticesRead(): void {
     for (const item of notices.value) item.read = true
+    void markNoticesReadRemote().catch(() => {
+      /* 失败时保留本地状态，下次进入页面重新同步 */
+    })
   }
 
   function markNoticeRead(id: string): void {
     const target = notices.value.find((item) => item.id === id)
     if (target) target.read = true
+    void markNoticeReadRemote(id).catch(() => {
+      /* 忽略 */
+    })
   }
 
   function removeNotice(id: string): void {
     notices.value = notices.value.filter((item) => item.id !== id)
+    void removeNoticeRemote(id).catch(() => {
+      /* 忽略 */
+    })
   }
 
   /** 发送前把本地文件逐个换成后端 file_id；已解析过的附件直接复用。 */
@@ -927,7 +1284,7 @@ export const useChatStore = defineStore('chat', () => {
       (item) => !item.file && !item.file_id && !/^f_/.test(item.id),
     )
     if (missing) {
-      throw new Error(`附件「${missing.name}」已失效，请重新上传后再发送`)
+      throw new Error(`附件「${missing.name}」未上传成功，请重新选择文件后再发送`)
     }
     const ids: string[] = []
     for (const item of attachments) {
@@ -984,10 +1341,14 @@ export const useChatStore = defineStore('chat', () => {
     id: string,
     payload: ChatRequest,
     attachments?: AttachmentMeta[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const target = ownerOf(id)?.messages.find((message) => message.id === id)
-    if (!target) return
     const conversation = ownerOf(id)
+    // 消息已被移除（清空对话/删除）：立刻让位给队列下一项，不能卡住队列
+    if (!target) {
+      pumpQueue()
+      return false
+    }
 
     const controller = new AbortController()
     controllers.set(id, controller)
@@ -1036,6 +1397,40 @@ export const useChatStore = defineStore('chat', () => {
             target.reconnecting = true
             target.reconnectAttempt = attempt
           },
+          // 思考：首次到达时记开始时刻，正文开始后由 AnswerCard 折叠成一行
+          onThinking: (text) => {
+            if (!target.streamThinking) target.thinkingStartedAt = Date.now()
+            target.streamThinking = (target.streamThinking ?? '') + text
+          },
+          // 正文：首段正文到达即结束思考计时
+          onContent: (text) => {
+            if (target.thinkingStartedAt && !target.thinkingMs) {
+              target.thinkingMs = Date.now() - target.thinkingStartedAt
+            }
+            target.streamText = (target.streamText ?? '') + text
+          },
+          // 工具调用：同名同参调用就地更新状态，不重复追加卡片
+          onTool: (event) => {
+            const calls = target.toolCalls ? [...target.toolCalls] : []
+            const index = calls.findIndex((item) => item.id === event.id)
+            const next: ToolCallView = {
+              id: event.id,
+              name: event.name,
+              args: event.args || (index >= 0 ? calls[index].args : ''),
+              status: event.status,
+              summary: event.summary || (index >= 0 ? calls[index].summary : ''),
+            }
+            if (index >= 0) calls[index] = next
+            else calls.push(next)
+            target.toolCalls = calls
+          },
+          // 后端重试/降级：丢掉已渲染的半截正文与思考，从头再来
+          onReset: () => {
+            target.streamText = ''
+            target.streamThinking = undefined
+            target.thinkingStartedAt = undefined
+            target.thinkingMs = undefined
+          },
           signal: controller.signal,
         },
       )
@@ -1047,8 +1442,13 @@ export const useChatStore = defineStore('chat', () => {
       target.status = 'success'
       target.requestId = target.response?.request_id || target.requestId || streamId
       target.contextMeta = target.response?.context_meta
-      // 报告非空时开启打字机展示，避免整段报告一次性跳出
-      if ((target.response?.report ?? '').trim()) target.streamOn = true
+      // 流式正文与最终 report 一致时保留，收尾不重排；不一致（降级/补齐）才交给 response 重渲染
+      const finalReport = (target.response?.report ?? '').trim()
+      if ((target.streamText ?? '').trim() !== finalReport) target.streamText = undefined
+      if (target.thinkingStartedAt && !target.thinkingMs) {
+        target.thinkingMs = Date.now() - target.thinkingStartedAt
+      }
+      // 思考正文留到会话结束：折叠后仍可点开回看，落盘前会剥掉
       const anomalies = target.response?.anomalies ?? []
       if (anomalies.length) {
         pushNotice(
@@ -1110,8 +1510,9 @@ export const useChatStore = defineStore('chat', () => {
       controllers.delete(id)
       streamIds.delete(id)
       if (conversation) conversation.updatedAt = Date.now()
-      processQueue()
+      pumpQueue()
     }
+    return true
   }
 
   /** 这些短追问默认仍在上一轮的数据/附件上下文里，没重新上传时自动带上最近附件。 */
@@ -1149,14 +1550,15 @@ export const useChatStore = defineStore('chat', () => {
     return latestAttachments(conv)
   }
 
+  /** 追加一轮问答并启动请求；返回是否真的发出（无可用会话时为 false）。 */
   async function startAsk(
     text: string,
     attachments?: AttachmentMeta[],
     options?: AskOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const ts = Date.now()
     const conv = activeConversation.value ?? conversations.value[0]
-    if (!conv) return
+    if (!conv) return false
     // 仅附件消息给一个默认问题，后端 ChatRequest.question 要求非空
     const question = text || (attachments?.length ? '请分析附件内容' : '')
     const quote = options?.quote
@@ -1167,6 +1569,7 @@ export const useChatStore = defineStore('chat', () => {
       skill: options?.skill,
       source: options?.source,
       contextSeed,
+      thinkingMode: options?.thinkingMode,
     }
     conv.messages.push({
       id: newId(),
@@ -1192,7 +1595,9 @@ export const useChatStore = defineStore('chat', () => {
       ...turnMeta,
       ts,
     })
-    await run(
+    // 不 await 整轮请求：startAsk 一旦把 pending 消息挂上就返回，
+    // 排队推进只需要知道“是否成功启动”，不能等整轮回答结束。
+    void run(
       assistantId,
       {
         question,
@@ -1201,23 +1606,59 @@ export const useChatStore = defineStore('chat', () => {
         references: options?.references,
         context_seed: contextSeed,
         source: options?.source,
+        thinking_mode: options?.thinkingMode ?? 'fast',
       },
       attachments,
     )
+    return true
   }
 
-  /** 当前请求结束后按顺序出队下一个排队问题。 */
-  function processQueue(): void {
-    const [next] = queue.value
+  /** 正在推进队列：防止两次 pump 同时出队两项。 */
+  let pumping = false
+
+  /**
+   * 空闲时按顺序出队下一个排队问题。
+   *
+   * 关键点：先出队再发送。卡片在消息发出的同时从队列消失，不会出现
+   * “消息已经发送、排队卡片还留在输入框上方”的情况；任何失败路径都会
+   * 重新把这一项放回队首，且不会吞掉后续队列。
+   */
+  function pumpQueue(): void {
+    if (pumping || loading.value) return
+    const next = queue.value[0]
     if (!next) return
+    pumping = true
     queue.value = queue.value.slice(1)
-    void startAsk(next.text, next.attachments, {
-      skill: next.skill,
-      references: next.references,
-      quote: next.quote,
-      source: next.source,
-    })
+    void (async () => {
+      let keep = false
+      try {
+        const started = await startAsk(next.text, next.attachments, {
+          skill: next.skill,
+          references: next.references,
+          quote: next.quote,
+          source: next.source,
+          thinkingMode: next.thinkingMode,
+        })
+        if (!started) {
+          // 没有可用会话：放回队首，等下一次触发，避免消息被静默丢弃
+          queue.value = [next, ...queue.value]
+          keep = false
+        } else {
+          keep = true
+        }
+      } catch (error) {
+        pushNotice('error', '排队消息发送失败', error instanceof Error ? error.message.slice(0, 80) : '')
+      } finally {
+        pumping = false
+        if (keep) pumpQueue()
+      }
+    })()
   }
+
+  // 兜底推进：任何原因导致某轮请求结束而 finally 没跑到时，空闲后队列也能继续
+  watch(loading, (busy) => {
+    if (!busy) pumpQueue()
+  })
 
   async function ask(
     question: string,
@@ -1228,7 +1669,8 @@ export const useChatStore = defineStore('chat', () => {
     const conv = activeConversation.value ?? conversations.value[0]
     const effectiveAttachments = contextAttachments(text, conv, attachments)
     if (!text && !effectiveAttachments?.length) return
-    if (loading.value) {
+    // 忙、或队列里已有滞留项时都按顺序排队，避免新问题越过排队消息抢跑
+    if (loading.value || queue.value.length) {
       // 处理中收到的新问题进入输入框上方的队列，等待依次发送
       queue.value = [
         ...queue.value,
@@ -1240,8 +1682,11 @@ export const useChatStore = defineStore('chat', () => {
           references: options?.references,
           quote: options?.quote,
           source: options?.source,
+          thinkingMode: options?.thinkingMode,
         },
       ]
+      // 空闲但队列有滞留：立刻尝试推进，不让消息一直挂在卡片里
+      if (!loading.value) pumpQueue()
       return
     }
     await startAsk(text, effectiveAttachments, options)
@@ -1252,9 +1697,18 @@ export const useChatStore = defineStore('chat', () => {
     const index = queue.value.findIndex((item) => item.id === id)
     if (index < 0) return
     const [item] = queue.value.splice(index, 1)
-    const options = { skill: item.skill, references: item.references, quote: item.quote, source: item.source }
+    const options = {
+      skill: item.skill,
+      references: item.references,
+      quote: item.quote,
+      source: item.source,
+      thinkingMode: item.thinkingMode,
+    }
     if (!loading.value) {
-      void startAsk(item.text, item.attachments, options)
+      void startAsk(item.text, item.attachments, options).then((started) => {
+        // 没有可用会话时放回队首，避免点“直接发送”后消息凭空消失
+        if (!started) queue.value = [item, ...queue.value]
+      })
     } else {
       queue.value = [item, ...queue.value]
     }
@@ -1297,6 +1751,8 @@ export const useChatStore = defineStore('chat', () => {
     const references = target.references ?? previousUser?.references
     const skill = target.skill ?? previousUser?.skill
     const source = target.source ?? previousUser?.source
+    // 重新生成沿用本轮回答模式，避免深度思考的结论被快速模式覆盖
+    const thinkingMode = target.thinkingMode ?? previousUser?.thinkingMode
     // 优先复用原始发送时的 context_seed；没有则按引用和任务续开重建
     const contextSeed = target.contextSeed ?? composeContextSeed(quote, conv.contextSeed)
     conv.messages.splice(index, 1)
@@ -1315,6 +1771,7 @@ export const useChatStore = defineStore('chat', () => {
       skill,
       source,
       contextSeed,
+      thinkingMode,
     })
     await run(
       assistantId,
@@ -1325,6 +1782,7 @@ export const useChatStore = defineStore('chat', () => {
         references,
         context_seed: contextSeed,
         source,
+        thinking_mode: thinkingMode ?? 'fast',
       },
       attachments,
     )
@@ -1372,6 +1830,8 @@ export const useChatStore = defineStore('chat', () => {
     const clean = title.trim().replace(/\s+/g, ' ')
     if (!conv || !clean) return false
     conv.title = clean // 重命名不改 updatedAt，排序保持不变
+    // 标题落库；失败时下次同步会回到服务端标题，不会“看起来成功但换设备就丢”
+    void updateSessionMeta(id, { title: clean }).catch(() => undefined)
     return true
   }
 
@@ -1379,6 +1839,7 @@ export const useChatStore = defineStore('chat', () => {
     const conv = conversations.value.find((item) => item.id === id)
     if (!conv) return
     conv.pinned = !conv.pinned
+    void updateSessionMeta(id, { pinned: Boolean(conv.pinned) }).catch(() => undefined)
   }
 
   /** 删除一组问答（用户消息 + 紧随的回答）；删除的是用户消息时连带回答。 */
@@ -1430,6 +1891,9 @@ export const useChatStore = defineStore('chat', () => {
       if (feedback === null) {
         message.feedback = undefined
         message.feedbackReason = undefined
+        // 取消评价时同步撤回服务端评分，否则旧的点踩/点赞会一直留在反馈表里
+        const requestId = message.response?.request_id || message.requestId || ''
+        if (requestId) void cancelFeedback(requestId)
       } else {
         message.feedback = feedback
         message.feedbackReason = reason
@@ -1438,8 +1902,141 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  // 本次页面会话中已尝试同步的删除记录，避免重复请求
+  const flushedDeletedIds = new Set<string>()
+
+  /** 把浏览器里旧的删除记录补做服务端软删除，避免清缓存后这些会话重新出现。 */
+  function flushDeletedSessionsToServer(): void {
+    for (const id of deletedSessionIds.value) {
+      if (flushedDeletedIds.has(id)) continue
+      flushedDeletedIds.add(id)
+      void deleteSessionRemote(id).catch(() => flushedDeletedIds.delete(id))
+    }
+  }
+
+  /**
+   * 服务端会话同步：侧栏以数据库为准。
+   *
+   * 后端 /sessions 列出 chat_session，本地只保留两类不在数据库里的会话：
+   * 刚创建还没提问的新对话、定时任务专属对话。服务端会话先以空消息占位进侧栏，
+   * 点开时再按需拉取 /sessions/{id}/turns，避免启动时把全部历史消息一次性灌进浏览器。
+   * 本地删掉的会话用 deletedSessionIds 记录，防止下次同步又“复活”。
+   */
+  async function syncSessionsFromServer(): Promise<number> {
+    if (syncingSessions.value) return 0
+    syncingSessions.value = true
+    try {
+      const { items } = await getSessions(200)
+      const deleted = new Set(deletedSessionIds.value)
+      const seen = new Set(
+        conversations.value.map((item) => `${item.title}|${dayKey(item.updatedAt)}`),
+      )
+      let added = 0
+      for (const item of items) {
+        if (!item.session_id || item.turn_count <= 0) continue
+        if (deleted.has(item.session_id)) continue
+        if (RESTORE_SKIP_PREFIXES.some((prefix) => item.session_id.startsWith(prefix))) continue
+        const title = item.title.trim()
+        if (!title) continue
+        const ts = serverTimeToTs(item.updated_at)
+        const existing = conversations.value.find((conv) => conv.id === item.session_id)
+        if (existing) {
+          existing.serverBacked = true
+          // 标题、置顶以数据库为准（重命名/置顶已通过 PATCH 落库）
+          if (!existing.taskId) {
+            existing.title = title
+            existing.pinned = Boolean(item.pinned)
+          }
+          // 数据库时间更权威：本地落后时补齐，让排序反映真实的最近更新时间
+          if (ts > existing.updatedAt) existing.updatedAt = ts
+          continue
+        }
+        const key = `${title}|${dayKey(ts)}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        conversations.value.push({
+          id: item.session_id,
+          title,
+          messages: [],
+          createdAt: ts,
+          updatedAt: ts,
+          pinned: Boolean(item.pinned),
+          serverBacked: true,
+        })
+        added += 1
+      }
+      if (!added) return 0
+
+      conversations.value = pruneEmptyConversations(conversations.value)
+      if (conversations.value.length > MAX_CONVERSATIONS) {
+        const active = activeConversation.value
+        const kept = [...conversations.value]
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, MAX_CONVERSATIONS)
+        if (active && !kept.some((item) => item.id === active.id)) kept.push(active)
+        conversations.value = kept
+      }
+      if (!conversations.value.some((item) => item.id === activeId.value)) {
+        activeId.value = conversations.value[0]?.id ?? ''
+      }
+      persistConversations()
+      return added
+    } catch {
+      // 后端不可用时保持本地视图，不清空已有对话
+      return 0
+    } finally {
+      syncingSessions.value = false
+    }
+  }
+
+  /** 点开服务端会话时按需拉取 turns；本地已有消息则保留（本地比数据库更完整）。 */
+  async function hydrateConversation(id: string, title?: string): Promise<boolean> {
+    const conv = conversations.value.find((item) => item.id === id)
+    if (!conv || !conv.serverBacked) return false
+    if (conv.messages.some((message) => message.status === 'pending')) return false
+    if (conv.messages.length) return true
+    try {
+      const { turns } = await getSessionTurns(id, 100)
+      if (!turns.length) return false
+      // 请求期间用户可能已开始提问：出现 pending 消息就不覆盖
+      if (conv.messages.some((message) => message.status === 'pending')) return false
+      const messages = turnsToMessages(id, turns)
+      conv.messages = messages
+      if (!conv.title || conv.title === '新对话' || conv.title === '对话') {
+        conv.title = title?.trim() || titleFromMessages(messages)
+      }
+      const firstTs = messages[0]?.ts
+      if (firstTs) conv.createdAt = Math.min(conv.createdAt, firstTs)
+      conv.serverBacked = true
+      persistConversations()
+      return true
+    } catch {
+      // 网络失败时保留占位会话，下次点开可重试
+      return false
+    }
+  }
+
+  /** 保证 id 对应的会话存在：服务端搜索结果、历史点击都能直接打开数据库里的会话。 */
+  function ensureConversation(id: string, title?: string, updatedAt?: number): Conversation {
+    let conv = conversations.value.find((item) => item.id === id)
+    if (conv) return conv
+    const ts = updatedAt ?? Date.now()
+    conv = {
+      id,
+      title: title?.trim() || '对话',
+      messages: [],
+      createdAt: ts,
+      updatedAt: ts,
+      serverBacked: true,
+    }
+    conversations.value = [conv, ...conversations.value].slice(0, MAX_CONVERSATIONS)
+    return conv
+  }
   function clearNotices(): void {
     notices.value = []
+    void clearNoticesRemote().catch(() => {
+      /* 失败时下次同步会从服务端拉回，避免“假清空” */
+    })
   }
 
   return {
@@ -1460,6 +2057,7 @@ export const useChatStore = defineStore('chat', () => {
     highlightMessage,
     notices,
     unreadNotices,
+    syncNoticesFromServer,
     pushNotice,
     markNoticesRead,
     markNoticeRead,
@@ -1467,7 +2065,11 @@ export const useChatStore = defineStore('chat', () => {
     clearNotices,
     trash,
     trashCount,
+    trashSyncing,
+    syncTrashFromServer,
     newConversation,
+    newConversationWithContext,
+    preparingConversation,
     newTaskConversation,
     openConversation,
     openTaskReport,
@@ -1497,5 +2099,9 @@ export const useChatStore = defineStore('chat', () => {
     updateQueued,
     removeQueued,
     loadExamples,
+    syncSessionsFromServer,
+    syncingSessions,
+    flushDeletedSessionsToServer,
+    hydrateConversation,
   }
 })

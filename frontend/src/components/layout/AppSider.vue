@@ -21,6 +21,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 
 import { getPendingKnowledge } from '@/api'
+import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import { useTasksStore } from '@/stores/tasks'
@@ -30,6 +31,7 @@ const emit = defineEmits<{ (event: 'toggle'): void }>()
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const chatStore = useChatStore()
 const tasksStore = useTasksStore()
 const skillsStore = useSkillsStore()
@@ -58,11 +60,21 @@ function refreshPendingKnowledge(): void {
 }
 
 onMounted(() => {
-  void tasksStore.loadTrash()
-  // 任务列表带回最近运行追踪码，用于补齐历史任务对话
+  // 未登录时不发任何业务请求，避免登录页被 401 通知刷屏
+  if (!authStore.loggedIn) return
+  // 回收站页面仅管理员可见，普通用户不必请求回收站数据
+  if (authStore.isAdmin || !authStore.authEnabled) {
+    void tasksStore.loadTrash()
+    void skillsStore.loadTrash()
+    refreshPendingKnowledge()
+  }
+  // 侧栏对话列表以服务端数据库为准：启动时同步一次（只拉列表，消息点开再加载）
+  chatStore.flushDeletedSessionsToServer()
+  void chatStore.syncSessionsFromServer()
+  // 通知中心也以后端为准：本地历史通知首次会补传，清缓存后仍能恢复
+  void chatStore.syncNoticesFromServer()
+  // 任务列表带回最近运行追踪码，用于补齐历史任务对话（普通用户只拿到自己的任务）
   void tasksStore.load().then(() => chatStore.syncTaskTraces(tasksStore.tasks))
-  void skillsStore.loadTrash()
-  refreshPendingKnowledge()
   window.addEventListener('knowledge-pending-changed', refreshPendingKnowledge)
 })
 
@@ -121,12 +133,13 @@ function toggleAll(): void {
   ]
 }
 
-function openConversation(id: string): void {
+async function openConversation(id: string, title?: string): Promise<void> {
   const beforeTop = new Map<string, number>()
   document.querySelectorAll<HTMLElement>('.sider-conv-item').forEach((el) => {
     if (el.dataset.convId) beforeTop.set(el.dataset.convId, el.getBoundingClientRect().top)
   })
-  chatStore.openConversation(id)
+  // 不阻塞侧栏动效：消息在后台加载，activeId 已同步切换
+  void chatStore.openConversation(id, title)
   liftingId.value = id
   if (liftTimer) window.clearTimeout(liftTimer)
   liftTimer = window.setTimeout(() => {
@@ -181,6 +194,9 @@ const PREFETCH_VIEWS: Record<string, () => Promise<unknown>> = {
   '/settings/datasource': () => import('@/views/DataSourceView.vue'),
   '/settings/appearance': () => import('@/views/AppearanceView.vue'),
   '/settings/data': () => import('@/views/DataView.vue'),
+  '/settings/feedback': () => import('@/views/FeedbackView.vue'),
+  '/settings/users': () => import('@/views/UsersView.vue'),
+  '/settings/sessions': () => import('@/views/SessionsView.vue'),
 }
 
 function prefetchView(path: string): void {
@@ -297,7 +313,11 @@ async function deleteSelected(): Promise<void> {
           <span class="menu-title">数据看板</span>
         </template>
       </el-menu-item>
-      <el-menu-item index="/eval" @mouseenter="prefetchView('/eval')">
+      <el-menu-item
+        v-if="authStore.isAdmin || !authStore.authEnabled"
+        index="/eval"
+        @mouseenter="prefetchView('/eval')"
+      >
         <el-icon><DocumentChecked /></el-icon>
         <template #title>
           <span class="menu-title">评估报告</span>
@@ -311,14 +331,22 @@ async function deleteSelected(): Promise<void> {
         <el-icon><MagicStick /></el-icon>
         <template #title>技能</template>
       </el-menu-item>
-      <el-menu-item index="/knowledge" @mouseenter="prefetchView('/knowledge')">
+      <el-menu-item
+        v-if="authStore.isAdmin || !authStore.authEnabled"
+        index="/knowledge"
+        @mouseenter="prefetchView('/knowledge')"
+      >
         <el-icon><Document /></el-icon>
         <template #title>
           <span class="menu-title">知识库</span>
           <span v-if="pendingKnowledgeCount" class="menu-badge">{{ pendingKnowledgeCount }}</span>
         </template>
       </el-menu-item>
-      <el-menu-item index="/trash" @mouseenter="prefetchView('/trash')">
+      <el-menu-item
+        v-if="authStore.isAdmin || !authStore.authEnabled"
+        index="/trash"
+        @mouseenter="prefetchView('/trash')"
+      >
         <el-icon><Delete /></el-icon>
         <template #title>
           <span class="menu-title">回收站</span>
@@ -365,7 +393,7 @@ async function deleteSelected(): Promise<void> {
           <button
             type="button"
             class="sider-conv-main"
-            @click="managing ? toggleSelect(conv.id) : openConversation(conv.id)"
+            @click="managing ? toggleSelect(conv.id) : openConversation(conv.id, conv.title)"
           >
             <span class="sider-conv-title" :title="conv.title">
               <el-icon v-if="conv.pinned" :size="11" class="sider-conv-star">
@@ -410,7 +438,9 @@ async function deleteSelected(): Promise<void> {
           </div>
         </li>
       </ul>
-      <p v-else class="sider-conv-empty">{{ keyword ? '没有匹配的对话' : '暂无对话' }}</p>
+      <p v-else class="sider-conv-empty">
+        {{ chatStore.syncingSessions ? '正在加载对话…' : keyword ? '没有匹配的对话' : '暂无对话' }}
+      </p>
 
       <div v-if="managing" class="sider-batch-bar">
         <el-checkbox :model-value="allSelected" @change="toggleAll">全选</el-checkbox>
@@ -439,10 +469,49 @@ async function deleteSelected(): Promise<void> {
           <el-icon><Setting /></el-icon>
           <span>设置</span>
         </template>
-        <el-menu-item index="/settings/model" @mouseenter="prefetchView('/settings/model')">AI 模型</el-menu-item>
-        <el-menu-item index="/settings/datasource" @mouseenter="prefetchView('/settings/datasource')">数据源</el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin || !authStore.authEnabled"
+          index="/settings/model"
+          @mouseenter="prefetchView('/settings/model')"
+        >
+          AI 模型
+        </el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin || !authStore.authEnabled"
+          index="/settings/datasource"
+          @mouseenter="prefetchView('/settings/datasource')"
+        >
+          数据源
+        </el-menu-item>
         <el-menu-item index="/settings/appearance" @mouseenter="prefetchView('/settings/appearance')">外观设置</el-menu-item>
-        <el-menu-item index="/settings/data" @mouseenter="prefetchView('/settings/data')">数据管理</el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin || !authStore.authEnabled"
+          index="/settings/data"
+          @mouseenter="prefetchView('/settings/data')"
+        >
+          数据管理
+        </el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin || !authStore.authEnabled"
+          index="/settings/feedback"
+          @mouseenter="prefetchView('/settings/feedback')"
+        >
+          回答反馈
+        </el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin"
+          index="/settings/users"
+          @mouseenter="prefetchView('/settings/users')"
+        >
+          用户管理
+        </el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin"
+          index="/settings/sessions"
+          @mouseenter="prefetchView('/settings/sessions')"
+        >
+          全部会话
+        </el-menu-item>
       </el-sub-menu>
     </el-menu>
   </aside>

@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { Bell, Delete, Monitor, Moon, Sunny, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Bell, Delete, Monitor, Moon, SwitchButton, Sunny, User, WarningFilled } from '@element-plus/icons-vue'
 
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRouter } from 'vue-router'
 
 import { getUsageSummary } from '@/api'
 import type { UsageSummary } from '@/api/types'
+import RoleAvatar from '@/components/common/RoleAvatar.vue'
+import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useHealthStore } from '@/stores/health'
 import { useThemeStore, type ThemeMode } from '@/stores/theme'
 
+const router = useRouter()
+const authStore = useAuthStore()
 const healthStore = useHealthStore()
 const chatStore = useChatStore()
 const themeStore = useThemeStore()
@@ -114,6 +119,29 @@ async function clearAllNotices(): Promise<void> {
   chatStore.clearNotices()
   ElMessage.success('通知已清空')
 }
+
+/* 账号菜单：显示当前账号与角色，提供退出登录 */
+const roleLabel = computed(() => (authStore.isAdmin ? '管理员' : '普通用户'))
+
+async function handleAccountCommand(command: string): Promise<void> {
+  if (command === 'logout') {
+    try {
+      await ElMessageBox.confirm('退出登录后将返回登录页，本地对话缓存仍会保留。', '退出登录', {
+        type: 'warning',
+        confirmButtonText: '退出',
+        cancelButtonText: '取消',
+      })
+    } catch {
+      return
+    }
+    await authStore.logout()
+    await router.replace('/login')
+    return
+  }
+  if (command === 'users') {
+    await router.push('/settings/users')
+  }
+}
 </script>
 
 <template>
@@ -211,6 +239,37 @@ async function clearAllNotices(): Promise<void> {
           {{ statusText }}
         </span>
       </el-tooltip>
+      <el-dropdown
+        v-if="authStore.authEnabled"
+        trigger="click"
+        @command="handleAccountCommand"
+      >
+        <span class="account-chip" :title="`${authStore.displayName} · ${roleLabel}`">
+          <RoleAvatar
+            :name="authStore.displayName"
+            :role="authStore.isAdmin ? 'admin' : 'user'"
+            :size="22"
+          />
+          <span class="account-name">{{ authStore.displayName }}</span>
+          <el-icon :size="11" class="account-caret"><ArrowDown /></el-icon>
+        </span>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item disabled>
+              <el-icon><User /></el-icon>
+              {{ roleLabel }}
+            </el-dropdown-item>
+            <el-dropdown-item v-if="authStore.isAdmin" command="users" divided>
+              <el-icon><User /></el-icon>
+              用户管理
+            </el-dropdown-item>
+            <el-dropdown-item command="logout" :divided="!authStore.isAdmin">
+              <el-icon><SwitchButton /></el-icon>
+              退出登录
+            </el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
     </div>
   </header>
 </template>

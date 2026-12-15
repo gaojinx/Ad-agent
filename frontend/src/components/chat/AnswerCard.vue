@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { ArrowDown, ChatLineSquare, CopyDocument, RefreshRight } from '@element-plus/icons-vue'
+import { ChatLineSquare, CopyDocument, RefreshRight, Search, SwitchButton } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { submitFeedback } from '@/api/chat'
@@ -12,10 +12,11 @@ import { suggestFilename } from '@/utils/exportFile'
 
 import AnomalyList from './AnomalyList.vue'
 import PeriodChanges from './PeriodChanges.vue'
-import ReportMarkdown from './ReportMarkdown.vue'
+import ReasoningBlock from './ReasoningBlock.vue'
 import ResultGrid from './ResultGrid.vue'
-import SqlBlock from './SqlBlock.vue'
+import StreamMarkdown from './StreamMarkdown.vue'
 import ThinkingProcess from './ThinkingProcess.vue'
+import ToolCallList from './ToolCallList.vue'
 
 const props = defineProps<{ message: ChatMessage }>()
 const emit = defineEmits<{
@@ -102,6 +103,9 @@ async function copyRequestId(): Promise<void> {
 }
 const sqlValid = computed(() => view.value?.sql_valid ?? false)
 const report = computed(() => view.value?.report ?? (props.message.task ? props.message.text : ''))
+/** 流式正文：与最终 report 一致时保留到结束，避免收尾整段重排 */
+const isStreaming = computed(() => Boolean(props.message.streamText))
+const liveReport = computed(() => props.message.streamText ?? report.value)
 const rows = computed(() => view.value?.rows ?? [])
 const columns = computed(() => view.value?.columns ?? [])
 const columnMeta = computed(() => view.value?.column_meta ?? [])
@@ -128,6 +132,58 @@ const exportTitle = computed(() => {
 const attachmentNames = computed(() => view.value?.attachments ?? [])
 const truncated = computed(() => view.value?.truncated ?? false)
 const dataWarning = computed(() => view.value?.data_warning ?? '')
+/** 主模型不可用时已由兜底模型接管：如实告知，避免用户以为是主模型答的 */
+const fallbackNotice = computed(() => {
+  if (!view.value?.fallback_used) return ''
+  const model = view.value.model || ''
+  const profile = view.value.answer_profile || ''
+  // 配置名与模型名可能重复（如配置就叫「兜底模型」），去重后只保留有信息量的部分
+  const who = profile && profile !== model ? `${profile}（${model}）` : model
+  return who
+    ? `主模型暂时不可用，本轮已自动切换到${who}继续作答，对话上下文已完整带过去`
+    : '主模型暂时不可用，本轮已自动切换兜底模型继续作答，对话上下文已完整带过去'
+})
+
+/** 本轮确实检索到了外部资料：标出条数与来源，让「联网」有可见依据 */
+const webNotice = computed(() => {
+  const info = view.value?.web_lookup
+  if (!info || info.ok === undefined) return ''
+  if (info.ok) {
+    const count = info.count ?? info.urls?.length ?? 0
+    return count ? `已联网检索到 ${count} 条外部资料，回答已结合这些信息` : ''
+  }
+  // 失败也让用户知道原因，否则会误以为联网已经生效
+  const reason = info.error || ''
+  if (reason.includes('API Key')) return '联网搜索已开启但未配置检索 Key，当前回答未使用外部信息'
+  if (reason.includes('关闭')) return ''
+  return '本轮未能获取实时外部信息，回答基于已有知识'
+})
+
+const webNoticeTone = computed(() => (view.value?.web_lookup?.ok ? 'ok' : 'warn'))
+
+/* ---------- 深度思考：实时显示推理摘要，正文开始后折叠成一行 ---------- */
+const reasoningText = computed(() => (view.value?.reasoning?.text ?? '').trim())
+/** 流式接收中的思考增量 */
+const liveThinking = computed(() => (props.message.streamThinking ?? '').trim())
+/** 优先展示流式增量；收尾后回落到后端落库的推理摘要 */
+const thinkingText = computed(() => liveThinking.value || reasoningText.value)
+/** 思考仍在流入（正文未开始）：展开 + 打字光标 */
+const thinkingLive = computed(() => Boolean(liveThinking.value) && !isStreaming.value)
+const autoMode = computed(() => view.value?.thinking_mode === 'auto')
+const autoDeep = computed(
+  () => autoMode.value && (view.value?.thinking_resolved ?? 'fast') === 'deep',
+)
+/** 自动模式判定为快速时，如实说明一句，避免用户以为自动模式没生效 */
+const autoFastNote = computed(() => {
+  if (!autoMode.value || autoDeep.value) return ''
+  const reason = view.value?.thinking_reason || ''
+  return reason
+    ? `自动判断本轮保持快速（${reason}）`
+    : '自动判断本轮问题较简单，保持快速回答'
+})
+const reasoningSeconds = computed(() => Number(view.value?.reasoning?.seconds || 0) || 0)
+/** 本轮工具调用过程卡片（MCP 等外部调用） */
+const toolCalls = computed(() => props.message.toolCalls ?? [])
 /** 时间表达未被识别，已按默认最近 7 天兜底 */
 const timeUnmatched = computed(
   () => intent.value === 'in_scope' && view.value?.time_matched === false,
@@ -145,9 +201,6 @@ const drillPeriod = computed(() => {
   const end = view.value?.date_end ?? ''
   return start && end ? `${start} ~ ${end}` : ''
 })
-
-/** 折叠面板：SQL 默认收起，保持答案可读性 */
-const showSql = ref(false)
 
 function formatDuration(ms: number): string {
   const value = Number(ms) || 0
@@ -208,7 +261,14 @@ const execMeta = computed(() => {
   if ((view.value?.retry_count ?? 0) > 0) {
     items.push({ label: '重试', value: `${view.value?.retry_count} 次` })
   }
-  if (view.value?.model) items.push({ label: '模型', value: view.value.model })
+  if (view.value?.model) {
+    items.push({
+      label: '模型',
+      value: view.value.fallback_used
+        ? `${view.value.model}（兜底）`
+        : view.value.model,
+    })
+  }
   if (createdText.value) items.push({ label: '生成时间', value: createdText.value })
   return items
 })
@@ -271,7 +331,7 @@ async function setFeedback(value: 'up' | 'down'): Promise<void> {
     let reason = ''
     try {
       const { value: input } = await ElMessageBox.prompt(
-        '哪里不满意？（选填，如：数据不对 / 答非所问 / SQL 有误）',
+        '哪里不满意？补充一句，方便我们下次答得更准（选填）',
         '反馈原因',
         {
           confirmButtonText: '提交',
@@ -307,7 +367,6 @@ async function setFeedback(value: 'up' | 'down'): Promise<void> {
 onBeforeUnmount(() => {
   if (typeof window.speechSynthesis !== 'undefined') window.speechSynthesis.cancel()
   window.clearInterval(elapsedTimer)
-  window.clearInterval(revealTimer)
 })
 
 /** 追问由后端按本轮问句与结果生成，不再固定使用欢迎页示例 */
@@ -386,6 +445,7 @@ const intentLabel = computed(() => {
   if (view.value?.action_type === 'create_skill') return '技能已保存'
   if (view.value?.action_type === 'create_task') return '定时任务已创建'
   if (view.value?.action_type?.endsWith('_task')) return '定时任务操作'
+  if (view.value?.intent_reason?.includes('项目配置')) return '配置指引'
   if (view.value?.general_answer) return '通用回答'
   if (view.value?.clarify_question) return '待补充'
   if (view.value?.invalid_question) return '待确认'
@@ -425,51 +485,6 @@ const replyTime = computed(() => {
   }
 })
 
-/** 打字机渐进展示：回答就绪后按字符流出，而不是整段一次性跳出 */
-const revealing = computed(() => props.message.streamOn === true)
-const displayReport = computed(() => {
-  if (!revealing.value) return report.value
-  const shown = Math.max(0, props.message.revealLen ?? 0)
-  const text = report.value.slice(0, shown)
-  // 渐进期间末尾跟一个光标块，完成后自动消失
-  return shown < report.value.length ? `${text} ▍` : text
-})
-
-/** 表格、异常、建议等扩展区块：正文打完后分步淡入，避免整卡一次性弹出 */
-const wasStreamed = ref(false)
-const extrasReady = computed(() => !revealing.value)
-
-let revealTimer: number | undefined
-
-function startReveal(): void {
-  const total = report.value.length
-  window.clearInterval(revealTimer)
-  wasStreamed.value = true
-  if (!total) {
-    props.message.streamOn = false
-    return
-  }
-  // 长短自适应：总时长约 1.5~3 秒，长报告每帧多放几个字符
-  const step = Math.max(2, Math.ceil(total / 140))
-  props.message.revealLen = 0
-  revealTimer = window.setInterval(() => {
-    const next = Math.min(total, (props.message.revealLen ?? 0) + step)
-    props.message.revealLen = next
-    if (next >= total) {
-      window.clearInterval(revealTimer)
-      revealTimer = undefined
-      props.message.streamOn = false
-    }
-  }, 20)
-}
-
-watch(
-  () => props.message.streamOn,
-  (on) => {
-    if (on) startReveal()
-  },
-  { immediate: true },
-)
 </script>
 
 <template>
@@ -486,6 +501,21 @@ watch(
         <span class="reconnect-dot" />
         连接中断，正在自动重连<template v-if="message.reconnectAttempt">（第 {{ message.reconnectAttempt }} 次）</template>…
       </div>
+
+      <!-- 流式阶段：思考实时展开，正文边到边渲染 -->
+      <ReasoningBlock
+        v-if="thinkingText"
+        :text="thinkingText"
+        :live="thinkingLive"
+        :duration-ms="message.thinkingMs ?? 0"
+        :seconds="reasoningSeconds"
+      />
+      <ToolCallList v-if="toolCalls.length" :calls="toolCalls" />
+      <StreamMarkdown
+        v-if="message.streamText"
+        :markdown="message.streamText"
+        streaming
+      />
     </template>
 
     <template v-else-if="message.status === 'error'">
@@ -533,19 +563,48 @@ watch(
         :total-text="traceTotalText"
       />
 
+      <div v-if="fallbackNotice" class="fallback-notice">
+        <el-icon><SwitchButton /></el-icon>
+        <span>{{ fallbackNotice }}</span>
+      </div>
+
+      <div v-if="webNotice" class="web-notice" :class="webNoticeTone">
+        <el-icon><Search /></el-icon>
+        <span>{{ webNotice }}</span>
+        <a
+          v-if="view?.web_lookup?.ok && view?.web_lookup?.urls?.length"
+          class="web-notice-link"
+          :href="view.web_lookup.urls[0]"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          查看来源
+        </a>
+      </div>
+
+      <div v-if="autoFastNote" class="auto-mode-note">
+        <span>{{ autoFastNote }}</span>
+      </div>
+
+      <div v-if="thinkingText" class="reasoning-wrap">
+        <ReasoningBlock
+          :text="thinkingText"
+          :duration-ms="message.thinkingMs ?? 0"
+          :seconds="reasoningSeconds"
+        />
+      </div>
+
+      <ToolCallList v-if="toolCalls.length" :calls="toolCalls" />
+
       <template v-if="intent === 'unsafe'">
         <div class="callout danger">
           <strong>该请求已被安全策略拦截</strong>
           <p>{{ validateMsg || '检测到危险操作，已拦截且未执行。' }}</p>
         </div>
-        <div v-if="view?.sql" class="blocked-sql">
-          <p class="blocked-label">被拦截的 SQL（未执行）</p>
-          <SqlBlock :sql="view.sql" invalid />
-        </div>
       </template>
 
       <template v-else-if="intent === 'out_of_scope'">
-        <ReportMarkdown v-if="view?.general_answer && displayReport" :markdown="displayReport" />
+        <StreamMarkdown v-if="view?.general_answer && report" :markdown="report" />
         <div v-else class="callout warning">
           <strong>{{ intentTitle }}</strong>
           <p>{{ intentReason }}</p>
@@ -587,13 +646,9 @@ watch(
           </p>
         </div>
 
-        <ReportMarkdown v-if="displayReport" :markdown="displayReport" />
+        <StreamMarkdown v-if="liveReport" :markdown="liveReport" />
 
-        <div
-          v-if="extrasReady"
-          class="answer-extras"
-          :class="{ 'stream-stage': wasStreamed }"
-        >
+        <div class="answer-extras">
         <div v-if="dimensionOptions.length" class="dimension-actions">
           <span class="dimension-hint">点维度填入输入框</span>
           <button
@@ -635,28 +690,13 @@ watch(
           @drill="emit('drill', $event)"
         />
 
-        <div v-if="view?.sql && sqlValid" class="detail-links">
-          <button
-            type="button"
-            class="detail-link"
-            :class="{ open: showSql }"
-            @click="showSql = !showSql"
-          >
-            <el-icon :size="13"><ArrowDown /></el-icon>
-            查看 SQL
-          </button>
-          <div v-if="showSql && view?.sql" class="detail-panel">
-            <SqlBlock :sql="view.sql" />
-          </div>
-        </div>
-
         <div v-if="execMeta.length" class="exec-meta">
           <span v-for="item in execMeta" :key="item.label">{{ item.label }} {{ item.value }}</span>
         </div>
         </div>
       </template>
 
-      <div v-if="showFollowUp && extrasReady" class="follow-up">
+      <div v-if="showFollowUp" class="follow-up">
         <p v-if="showFollowUpPrompt" class="follow-up-question">{{ followUp }}</p>
         <div v-if="suggestions.length" class="suggest">
           <span class="muted">试试这样问：</span>

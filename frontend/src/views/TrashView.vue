@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 
 import {
   ChatDotRound,
@@ -78,6 +78,8 @@ const entries = computed<TrashEntry[]>(() => {
 onMounted(() => {
   // 进入页面时再清理一次，覆盖长时间不刷新导致已过期的情况
   chatStore.purgeExpiredTrash()
+  // 浏览器回收站可能被清空，服务端软删除记录才是准：缺的条目补回来
+  void chatStore.syncTrashFromServer()
   void tasksStore.loadTrash()
   void skillsStore.loadTrash()
 })
@@ -158,45 +160,135 @@ const clearLabel = computed(() => {
   return `清空${kindMeta[activeFilter.value].label}`
 })
 
-async function restoreEntry(entry: TrashEntry): Promise<void> {
+async function restoreEntry(
+  entry: TrashEntry,
+  options: { silent?: boolean } = {},
+): Promise<boolean> {
   if (entry.kind === 'conversation') {
-    if (chatStore.restoreConversation(entry.item.id)) {
+    const ok = chatStore.restoreConversation(entry.item.id)
+    if (ok && !options.silent) {
       ElMessage.success(`已恢复「${entry.item.title}」，可在对话列表继续查看`)
     }
-    return
+    return ok
   }
   if (entry.kind === 'task') {
-    await tasksStore.restoreFromTrash(entry.item)
-    return
+    return tasksStore.restoreFromTrash(entry.item, options)
   }
-  await skillsStore.restoreFromTrash(entry.item)
+  return skillsStore.restoreFromTrash(entry.item, options)
 }
 
-async function purgeEntry(entry: TrashEntry): Promise<void> {
+async function purgeEntry(
+  entry: TrashEntry,
+  options: { confirm?: boolean; silent?: boolean } = {},
+): Promise<boolean> {
+  const { confirm = true, silent = false } = options
   if (entry.kind === 'conversation') {
-    try {
-      await ElMessageBox.confirm(
-        `彻底删除对话「${entry.item.title}」？删除后不可恢复。`,
-        '彻底删除',
-        { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' },
-      )
-    } catch {
-      return
+    if (confirm) {
+      try {
+        await ElMessageBox.confirm(
+          `彻底删除对话「${entry.item.title}」？删除后不可恢复。`,
+          '彻底删除',
+          { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' },
+        )
+      } catch {
+        return false
+      }
     }
-    if (chatStore.purgeConversation(entry.item.id)) ElMessage.success('已彻底删除')
-    return
+    const ok = chatStore.purgeConversation(entry.item.id)
+    if (ok && !silent) ElMessage.success('已彻底删除')
+    return ok
   }
   if (entry.kind === 'task') {
-    await tasksStore.purgeFromTrash(entry.item)
-    return
+    return tasksStore.purgeFromTrash(entry.item, options)
   }
-  await skillsStore.purgeFromTrash(entry.item)
+  return skillsStore.purgeFromTrash(entry.item, options)
 }
 
 function entryBusy(entry: TrashEntry): boolean {
   if (entry.kind === 'task') return !!tasksStore.trashBusy
   if (entry.kind === 'skill') return !!skillsStore.trashBusy
   return false
+}
+
+/* ---------- 批量管理：多选后一次性恢复 / 彻底删除 ---------- */
+
+const batchMode = ref(false)
+const batchBusy = ref(false)
+const selectedKeys = ref<Set<string>>(new Set())
+
+const selectedEntries = computed(() =>
+  filteredEntries.value.filter((entry) => selectedKeys.value.has(entry.key)),
+)
+const allSelected = computed(
+  () =>
+    filteredEntries.value.length > 0 &&
+    filteredEntries.value.every((entry) => selectedKeys.value.has(entry.key)),
+)
+
+function toggleBatch(): void {
+  batchMode.value = !batchMode.value
+  selectedKeys.value = new Set()
+}
+
+function toggleEntrySelected(entry: TrashEntry): void {
+  const next = new Set(selectedKeys.value)
+  if (next.has(entry.key)) next.delete(entry.key)
+  else next.add(entry.key)
+  selectedKeys.value = next
+}
+
+function toggleSelectAll(): void {
+  selectedKeys.value = allSelected.value
+    ? new Set()
+    : new Set(filteredEntries.value.map((entry) => entry.key))
+}
+
+/** 切换分类或搜索时清空选择，避免跨范围误操作 */
+watch([activeFilter, keyword], () => {
+  selectedKeys.value = new Set()
+})
+
+async function batchRestore(): Promise<void> {
+  const targets = selectedEntries.value
+  if (!targets.length) {
+    ElMessage.info('请先勾选要恢复的内容')
+    return
+  }
+  batchBusy.value = true
+  let restored = 0
+  for (const entry of targets) {
+    if (await restoreEntry(entry, { silent: true })) restored += 1
+  }
+  batchBusy.value = false
+  selectedKeys.value = new Set()
+  if (restored) ElMessage.success(`已恢复 ${restored} 项`)
+  else ElMessage.warning('没有恢复成功的内容，请稍后重试')
+}
+
+async function batchPurge(): Promise<void> {
+  const targets = selectedEntries.value
+  if (!targets.length) {
+    ElMessage.info('请先勾选要彻底删除的内容')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `彻底删除选中的 ${targets.length} 项内容？删除后不可恢复。`,
+      '批量彻底删除',
+      { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  batchBusy.value = true
+  let removed = 0
+  for (const entry of targets) {
+    if (await purgeEntry(entry, { confirm: false, silent: true })) removed += 1
+  }
+  batchBusy.value = false
+  selectedKeys.value = new Set()
+  if (removed) ElMessage.success(`已彻底删除 ${removed} 项`)
+  else ElMessage.warning('没有删除成功的内容，请稍后重试')
 }
 
 async function clearScope(): Promise<void> {
@@ -376,12 +468,53 @@ async function purgeDetail(): Promise<void> {
         <el-input v-model="keyword" clearable placeholder="搜索标题、内容或关键词" class="list-search">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
-        <span class="trash-result-count toolbar-end">共 {{ filteredEntries.length }} 项</span>
+
+        <template v-if="!batchMode">
+          <el-button class="batch-entry" :disabled="!entries.length" @click="toggleBatch">
+            批量管理
+          </el-button>
+          <span class="trash-result-count toolbar-end">共 {{ filteredEntries.length }} 项</span>
+        </template>
+
+        <template v-else>
+          <div class="batch-bar">
+            <el-checkbox
+              :model-value="allSelected"
+              :indeterminate="selectedEntries.length > 0 && !allSelected"
+              @change="toggleSelectAll"
+            >
+              全选
+            </el-checkbox>
+            <span class="batch-count">已选 {{ selectedEntries.length }} 项</span>
+            <el-button
+              size="small"
+              :loading="batchBusy"
+              :disabled="!selectedEntries.length || batchBusy"
+              @click="batchRestore"
+            >
+              批量恢复
+            </el-button>
+            <el-button
+              size="small"
+              type="danger"
+              plain
+              :loading="batchBusy"
+              :disabled="!selectedEntries.length || batchBusy"
+              @click="batchPurge"
+            >
+              批量彻底删除
+            </el-button>
+            <el-button size="small" text :disabled="batchBusy" @click="toggleBatch">
+              退出批量
+            </el-button>
+          </div>
+        </template>
       </div>
 
       <div class="list-panel">
         <div class="list-panel-scroll">
-          <div class="list-head trash-unified-head">
+          <div class="list-head trash-unified-head" :class="{ 'batch-mode': batchMode }">
+            <span v-if="batchMode" class="list-cell batch-check-cell" />
             <span>内容</span>
             <span>类型</span>
             <span>详情</span>
@@ -394,7 +527,16 @@ async function purgeDetail(): Promise<void> {
             v-for="entry in filteredEntries"
             :key="entry.key"
             class="list-row trash-unified-row"
+            :class="{ 'batch-mode': batchMode, selected: selectedKeys.has(entry.key) }"
           >
+            <div v-if="batchMode" class="list-cell batch-check-cell">
+              <el-checkbox
+                :model-value="selectedKeys.has(entry.key)"
+                :disabled="batchBusy"
+                @change="toggleEntrySelected(entry)"
+              />
+            </div>
+
             <div class="list-cell">
               <div class="list-cell-strong" :title="entryTitle(entry)">{{ entryTitle(entry) }}</div>
               <p class="trash-snippet" :title="entrySubtitle(entry)">{{ entrySubtitle(entry) }}</p>

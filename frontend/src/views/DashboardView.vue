@@ -159,7 +159,7 @@ const anomalies = computed<Anomaly[]>(() =>
   })),
 )
 
-/** KPI 卡片点击下钻：跳到问数页直接问对应明细 */
+/** KPI 卡片点击下钻：跳到问数页，把问题填进输入框，由用户确认发送 */
 const KPI_DRILL_QUESTIONS: Record<string, string> = {
   cost: '最近 7 天各渠道的消耗对比',
   leads: '最近 7 天线索数最多的 5 个计划',
@@ -171,11 +171,11 @@ const KPI_DRILL_QUESTIONS: Record<string, string> = {
 
 function drillKpi(kpi: KpiItem): void {
   const question = KPI_DRILL_QUESTIONS[kpi.key]
-  if (question) void chatStore.navigateAsk(question)
+  if (question) chatStore.navigateCompose(question)
 }
 
 function drillPlan(planName: string): void {
-  if (planName) void chatStore.navigateAsk(`近 7 天计划「${planName}」的每日消耗和线索成本趋势`)
+  if (planName) chatStore.navigateCompose(`近 7 天计划「${planName}」的每日消耗和线索成本趋势`)
 }
 
 const rangeText = computed(() => {
@@ -725,14 +725,12 @@ const planOption = computed<EChartsCoreOption>(() => ({
   }
 }
 
-/* KPI 卡点击下钻 */
+/* KPI 卡点击下钻：叠加全局弹簧悬浮（scoped specificity 高于全局 transition，需显式带上 transform/box-shadow） */
 .kpi-card.clickable {
   cursor: pointer;
-  transition: border-color 0.15s ease;
-}
-
-.kpi-card.clickable:hover {
-  border-color: var(--brand);
+  transition:
+    transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 /* 趋势指标切换 */
@@ -764,5 +762,27 @@ const planOption = computed<EChartsCoreOption>(() => ({
 
 .roi-bad {
   color: var(--danger);
+}
+
+/* 看板卡片统一间距：纵向由 dash-body 统一控制，栅格内部横纵使用同一间距 */
+.dash-body {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.dash-body > .kpi-grid,
+.dash-body > .chart-card,
+.dash-body .chart-grid .chart-card {
+  margin-bottom: 0;
+}
+
+.dash-body .kpi-grid,
+.dash-body .chart-grid {
+  gap: 24px;
+}
+
+.dash-body .anomaly-card {
+  margin-top: 0;
 }
 </style>

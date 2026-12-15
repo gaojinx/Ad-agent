@@ -1,20 +1,39 @@
 <script setup lang="ts">
+import { computed, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
+
 import AppLayout from '@/layouts/AppLayout.vue'
+import { useAuthStore } from '@/stores/auth'
 import { useHealthStore } from '@/stores/health'
 import { useSkillsStore } from '@/stores/skills'
 
+const route = useRoute()
+const authStore = useAuthStore()
 const healthStore = useHealthStore()
 const skillsStore = useSkillsStore()
+
+// 路由尚未匹配（登录校验进行中）或登录页：都不套侧栏骨架，
+// 否则骨架里的会话/任务请求会在登录页抢先发出并弹 401 提示
+const blank = computed(() => Boolean(route.meta.blank) || route.matched.length === 0)
+const showLayout = computed(
+  () => !blank.value && (!authStore.authEnabled || authStore.loggedIn),
+)
 
 // 标签页标题固定为产品名，不随路由或任务状态变化
 document.title = 'Ad Agent · 短视频投放数据分析'
 
-// 技能标题供回答卡展示命中技能名；失败静默（AnswerCard 有名称兜底）
-void skillsStore.load()
-// 首次健康检查立即触发；后续由头部指示灯定时刷新
-void healthStore.load()
+onMounted(async () => {
+  await authStore.loadConfig()
+  // 未登录时不要触发业务接口，避免 401 与登录页互相打断
+  if (authStore.authEnabled && !authStore.loggedIn) return
+  // 技能标题供回答卡展示命中技能名；失败静默（AnswerCard 有名称兜底）
+  void skillsStore.load()
+  // 首次健康检查立即触发；后续由头部指示灯定时刷新
+  void healthStore.load()
+})
 </script>
 
 <template>
-  <AppLayout />
+  <RouterView v-if="blank" />
+  <AppLayout v-else-if="showLayout" />
 </template>

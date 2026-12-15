@@ -1,0 +1,145 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+
+/**
+ * 账号头像：管理员与普通用户用两套明确不同的视觉。
+ * - 管理员：靛紫渐变圆角方块 + 金色描边 + 皇冠图形（权重感，紫色为管理员专属）
+ * - 普通用户：圆形，按用户名稳定取一组冷/暖渐变（蓝 / 青 / 绿 / 橙 / 玫红），白色首字母
+ * 同一个人换页面颜色不变；只依赖用户名与角色，任何列表里都能直接复用。
+ */
+const props = withDefaults(
+  defineProps<{
+    name?: string
+    role?: 'admin' | 'user'
+    size?: number
+  }>(),
+  { name: '', role: 'user', size: 26 },
+)
+
+/* 普通用户配色：避开管理员专属的紫色，五档冷暖交错，暗色主题下也够亮 */
+const USER_GRADIENTS: Array<[string, string]> = [
+  ['#3b82f6', '#1d4ed8'],
+  ['#06b6d4', '#0e7490'],
+  ['#22c55e', '#15803d'],
+  ['#f59e0b', '#c2410c'],
+  ['#f43f5e', '#be123c'],
+]
+
+const isAdmin = computed(() => props.role === 'admin')
+const title = computed(() => `${props.name || '未命名账号'} · ${isAdmin.value ? '管理员' : '普通用户'}`)
+
+/** 用户名稳定映射到一档配色，同账号在各页面保持一致 */
+const userGradient = computed(() => {
+  const raw = (props.name || '?').trim() || '?'
+  let hash = 0
+  for (let index = 0; index < raw.length; index += 1) {
+    hash = (hash * 31 + raw.charCodeAt(index)) % 100000
+  }
+  return USER_GRADIENTS[hash % USER_GRADIENTS.length]
+})
+
+const sizeStyle = computed(
+  () =>
+    ({
+      '--avatar-size': `${props.size}px`,
+      ...(isAdmin.value
+        ? { '--avatar-from': '#4f46e5', '--avatar-to': '#a855f7' }
+        : { '--avatar-from': userGradient.value[0], '--avatar-to': userGradient.value[1] }),
+    }) as Record<string, string>,
+)
+</script>
+
+<template>
+  <span class="role-avatar" :class="isAdmin ? 'role-admin' : 'role-user'" :style="sizeStyle" :title="title">
+    <svg v-if="isAdmin" class="role-avatar-glyph" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4.6 18.4h14.8l-1.3-9.6-4.55 3.35L12 4.6l-1.55 7.55L5.9 8.8z" />
+      <rect x="4.6" y="19.6" width="14.8" height="1.9" rx="0.95" />
+    </svg>
+    <svg v-else class="role-avatar-glyph is-user" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="8.5" r="3.95" />
+      <path
+        d="M12 13.9c-3.85 0-6.9 2.15-6.9 4.9 0 .75.55 1.2 1.2 1.2h11.4c.65 0 1.2-.45 1.2-1.2 0-2.75-3.05-4.9-6.9-4.9z"
+      />
+    </svg>
+  </span>
+</template>
+
+<style scoped>
+.role-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--avatar-size);
+  height: var(--avatar-size);
+  font-size: calc(var(--avatar-size) * 0.45);
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  user-select: none;
+  color: #fff;
+  background: linear-gradient(145deg, var(--avatar-from), var(--avatar-to));
+  transition:
+    transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 0.18s ease;
+}
+
+/* 顶部斜向高光：两种角色共用同一套光泽语言 */
+.role-avatar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.4), rgba(255, 255, 255, 0) 54%);
+  pointer-events: none;
+}
+
+.role-avatar:hover {
+  transform: translateY(-1px) scale(1.05);
+}
+
+/* 管理员：圆角方块 + 金色内描边 */
+.role-admin {
+  border-radius: calc(var(--avatar-size) * 0.36);
+  box-shadow:
+    inset 0 0 0 1px rgba(251, 191, 36, 0.45),
+    0 1px 2px rgba(79, 70, 229, 0.35);
+}
+
+.role-admin:hover {
+  box-shadow:
+    inset 0 0 0 1px rgba(251, 191, 36, 0.62),
+    0 3px 9px rgba(79, 70, 229, 0.34);
+}
+
+/* 普通用户：正圆 + 白色内描边 */
+.role-user {
+  border-radius: 50%;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.32),
+    0 1px 2px rgba(15, 23, 42, 0.14);
+}
+
+.role-user:hover {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.46),
+    0 3px 9px rgba(15, 23, 42, 0.16);
+}
+
+.role-avatar-glyph {
+  position: relative;
+  z-index: 1;
+  width: 70%;
+  height: 70%;
+  fill: currentColor;
+  filter: drop-shadow(0 1px 1px rgba(49, 20, 100, 0.3));
+}
+
+/* 人形整体比皇冠瘦，稍微收一点避免顶到边缘 */
+.role-avatar-glyph.is-user {
+  width: 64%;
+  height: 64%;
+  filter: drop-shadow(0 1px 1px rgba(15, 23, 42, 0.22));
+}
+</style>

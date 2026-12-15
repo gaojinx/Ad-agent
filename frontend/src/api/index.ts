@@ -2,6 +2,8 @@ import { FALLBACK_EXAMPLES } from '@/constants/examples'
 
 import * as realApi from './chat'
 import type { ChatStreamHandlers } from './chat'
+import * as noticeApi from './notices'
+import type { NoticeCreatePayload, NoticeRecord } from './notices'
 import { ApiError } from './http'
 import type {
   ChannelStat,
@@ -19,6 +21,7 @@ import type {
   HealthResponse,
   KnowledgeItem,
   KpiItem,
+  ModelListResult,
   ModelProfile,
   ParsedAttachment,
   PendingKnowledgeItem,
@@ -27,8 +30,11 @@ import type {
   ScheduledTask,
   ScheduledTaskPayload,
   SessionListResponse,
+  SessionScope,
+  SessionTrashResponse,
   SessionTurnsResponse,
   SettingsResponse,
+  SettingsTestRequest,
   SettingsTestResult,
   SettingsUpdate,
   SkillItem,
@@ -63,6 +69,9 @@ interface MockSettings {
   llm_api_key: string
   llm_models: ModelProfile[]
   llm_active_model: string
+  llm_vision_profile: string
+  llm_web_profile: string
+  llm_fallback_profile: string
   llm_context_window: number
   vision_model: string
   sql_timeout_sec: number
@@ -88,6 +97,9 @@ const DEFAULT_MOCK_SETTINGS: MockSettings = {
     },
   ],
   llm_active_model: 'LongCat-2.5',
+  llm_vision_profile: '',
+  llm_web_profile: '',
+  llm_fallback_profile: '',
   llm_context_window: 128000,
   vision_model: '',
   sql_timeout_sec: 10,
@@ -151,9 +163,12 @@ function mockSettingsPayload(): SettingsResponse {
     llm_configured: Boolean(settings.llm_api_key),
     llm_models: mockProfiles(settings),
     llm_active_model: settings.llm_active_model || settings.llm_model,
+    llm_vision_profile: settings.llm_vision_profile || '',
+    llm_web_profile: settings.llm_web_profile || '',
+    llm_fallback_profile: settings.llm_fallback_profile || '',
     llm_context_window: settings.llm_context_window || 128000,
     vision_model: settings.vision_model,
-    vision_configured: Boolean(settings.vision_model && settings.llm_api_key),
+    vision_configured: Boolean(settings.llm_api_key),
     sql_timeout_sec: settings.sql_timeout_sec,
     sql_max_rows: settings.sql_max_rows,
     mysql_host: settings.mysql_host,
@@ -511,6 +526,11 @@ async function mockUpdateSettings(payload: SettingsUpdate): Promise<SettingsResp
     }))
     if (!models.some((item) => item.name === active)) active = models[0].name
   }
+  const modelNames = new Set(models.map((item) => item.name))
+  const roleProfile = (value: string | undefined, fallback: string) => {
+    if (value === undefined) return fallback
+    return modelNames.has(value) ? value : ''
+  }
   const next: MockSettings = {
     ...current,
     llm_base_url: payload.llm_base_url ?? current.llm_base_url,
@@ -518,6 +538,12 @@ async function mockUpdateSettings(payload: SettingsUpdate): Promise<SettingsResp
     llm_timeout_sec: payload.llm_timeout_sec ?? current.llm_timeout_sec,
     llm_models: models,
     llm_active_model: active,
+    llm_vision_profile: roleProfile(payload.llm_vision_profile, current.llm_vision_profile),
+    llm_web_profile: roleProfile(payload.llm_web_profile, current.llm_web_profile),
+    llm_fallback_profile: roleProfile(
+      payload.llm_fallback_profile,
+      current.llm_fallback_profile,
+    ),
     llm_context_window:
       models.find((item) => item.name === active)?.context_window ||
       current.llm_context_window ||
@@ -541,13 +567,36 @@ async function mockUpdateSettings(payload: SettingsUpdate): Promise<SettingsResp
   return mockSettingsPayload()
 }
 
-async function mockTestSettings(): Promise<SettingsTestResult> {
+async function mockTestSettings(
+  payload: SettingsTestRequest = {},
+): Promise<SettingsTestResult> {
   await delay(600)
   const settings = readMockSettings()
-  if (!settings.llm_api_key) {
-    return { ok: false, latency_ms: 0, model: settings.llm_model, error: '尚未配置 API Key' }
+  const model = payload.model?.trim() || settings.llm_model
+  let apiKey = payload.api_key?.trim() || ''
+  if (!apiKey && payload.profile_name) {
+    apiKey =
+      settings.llm_models.find((item) => item.name === payload.profile_name)?.api_key || ''
   }
-  return { ok: true, latency_ms: 480, model: settings.llm_model, error: '' }
+  if (!apiKey && !payload.profile_name) apiKey = settings.llm_api_key
+  if (!apiKey) {
+    return { ok: false, latency_ms: 0, model, error: '请先填写 API Key' }
+  }
+  return { ok: true, latency_ms: 480, model, error: '' }
+}
+
+async function mockListSettingsModels(): Promise<ModelListResult> {
+  await delay(500)
+  const settings = readMockSettings()
+  const models = [
+    ...new Set([
+      ...settings.llm_models.map((item) => item.model),
+      settings.llm_model,
+      'LongCat-2.5',
+      'LongCat-2.5-Thinking',
+    ]),
+  ].filter(Boolean)
+  return { ok: true, models, error: '' }
 }
 
 async function mockTestDb(): Promise<DbTestResult> {
@@ -1265,6 +1314,8 @@ async function mockRunTask(id: string): Promise<ScheduledTask> {
 }
 
 export const postChat = useMock ? mockPostChat : realApi.postChat
+export const submitFeedback = realApi.submitFeedback
+export const cancelFeedback = realApi.cancelFeedback
 export const postChatStream = useMock ? mockPostChatStream : realApi.postChatStream
 export const cancelChatStream = realApi.cancelChatStream
 export const compactContext = useMock ? mockCompactContext : realApi.compactContext
@@ -1274,6 +1325,10 @@ export const getExamples = useMock ? mockGetExamples : realApi.getExamples
 export const getSettings = useMock ? mockGetSettings : realApi.getSettings
 export const updateSettings = useMock ? mockUpdateSettings : realApi.updateSettings
 export const testSettings = useMock ? mockTestSettings : realApi.testSettings
+export const testWebSearchApi = realApi.testWebSearchApi
+// 通知外发只在真实后端有意义，mock 模式直接走真实实现（未配置时返回错误提示）
+export const testNotifyWebhook = realApi.testNotifyWebhook
+export const listSettingsModels = useMock ? mockListSettingsModels : realApi.listSettingsModels
 export const testDbConnection = useMock ? mockTestDb : realApi.testDbConnection
 export const getMcpServers = useMock ? mockGetMcpServers : realApi.getMcpServers
 export const updateMcpServers = useMock ? mockUpdateMcpServers : realApi.updateMcpServers
@@ -1311,20 +1366,105 @@ export const restoreSkill = useMock ? mockRestoreSkill : realApi.restoreSkill
 export const purgeSkill = useMock ? mockPurgeSkill : realApi.purgeSkill
 export const emptySkillTrash = useMock ? mockEmptySkillTrash : realApi.emptySkillTrash
 
+/* ---------- 通知中心（mock 模式只在内存里保留） ---------- */
+
+const mockNoticeItems: NoticeRecord[] = []
+
+async function mockGetNotices(limit = 50): Promise<NoticeRecord[]> {
+  await delay(60)
+  return mockNoticeItems.slice(0, limit)
+}
+
+async function mockCreateNotice(payload: NoticeCreatePayload): Promise<NoticeRecord> {
+  await delay(60)
+  const item: NoticeRecord = {
+    id: payload.id || `mock-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    ts: payload.ts || Date.now(),
+    type: payload.type,
+    title: payload.title,
+    detail: payload.detail ?? '',
+    read: false,
+  }
+  mockNoticeItems.unshift(item)
+  if (mockNoticeItems.length > 50) mockNoticeItems.length = 50
+  return item
+}
+
+async function mockMarkNoticesReadRemote(): Promise<number> {
+  await delay(40)
+  let count = 0
+  for (const item of mockNoticeItems) {
+    if (!item.read) {
+      item.read = true
+      count += 1
+    }
+  }
+  return count
+}
+
+async function mockMarkNoticeReadRemote(id: string): Promise<void> {
+  await delay(40)
+  const target = mockNoticeItems.find((item) => item.id === id)
+  if (target) target.read = true
+}
+
+async function mockRemoveNoticeRemote(id: string): Promise<void> {
+  await delay(40)
+  const index = mockNoticeItems.findIndex((item) => item.id === id)
+  if (index >= 0) mockNoticeItems.splice(index, 1)
+}
+
+async function mockClearNoticesRemote(): Promise<number> {
+  await delay(40)
+  const count = mockNoticeItems.length
+  mockNoticeItems.length = 0
+  return count
+}
+
+export const getNotices = useMock ? mockGetNotices : noticeApi.getNotices
+export const createNotice = useMock ? mockCreateNotice : noticeApi.createNotice
+export const markNoticesReadRemote = useMock
+  ? mockMarkNoticesReadRemote
+  : noticeApi.markNoticesReadRemote
+export const markNoticeReadRemote = useMock
+  ? mockMarkNoticeReadRemote
+  : noticeApi.markNoticeReadRemote
+export const removeNoticeRemote = useMock ? mockRemoveNoticeRemote : noticeApi.removeNoticeRemote
+export const clearNoticesRemote = useMock ? mockClearNoticesRemote : noticeApi.clearNoticesRemote
+
 /* ---------- 会话上下文（mock 模式无后端存档） ---------- */
 
-async function mockGetSessions(): Promise<SessionListResponse> {
+async function mockGetSessions(_limit?: number, _scope?: SessionScope): Promise<SessionListResponse> {
   await delay(120)
   return { items: [] }
 }
 
-async function mockGetSessionTurns(sessionId: string): Promise<SessionTurnsResponse> {
+async function mockGetSessionTurns(
+  sessionId: string,
+  _limit?: number,
+  _scope?: SessionScope,
+): Promise<SessionTurnsResponse> {
   await delay(120)
   return { session_id: sessionId, turns: [] }
 }
 
+async function mockGetSessionTrash(): Promise<SessionTrashResponse> {
+  await delay(80)
+  return { items: [] }
+}
+
+async function mockSessionNoop(): Promise<void> {
+  await delay(60)
+}
+
 export const getSessions = useMock ? mockGetSessions : realApi.getSessions
 export const getSessionTurns = useMock ? mockGetSessionTurns : realApi.getSessionTurns
+export const updateSessionMeta = useMock ? mockSessionNoop : realApi.updateSessionMeta
+export const deleteSessionRemote = useMock ? mockSessionNoop : realApi.deleteSessionRemote
+export const getSessionTrash = useMock ? mockGetSessionTrash : realApi.getSessionTrash
+export const restoreSessionRemote = useMock ? mockSessionNoop : realApi.restoreSessionRemote
+export const purgeSessionRemote = useMock ? mockSessionNoop : realApi.purgeSessionRemote
+export const clearSessionTrashRemote = useMock ? mockSessionNoop : realApi.clearSessionTrashRemote
 
 /* ---------- 真实数据导入（mock 模式无后端建表能力） ---------- */
 
@@ -1336,9 +1476,14 @@ async function mockGetImportedTables(): Promise<ImportTablesResponse> {
 export const importData = realApi.importData // mock 模式无后端，直接用真实实现（调用即报错提示）
 export const getImportedTables = useMock ? mockGetImportedTables : realApi.getImportedTables
 export const deleteImportedTable = realApi.deleteImportedTable
+export const previewImportedTable = realApi.previewImportedTable
 
 /* ---------- LLM 用量 ---------- */
 
 export const getUsageSummary = realApi.getUsageSummary
 export const searchSessions = realApi.searchSessions
 export { useMock as usingMock }
+
+/* ---------- 账号体系（不走 mock：登录必须走真实后端） ---------- */
+
+export * from './auth'
