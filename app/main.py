@@ -13,9 +13,11 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
 from app.config import (
@@ -185,6 +187,84 @@ def _client_ip(request: Request) -> str:
         if last:
             return last
     return request.client.host if request.client else "-"
+
+
+# ---------------------------------------------------------------- 统一错误包络
+# 每请求生成追踪码：错误响应三键 {detail, code, request_id}，前端 ApiError 可按 code 分支
+_ERROR_CODE_BY_STATUS = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "rate_limited",
+    500: "internal_error",
+    502: "bad_gateway",
+    503: "unavailable",
+    504: "timeout",
+}
+
+
+def _error_code(status_code: int) -> str:
+    return _ERROR_CODE_BY_STATUS.get(status_code, f"http_{status_code}")
+
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    """每请求生成 X-Request-Id（客户端带了的沿用），挂到 state 与响应头。"""
+    request_id = (
+        request.headers.get("x-request-id", "").strip()[:64]
+        or uuid.uuid4().hex[:12]
+    )
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = request_id
+    return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    """把 FastAPI 默认 {detail} 扩展为三键包络；detail 保持原文案不变。"""
+    detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": detail,
+            "code": _error_code(exc.status_code),
+            "request_id": getattr(request.state, "request_id", ""),
+        },
+        headers=getattr(exc, "headers", None) or {},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """422 校验错误：detail 保持 FastAPI 数组格式（前端 detailText 已兼容），补 code + request_id。"""
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": exc.errors(),
+            "code": "validation_error",
+            "request_id": getattr(request.state, "request_id", ""),
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """兜底 500：不泄内部错误，完整堆栈进日志（带追踪码）。"""
+    logger.exception("unhandled error request_id=%s path=%s", getattr(request.state, "request_id", ""), request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "服务内部错误，请稍后重试",
+            "code": "internal_error",
+            "request_id": getattr(request.state, "request_id", ""),
+        },
+    )
 
 
 @app.middleware("http")
@@ -1846,6 +1926,20 @@ def preview_data_table(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/demo-data/generate", dependencies=[Depends(require_settings_token)])
+def generate_demo_data(append: bool = Form(default=False)) -> dict[str, Any]:
+    """立即重建模拟投放数据（仅 ad_* 核心表；imp_* 导入表不受影响）。"""
+    from app.core import demo_data
+
+    result = demo_data.generate_demo_data(append=append)
+    demo_data.reset_query_caches()
+    logger.info(
+        "demo data generated plans=%s creatives=%s stats=%s append=%s",
+        result["plans"], result["creatives"], result["stats"], append,
+    )
+    return result
+
+
 @app.delete("/data/tables/{table_name}", dependencies=[Depends(require_settings_token)])
 def delete_data_table(table_name: str) -> dict[str, Any]:
     """删除导入表（仅 imp_ 前缀且已登记）。"""
@@ -2127,7 +2221,7 @@ def _task_for_user(task_id: str, user: auth_store.User) -> dict[str, Any]:
 
 
 class TaskModePayload(BaseModel):
-    mode: Literal["smart", "script", "sync"]
+    mode: Literal["smart", "script", "sync", "demo"]
 
 
 @app.get("/tasks", dependencies=[Depends(require_api_token)])
