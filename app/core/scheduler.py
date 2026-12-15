@@ -38,7 +38,7 @@ TRASH_RETENTION_DAYS = 30
 MAX_ATTEMPTS = 3
 MAX_RUNS = 200
 SCRIPT_VERSION = 2
-EXECUTION_MODES = {"smart", "script"}
+EXECUTION_MODES = {"smart", "script", "sync"}
 MAX_SCRIPT_CHARS = 40000
 _FORBIDDEN_SCRIPT_NAMES = {
     "__import__",
@@ -197,6 +197,31 @@ def _normalize_script(raw: Any, task_id: str = "") -> dict[str, Any] | None:
     }
 
 
+def _normalize_sync(raw: Any) -> dict[str, Any] | None:
+    """收敛数据同步配置：{source, table_name, display_name, lookback_days}。
+
+    source 必须是已注册的数据源（app/core/data_sources.PROVIDERS），
+    缺失或未知返回 None（调用方把任务回落 smart 模式）。
+    """
+    if not isinstance(raw, dict):
+        return None
+    from app.core import data_sources
+
+    source = str(raw.get("source") or "").strip()
+    if source not in data_sources.PROVIDERS:
+        return None
+    try:
+        lookback = max(1, min(int(raw.get("lookback_days", 7)), 30))
+    except (TypeError, ValueError):
+        lookback = 7
+    return {
+        "source": source,
+        "table_name": str(raw.get("table_name") or "").strip()[:60],
+        "display_name": str(raw.get("display_name") or "").strip()[:64],
+        "lookback_days": lookback,
+    }
+
+
 def normalize_task(
     payload: dict[str, Any], existing: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -228,8 +253,15 @@ def normalize_task(
         execution_mode = "smart"
     if execution_mode == "script" and script is None:
         execution_mode = "smart"
+    # 数据同步任务：sync 配置缺失时回落 smart（配置结构见 _normalize_sync）
+    sync_config = _normalize_sync(
+        payload.get("sync") if "sync" in payload else base.get("sync")
+    )
+    if execution_mode == "sync" and sync_config is None:
+        execution_mode = "smart"
     # 任务问题变了，旧脚本和旧 SQL 不再代表同一口径，强制回到智能模式重新生成
-    if question_changed:
+    # （sync 模式不依赖 question 口径，豁免重置）
+    if question_changed and execution_mode != "sync":
         script = None
         execution_mode = "smart"
     task = {
@@ -263,6 +295,8 @@ def normalize_task(
         "script_error": ""
         if question_changed
         else str(base.get("script_error") or "")[:300],
+        # 数据同步配置（execution_mode=sync 时使用）
+        "sync": sync_config,
         # 单任务 webhook 优先于全局 TASK_WEBHOOK_URL
         "webhook": str(payload.get("webhook") or base.get("webhook") or "").strip()[:500],
         # 任务归属：登录后按账号隔离，管理员可见全部
@@ -902,6 +936,8 @@ def set_task_mode(task_id: str, mode: str) -> dict[str, Any]:
         task.get("script"), task_id=task_id
     ):
         raise ValueError("该任务还没有脚本，请先在对话里脚本化")
+    if mode == "sync" and not _normalize_sync(task.get("sync")):
+        raise ValueError("该任务缺少数据同步配置（数据源/目标表）")
     script = _normalize_script(task.get("script"), task_id=task_id)
     if mode == "script" and script is not None:
         if task.get("script_status") != "ready":
@@ -926,6 +962,66 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
     script_fallback = False
 
     script = _normalize_script(task.get("script"), task_id=task_id)
+    if task.get("execution_mode") == "sync" and task.get("sync"):
+        # 数据同步：拉一个水位窗口并幂等写回，失败照常走任务级重试与告警
+        from app.core import data_sources
+
+        sync_cfg = task["sync"]
+        try:
+            result, watermark = data_sources.run_sync(
+                sync_cfg["source"],
+                sync_cfg.get("table_name") or "",
+                display_name=sync_cfg.get("display_name", ""),
+                lookback_days=int(sync_cfg.get("lookback_days", 7)),
+                last_synced=str(task.get("sync_last_date") or "")[:10] or None,
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = _update_task(
+                task_id,
+                last_status="success",
+                last_report=result.as_markdown()[:8000],
+                last_error="",
+                last_request_id=request_id,
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+                last_execution="sync",
+                sync_last_date=watermark,
+            )
+            _record_run(
+                task,
+                trigger,
+                "success",
+                latency_ms,
+                1,
+                result.as_markdown(),
+                "",
+                execution="sync",
+                request_id=request_id,
+            )
+            _notify(updated or task, "success", result.as_markdown(), "")
+            return updated
+        except Exception as exc:  # noqa: BLE001 - 同步失败走任务级重试链路
+            last_error = f"数据同步失败：{str(exc)[:260]}"
+            logger.warning("task %s sync failed: %s", task_id, exc)
+            # 同步失败不回退 agent（数据问题不是问答问题），直接进重试循环的失败收尾
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = _update_task(
+                task_id,
+                last_status="failed",
+                last_report="",
+                last_error=last_error,
+                last_request_id=request_id,
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+                last_execution="sync",
+            )
+            _record_run(
+                task, trigger, "failed", latency_ms, 1, "", last_error,
+                execution="sync", request_id=request_id,
+            )
+            _notify(updated or task, "failed", "", last_error)
+            return updated
+
     if task.get("execution_mode") == "script" and script is not None:
         try:
             report, columns, rows, _truncated, start, end = _execute_script(task, script)

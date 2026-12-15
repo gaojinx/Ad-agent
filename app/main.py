@@ -504,6 +504,8 @@ class ScheduledTaskPayload(BaseModel):
     frequency: str = Field(default="daily", pattern="^(daily|weekdays)$")
     time: str = Field(default="09:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     enabled: bool = True
+    # 数据同步任务（execution_mode=sync）：数据源/目标表/展示名/回看天数
+    sync: dict[str, Any] | None = Field(default=None)
 
 
 LLM_KEYS = (
@@ -2051,6 +2053,8 @@ def _task_payload(task: dict[str, Any], users: dict[str, str] | None = None) -> 
         "last_latency_ms": int(task.get("last_latency_ms") or 0),
         "last_execution": task.get("last_execution", ""),
         "execution_mode": task.get("execution_mode", "smart"),
+        "sync": task.get("sync"),
+        "sync_last_date": task.get("sync_last_date", ""),
         "script": task.get("script"),
         "script_status": task.get("script_status", ""),
         "script_error": task.get("script_error", ""),
@@ -2107,7 +2111,7 @@ def _task_for_user(task_id: str, user: auth_store.User) -> dict[str, Any]:
 
 
 class TaskModePayload(BaseModel):
-    mode: Literal["smart", "script"]
+    mode: Literal["smart", "script", "sync"]
 
 
 @app.get("/tasks", dependencies=[Depends(require_api_token)])
