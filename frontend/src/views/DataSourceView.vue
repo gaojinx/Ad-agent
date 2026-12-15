@@ -16,7 +16,6 @@ import {
   testMcpServer,
   updateMcpServers,
   updateSettings,
-  usingMock,
 } from '@/api'
 import { ApiError, setSettingsToken } from '@/api/http'
 import type {
@@ -710,15 +709,6 @@ async function runAllTests(): Promise<void> {
           </el-button>
         </div>
       </header>
-
-      <el-alert
-        v-if="usingMock"
-        type="info"
-        :closable="false"
-        show-icon
-        title="当前为本地模拟模式"
-        description="设置仅保存在浏览器 localStorage，不会影响后端；联调时请将 VITE_USE_MOCK 设为 false。"
-      />
 
       <el-form label-position="top" class="settings-form">
         <div class="settings-columns">

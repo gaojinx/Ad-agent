@@ -515,7 +515,7 @@ python scripts/build_meta.py
 # 5. 跑通
 python -m app.cli "上周各计划消耗和线索成本"     # CLI 冒烟
 uvicorn app.main:app --reload --port 8000        # API: POST /chat
-cd frontend && npm install && npm run dev        # 前端 :5173（VITE_USE_MOCK=true 可脱离后端演示）
+cd frontend && npm install && npm run dev        # 前端 :5173
 
 # 6. 评估
 python scripts/run_eval.py --out eval_report.md

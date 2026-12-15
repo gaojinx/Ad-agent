@@ -20,7 +20,6 @@ import {
   testSettings,
   testWebSearchApi,
   updateSettings,
-  usingMock,
 } from '@/api'
 import { ApiError, setSettingsToken } from '@/api/http'
 import type {
@@ -560,15 +559,6 @@ onMounted(() => {
           </el-button>
         </div>
       </header>
-
-      <el-alert
-        v-if="usingMock"
-        type="info"
-        :closable="false"
-        show-icon
-        title="当前为本地模拟模式"
-        description="设置仅保存在浏览器 localStorage，不会影响后端；联调时请将 VITE_USE_MOCK 设为 false。"
-      />
 
       <div class="list-toolbar model-toolbar">
         <div class="model-toolbar-copy">

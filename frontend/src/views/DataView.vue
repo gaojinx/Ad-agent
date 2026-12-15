@@ -4,7 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Delete, Download, Key, RefreshLeft, Remove } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-import { getSessionTurns, getSettings, testNotifyWebhook, updateSettings, usingMock } from '@/api'
+import { getSessionTurns, getSettings, testNotifyWebhook, updateSettings } from '@/api'
 import { clearMemories, deleteMemory, listMemories } from '@/api/chat'
 import { getApiToken, setApiToken } from '@/api/http'
 import type { MemoryItem, SessionTurn } from '@/api/types'
@@ -34,7 +34,6 @@ function formatTime(value: string): string {
 }
 
 async function loadMemories(): Promise<void> {
-  if (usingMock) return
   memoryLoading.value = true
   try {
     memories.value = (await listMemories()).items
@@ -94,7 +93,6 @@ const PLATFORM_LABEL: Record<string, string> = {
 }
 
 const platformLabel = computed(() => PLATFORM_LABEL[notifyPlatform.value] ?? '通用 webhook')
-const notifyDisabled = computed(() => usingMock)
 
 function applyNotifySettings(payload: {
   masked?: string
@@ -107,7 +105,6 @@ function applyNotifySettings(payload: {
 }
 
 async function loadNotifySettings(): Promise<void> {
-  if (usingMock) return
   try {
     const settings = await getSettings()
     applyNotifySettings({
@@ -266,10 +263,6 @@ function turnsToMessages(turns: SessionTurn[]): ChatMessage[] {
 
 async function restoreFromServer(): Promise<void> {
   if (!chatStore.sessionId) return
-  if (usingMock) {
-    ElMessage.info('模拟模式未连接后端，无法恢复服务端会话')
-    return
-  }
   restoring.value = true
   try {
     const { turns } = await getSessionTurns(chatStore.sessionId, 50)
@@ -341,7 +334,6 @@ async function clearLocalSettings(): Promise<void> {
           <el-input
             v-model="notifyUrl"
             class="notify-input"
-            :disabled="notifyDisabled"
             :placeholder="
               notifyConfigured
                 ? `已保存：${notifyMasked}（留空不修改，重新填写可覆盖）`
@@ -349,10 +341,10 @@ async function clearLocalSettings(): Promise<void> {
             "
             clearable
           />
-          <el-button size="small" :disabled="notifyDisabled" :loading="notifySaving" @click="saveNotify">
+          <el-button size="small" :loading="notifySaving" @click="saveNotify">
             保存
           </el-button>
-          <el-button size="small" :disabled="notifyDisabled" :loading="notifyTesting" @click="testNotify">
+          <el-button size="small" :loading="notifyTesting" @click="testNotify">
             测试推送
           </el-button>
           <el-button
@@ -360,7 +352,6 @@ async function clearLocalSettings(): Promise<void> {
             size="small"
             type="danger"
             plain
-            :disabled="notifyDisabled"
             :loading="notifySaving"
             @click="clearNotify"
           >
@@ -371,7 +362,7 @@ async function clearLocalSettings(): Promise<void> {
         <p class="notify-hint">
           企业微信 / 飞书 / 钉钉群机器人可直接填 webhook，会自动按对应格式发送；其它平台（个人微信、QQ）
           没有官方机器人接口，建议用自建接收端或 n8n、Server 酱等中转，按通用 JSON 接收 event、text 字段。
-          {{ notifyDisabled ? '当前为模拟模式，配置只在真实后端生效。' : '' }}
+          
         </p>
       </section>
 
@@ -490,7 +481,7 @@ async function clearLocalSettings(): Promise<void> {
         </div>
         <div v-loading="memoryLoading" class="memory-list">
           <div v-if="!memories.length" class="memory-empty">
-            {{ usingMock ? '模拟模式不读取服务端记忆。' : '还没有长期记忆。聊天中明确说“记住……”后会自动沉淀。' }}
+            还没有长期记忆。聊天中明确说“记住……”后会自动沉淀。
           </div>
           <div v-for="item in memories" :key="item.id" class="memory-row">
             <div class="memory-body">

@@ -4,7 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import type { EChartsCoreOption } from 'echarts/core'
 
-import { getEvalSummary, usingMock } from '@/api'
+import { getEvalSummary } from '@/api'
 import type { EvalCaseRow, EvalConfigRow, EvalSummary } from '@/api/types'
 import ReportMarkdown from '@/components/chat/ReportMarkdown.vue'
 import EChart from '@/components/charts/EChart.vue'
@@ -465,15 +465,6 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
           </el-button>
         </div>
       </header>
-
-      <el-alert
-        v-if="usingMock"
-        class="eval-alert"
-        type="info"
-        :closable="false"
-        show-icon
-        title="当前为演示数据。接入后端后将读取最新业务评估结果与真实运行记录。"
-      />
 
       <el-alert
         v-if="error"

@@ -4,7 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import type { EChartsCoreOption } from 'echarts/core'
 
-import { getDashboardSummary, usingMock } from '@/api'
+import { getDashboardSummary } from '@/api'
 import type { Anomaly, DashboardSummary, KpiItem } from '@/api/types'
 import AnomalyList from '@/components/chat/AnomalyList.vue'
 import EChart from '@/components/charts/EChart.vue'
@@ -490,15 +490,6 @@ const planOption = computed<EChartsCoreOption>(() => ({
           </div>
         </div>
       </header>
-
-      <el-alert
-        v-if="usingMock"
-        class="dash-alert"
-        type="info"
-        :closable="false"
-        show-icon
-        title="当前为演示数据（VITE_USE_MOCK=true）。关闭 mock 后将读取数据库真实投放数据。"
-      />
 
       <el-alert
         v-if="error"
