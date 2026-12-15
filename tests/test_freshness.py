@@ -61,3 +61,100 @@ def test_freshness_silent_below_threshold(monkeypatch):
     monkeypatch.setattr(freshness, "latest_stat_date", lambda force=False: latest)
     result = freshness.check()
     assert result["ok"] is True
+
+
+def test_imported_table_uses_its_own_date_column(monkeypatch):
+    """查询 B 站导入表时，应按 imp_bilibili.stat_date 判断，而不是 ad_stat。"""
+    latest = date.today() - timedelta(days=1)
+
+    def fake_select(sql, max_rows=None, params=None):
+        if "FROM imported_table" in sql:
+            return (
+                ["columns_json"],
+                [
+                    {
+                        "columns_json": (
+                            '[{"name": "stat_date", "type": "DATE"}, '
+                            '{"name": "cost", "type": "DOUBLE"}]'
+                        )
+                    }
+                ],
+            )
+        assert "MAX(`stat_date`)" in sql and "`imp_bilibili`" in sql
+        return ["latest"], [{"latest": latest.isoformat()}]
+
+    monkeypatch.setattr(freshness.db, "execute_select", fake_select)
+    monkeypatch.setattr(
+        freshness, "get_settings", lambda: SimpleNamespace(data_max_lag_days=2)
+    )
+    result = freshness.check(latest.isoformat(), tables=["imp_bilibili"])
+    assert result["ok"] is True
+    assert result["message"] == ""
+    assert result["latest"] == latest.isoformat()
+
+
+def test_imported_table_range_end_after_latest_warns(monkeypatch):
+    latest = date(2026, 12, 10)
+
+    def fake_select(sql, max_rows=None, params=None):
+        if "FROM imported_table" in sql:
+            return ["columns_json"], [{"columns_json": '[{"name": "stat_date", "type": "DATE"}]'}]
+        return ["latest"], [{"latest": latest.isoformat()}]
+
+    monkeypatch.setattr(freshness.db, "execute_select", fake_select)
+    monkeypatch.setattr(
+        freshness, "get_settings", lambda: SimpleNamespace(data_max_lag_days=2)
+    )
+    result = freshness.check("2026-12-11", tables=["imp_bilibili"])
+    assert result["ok"] is False
+    assert "超出数据截止日 2026-12-10" in result["message"]
+
+
+def test_multiple_fact_tables_use_earlier_latest(monkeypatch):
+    """ad_stat 与导入表一起查询时，任一表旧数都要提示，不能被新表掩盖。"""
+    values = {"ad_stat": "2026-12-08", "imp_bilibili": "2026-12-10"}
+
+    def fake_select(sql, max_rows=None, params=None):
+        if "FROM imported_table" in sql:
+            return ["columns_json"], [{"columns_json": '[{"name": "stat_date", "type": "DATE"}]'}]
+        if "`ad_stat`" in sql:
+            return ["latest"], [{"latest": values["ad_stat"]}]
+        if "`imp_bilibili`" in sql:
+            return ["latest"], [{"latest": values["imp_bilibili"]}]
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(freshness.db, "execute_select", fake_select)
+    monkeypatch.setattr(
+        freshness, "get_settings", lambda: SimpleNamespace(data_max_lag_days=2)
+    )
+    result = freshness.check("2026-12-10", tables=["ad_stat", "imp_bilibili"])
+    assert result["latest"] == "2026-12-08"
+    assert "超出数据截止日 2026-12-08" in result["message"]
+
+
+def test_empty_table_scope_does_not_fall_back_to_ad_stat(monkeypatch):
+    """只查维表/无日期表时不应拿 ad_stat 的旧日期误报。"""
+    monkeypatch.setattr(
+        freshness, "latest_stat_date", lambda force=False: date(2026, 12, 8)
+    )
+    result = freshness.check("2026-12-10", tables=["ad_plan"])
+    assert result == {"ok": True, "latest": "", "lag_days": None, "message": ""}
+
+
+def test_legacy_imported_table_uses_information_schema(monkeypatch):
+    """老导入表没有 columns_json 时，从 information_schema 找 stat_date。"""
+
+    def fake_select(sql, max_rows=None, params=None):
+        if "FROM imported_table" in sql:
+            return ["columns_json"], [{"columns_json": None}]
+        if "information_schema.columns" in sql:
+            return ["name", "type"], [{"name": "stat_date", "type": "date"}]
+        return ["latest"], [{"latest": "2026-12-07"}]
+
+    monkeypatch.setattr(freshness.db, "execute_select", fake_select)
+    monkeypatch.setattr(
+        freshness, "get_settings", lambda: SimpleNamespace(data_max_lag_days=2, mysql_db="ad_agent")
+    )
+    result = freshness.check("2026-12-10", tables=["imp_oceanengine_week"])
+    assert result["latest"] == "2026-12-07"
+    assert "超出数据截止日 2026-12-07" in result["message"]

@@ -19,6 +19,15 @@ def test_map_columns_platform_headers():
     assert mapped["成交金额"] == "revenue"
 
 
+def test_map_columns_account_customer_headers():
+    result = di.map_columns(["日期", "账号ID", "账号名称", "客户ID", "客户名称"])
+    mapped = {original: name for original, name, _kind in result}
+    assert mapped["账号ID"] == "account_id"
+    assert mapped["账号名称"] == "account_name"
+    assert mapped["客户ID"] == "customer_id"
+    assert mapped["客户名称"] == "customer_name"
+
+
 def test_map_columns_fallback_and_identifier():
     result = di.map_columns(["七日留存", "ROI", "channel", "计划"])
     kinds = {original: (name, kind) for original, name, kind in result}
@@ -66,6 +75,65 @@ def test_sanitize_table_name_forces_imp_prefix():
     # 自带 imp_ 前缀不叠加（同名导入应触发"已存在"校验）
     assert di._sanitize_table_name("imp_oceanengine_week") == "imp_oceanengine_week"
     assert di._sanitize_table_name("imp_imp_week") == "imp_week"
+
+
+# ---------------------------------------------------------------- 平台合并
+def test_platform_table_name_is_stable_and_safe():
+    assert di._platform_table_name("巨量引擎") == "imp_oceanengine"
+    assert di._platform_table_name("小红书") == "imp_xiaohongshu"
+    assert di._platform_table_name("B站") == "imp_bilibili"
+    unknown = di._platform_table_name("测试平台")
+    assert unknown.startswith("imp_platform_")
+    assert unknown == di._platform_table_name("测试平台")
+    assert unknown != di._platform_table_name("另一个平台")
+    # 中英混合不能只取英文前缀，否则两个 UI 开头的平台会撞成 imp_ui
+    mixed = di._platform_table_name("UI测试平台")
+    assert mixed.startswith("imp_ui_")
+    assert mixed != "imp_ui"
+    assert mixed != di._platform_table_name("UI另一个平台")
+
+
+def test_map_columns_reuses_existing_original_headers():
+    existing = {"账号id": "col1", "账号名称": "col2"}
+    result = di.map_columns(["账号ID", "账号名称", "new_field"], existing=existing)
+    assert [name for _o, name, _k in result] == ["col1", "col2", "new_field"]
+    assert result[0][2] == "existing"
+
+
+def test_map_columns_reuses_legacy_column_by_header_alias():
+    import json as _json
+
+    reg = {
+        "columns_json": _json.dumps(
+            [
+                {"name": "col5", "original": "展示量；曝光量，按展示次数使用"},
+                {"name": "col6", "original": "三连投放总消耗(毫分)；同表 CPM 可核验"},
+                {"name": "ctr", "original": "点击率"},
+            ],
+            ensure_ascii=False,
+        )
+    }
+    existing = di._existing_original_map(reg)
+    result = di.map_columns(["展示量", "消耗（元）", "点击率"], existing=existing)
+    assert [name for _o, name, _k in result] == ["col5", "col6", "ctr"]
+
+
+def test_reconcile_type_only_widens_without_losing_precision():
+    assert di._reconcile_type("VARCHAR(32)", "VARCHAR(42)") == "VARCHAR(42)"
+    assert di._reconcile_type("VARCHAR(42)", "VARCHAR(32)") == "VARCHAR(42)"
+    assert di._reconcile_type("BIGINT", "DOUBLE") == "DOUBLE"
+    assert di._reconcile_type("DOUBLE", "BIGINT") == "DOUBLE"
+    assert di._reconcile_type("DATE", "DATETIME") == "DATETIME"
+
+
+def test_normalize_platform_values_fills_blank_and_rejects_other_platform():
+    import pandas as pd
+
+    values = di._normalize_platform_values(pd.Series(["", "巨量引擎", None]), "巨量引擎")
+    assert list(values) == ["巨量引擎", "巨量引擎", "巨量引擎"]
+
+    with pytest.raises(di.DataImportError, match="其他平台"):
+        di._normalize_platform_values(pd.Series(["巨量引擎", "快手"]), "巨量引擎")
 
 
 # ---------------------------------------------------------------- 白名单
@@ -249,3 +317,203 @@ def test_drop_imported_flow(monkeypatch):
     assert "DROP TABLE IF EXISTS `imp_week`" in joined
     assert "DELETE FROM imported_table" in joined
     assert "DELETE FROM ad_metric_meta" in joined
+
+
+# ---------------------------------------------------------------- 预览 / 覆盖 / 过期清理
+from datetime import datetime  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+
+class _Mappings:
+    def __init__(self, row):
+        self._row = row
+
+    def first(self):
+        return self._row
+
+
+class _RegistryResult:
+    def __init__(self, row):
+        self._row = row
+
+    def mappings(self):
+        return _Mappings(self._row)
+
+
+class _Row:
+    def __init__(self, mapping):
+        self._mapping = mapping
+
+
+class _SelectResult:
+    def __init__(self, columns, rows):
+        self._columns = columns
+        self._rows = rows
+
+    def keys(self):
+        return self._columns
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _PreviewConn:
+    """按 SQL 内容分流：登记查询返回行/None，SELECT * 返回预览数据。"""
+
+    def __init__(self, registered_row, preview_columns, preview_rows):
+        self.registered_row = registered_row
+        self.preview_columns = preview_columns
+        self.preview_rows = preview_rows
+
+    def execute(self, sql, params=None):
+        sql = str(sql)
+        if "FROM imported_table" in sql:
+            return _RegistryResult(self.registered_row)
+        if sql.startswith("SELECT * FROM"):
+            return _SelectResult(self.preview_columns, [ _Row(r) for r in self.preview_rows ])
+        raise AssertionError(f"unexpected sql: {sql}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _patch_purge(monkeypatch, dropped):
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(
+        imported_table_retention_days=1,
+    ))
+    monkeypatch.setattr(di, "drop_imported", lambda name, engine=None: dropped.append(name) or True)
+    monkeypatch.setattr(di, "purge_expired_imported", lambda engine=None: dropped)
+
+
+def test_preview_returns_rows_and_metadata():
+    engine = SimpleNamespace(connect=lambda: _PreviewConn(
+        {"display_name": "周报", "row_count": 24},
+        ["stat_date", "cost"],
+        [{"stat_date": datetime(2026, 12, 8), "cost": 123.5}],
+    ))
+    result = di.preview_imported("imp_week", engine=engine)
+    assert result["display_name"] == "周报"
+    assert result["row_count"] == 24
+    assert result["columns"] == ["stat_date", "cost"]
+    # 日期时间转 ISO 字符串，方便 JSON 序列化
+    assert result["rows"][0]["stat_date"] == "2026-12-08 00:00:00"
+    assert result["rows"][0]["cost"] == 123.5
+
+
+def test_preview_rejects_non_imported_and_unregistered():
+    with pytest.raises(di.DataImportError, match="imp_"):
+        di.preview_imported("ad_stat", engine=SimpleNamespace(connect=lambda: None))
+    engine = SimpleNamespace(connect=lambda: _PreviewConn(None, [], []))
+    with pytest.raises(di.DataImportError, match="未登记"):
+        di.preview_imported("imp_missing", engine=engine)
+
+
+def test_import_replace_drops_old_table_and_registry(monkeypatch):
+    engine = FakeEngine()
+    _patch_side_effects(monkeypatch, engine)
+    monkeypatch.setattr(di, "_table_exists", lambda conn, name: True)
+
+    # 不带 replace：仍是已存在报错，且提示覆盖选项
+    with pytest.raises(di.DataImportError, match="覆盖"):
+        di.import_table("周报.csv", CSV_CONTENT, engine=engine)
+    assert not any("DROP TABLE" in sql for sql, _p in engine.statements)
+
+    # replace=True：先 DROP 旧表 + 清登记与元信息，再重建
+    engine.statements.clear()
+    record = di.import_table("周报.csv", CSV_CONTENT, engine=engine, replace=True)
+    joined = "\n".join(sql for sql, _p in engine.statements)
+    assert "DROP TABLE IF EXISTS `imp_" in joined
+    assert "DELETE FROM imported_table" in joined
+    assert "DELETE FROM ad_metric_meta" in joined
+    assert "CREATE TABLE `imp_" in joined
+    assert record["row_count"] == 24
+
+
+def test_purge_expired_returns_names(monkeypatch):
+    dropped: list[str] = []
+    _patch_purge(monkeypatch, dropped)
+    result = di.purge_expired_imported(engine=SimpleNamespace(connect=lambda: None))
+    # 假引擎未提供登记查询，直接返回调用方传入的 dropped 集合
+    assert result == dropped
+
+
+def test_purge_disabled_when_retention_zero(monkeypatch):
+    calls: list[str] = []
+
+    def _boom(name):
+        calls.append(name)
+        return True
+
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(
+        imported_table_retention_days=0,
+    ))
+    monkeypatch.setattr(di, "drop_imported", _boom)
+    assert di.purge_expired_imported(engine=None) == []
+    assert calls == []
+
+
+# ---------------------------------------------------------------- 预览列头中文映射
+def test_preview_labels_from_columns_json():
+    import json as _json
+
+    engine = SimpleNamespace(connect=lambda: _PreviewConn(
+        {
+            "display_name": "仪表盘",
+            "row_count": 3,
+            "columns_json": _json.dumps(
+                [
+                    {"name": "col1", "original": "消耗（元）", "type": "DOUBLE"},
+                    {"name": "cost", "original": "cost", "type": "DOUBLE"},
+                ],
+                ensure_ascii=False,
+            ),
+            "description": None,
+        },
+        ["col1", "cost"],
+        [{"col1": 1.0, "cost": 2.0}],
+    ))
+    result = di.preview_imported("imp_dash", engine=engine)
+    # 原列名与字段名相同的（已是英文直传）不进映射，中文原列头生效
+    assert result["labels"] == {"col1": "消耗（元）"}
+
+
+def test_preview_labels_fallback_to_description_doc():
+    doc = (
+        "仪表盘：由文件 x.xlsx 导入，共 3 行。\n字段：\n"
+        "  col1 小数（原列名：消耗（元））\n"
+        "  col2 小数（原列名：展示量）\n"
+        "  cost 小数\n"
+    )
+    engine = SimpleNamespace(connect=lambda: _PreviewConn(
+        {"display_name": "仪表盘", "row_count": 3, "columns_json": None, "description": doc},
+        ["col1", "col2", "cost"],
+        [],
+    ))
+    result = di.preview_imported("imp_dash", engine=engine)
+    # 旧登记行无 columns_json：从表文档的（原列名：X）解析兜底
+    assert result["labels"]["col1"] == "消耗（元）"
+    assert result["labels"]["col2"] == "展示量"
+    assert "cost" not in result["labels"]
+
+
+def test_import_table_persists_columns_json(monkeypatch):
+    engine = FakeEngine()
+    _patch_side_effects(monkeypatch, engine)
+    di.import_table("周报.csv", CSV_CONTENT, engine=engine)
+    insert = next(
+        sql for sql, params in engine.statements
+        if "INSERT INTO imported_table" in sql and params
+    )
+    assert insert  # params 非空（FakeConn 记录 (sql, params)）
+    payload = next(
+        params for sql, params in engine.statements
+        if "INSERT INTO imported_table" in sql and params and "cols" in params
+    )
+    import json as _json
+    cols = _json.loads(payload["cols"])
+    names = {item["name"]: item["original"] for item in cols}
+    assert names.get("cost") == "消耗"
+    assert names.get("stat_date") == "日期"

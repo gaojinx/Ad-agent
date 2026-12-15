@@ -102,7 +102,7 @@ LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_MODEL=deepseek-chat
 ```
 
-**思考模型开关**：LongCat 系模型 API 默认开启思考，且 reasoning token 计入 `max_tokens`（延迟高、JSON 易被截断）。代码已内置默认：LongCat 系未显式配置时自动 `thinking: disabled`，其他网关不传该参数。优先级：模型档位 `thinking` 字段 > 环境变量 `LLM_THINKING`（`enabled`/`disabled`，留空走上述默认）。要开思考（如复杂归因问句）在「设置」页模型档位里配 `thinking: enabled`，代码会自动把 `max_tokens` 放大 4 倍留余量。
+**思考模型开关**：LongCat 系模型 API 默认开启思考，且 reasoning token 计入 `max_tokens`（延迟高、JSON 易被截断）。代码已内置默认：LongCat 系未显式配置时自动 `thinking: disabled`，其他网关不传该参数。优先级：单次请求覆盖（输入框「快速 / 深度思考 / 自动」）> 模型档位 `thinking` 字段 > 环境变量 `LLM_THINKING`（`enabled`/`disabled`，留空走上述默认）。输入框底部工具栏的三段胶囊控制本轮回答模式：快速显式关闭思考；深度思考只对最终作答阶段（日报生成、通用回答）开启，意图识别与 SQL 生成仍走快速，开启时 `max_tokens` 自动放大 4 倍；自动模式在作答节点内按「归因类问句、异常条数、环比变化、结果行数、SQL 重试、是否截断」打分，达到阈值才开思考，首轮判快速但回答不完整时会中途升级深度重试。回答卡会展示可折叠的推理摘要与实际耗时（实测同一归因问句 15s → 35s，思考 1300+ tokens），自动模式额外标明「自动 · 深度思考」或「自动判断本轮保持快速」及判断依据。
 
 图片解析使用 OpenAI 兼容视觉接口。`VISION_BASE_URL` / `VISION_API_KEY` 留空时复用 LLM 配置，只需填模型名：
 
@@ -121,6 +121,8 @@ VISION_MODEL=your-vl-model
 LongCat-2.5 已实测支持图片输入；未配置模型时图片上传会返回明确的 400 提示。
 
 也可以在「设置」页维护多个模型（Base URL / 模型名 / Key / 超时），任选一个作为当前使用项；主页面不展示模型信息，切换后对新请求生效。
+
+不确定怎么接？直接在对话里问「怎么添加 AI 的 API」「API Key 在哪配置」——Agent 会按当前代码与运行配置给出页面地址、文件路径、字段名和可照做的步骤（模型不可用时也有确定性指引），不会只回一句「去配环境变量」。
 
 元信息检索支持远程 embedding：配置 OpenAI 兼容的 `/embeddings` 接口后，优先级为「远程 API → 本地 sentence-transformers → 内置哈希向量」：
 
@@ -410,6 +412,23 @@ LANGFUSE_HOST=https://cloud.langfuse.com
 4. **字段校验**：执行前按表校验字段归属，能提前发现 `SELECT channel FROM ad_stat` 这类漏 JOIN；同时比对 `information_schema`（导入表建表后自动纳入）。
 5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数；导入限 10MB / 20 万行 / 64 列。
 6. **密钥隔离**：`.env` 与 `config/runtime_settings.json` 已加入 `.gitignore`。
+
+## 账号与权限
+
+登录采用「用户名 + 密码 + 图形验证码」，密码 scrypt 加盐存储，令牌为 HMAC 签名的无状态 token（改密/改角色/禁用后立即失效）。密码策略只卡长度：**6~64 位，字符不限，纯数字也允许**。默认管理员 `admin / admin123456`，首次登录后请在「用户管理」里改掉。
+
+| 能力 | 管理员 | 普通用户 |
+| --- | --- | --- |
+| 智能问数、数据看板 | ✅ | ✅ |
+| 定时任务 | ✅ 可看全部账号的任务 | ✅ 只看到并管理自己创建的任务 |
+| 技能 | ✅ 可启停/删除/重载 | ✅ 只读（查看指引） |
+| 回收站 / 知识库 / 评估报告 | ✅ | ❌ |
+| 设置类页面（模型、数据源、数据管理、回答反馈） | ✅ | 仅「外观设置」 |
+| 用户管理、全部会话 | ✅ | ❌ |
+
+隔离规则：会话（`chat_session.owner_id`）、长期记忆（`user_memory.user_id`）、通知、定时任务（`owner_id`）全部按账号归属；跨账号读写直接 404，不暴露存在性。管理员在「设置 → 全部会话」可按账号筛选并只读查看所有人的对话。
+
+关闭账号体系：`.env` 里 `AUTH_ENABLED=0` 即回到单用户模式（所有接口按本机放行）。
 
 ## 真实数据导入
 

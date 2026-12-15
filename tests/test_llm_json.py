@@ -142,6 +142,41 @@ def test_chat_profile_thinking_overrides_env(monkeypatch):
     assert stub.kwargs["max_tokens"] == 4800
 
 
+def test_chat_request_level_thinking_overrides_profile(monkeypatch):
+    # 深度思考走请求级覆盖：不改全局档位，本次调用临时开思考
+    stub = _setup_chat(monkeypatch, _response(), thinking="disabled", model="LongCat-2.5")
+    llm_client.chat("s", "u", max_tokens=1600, thinking="enabled")
+    assert stub.kwargs["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert stub.kwargs["max_tokens"] == 6400
+
+
+def test_chat_thinking_override_ignored_by_non_longcat(monkeypatch):
+    # 非 LongCat 网关不支持 thinking 参数，请求级覆盖不能让它收到非法字段
+    stub = _setup_chat(monkeypatch, _response(), thinking=None, model="deepseek-chat")
+    llm_client.chat("s", "u", max_tokens=1200, thinking="enabled")
+    assert "extra_body" not in stub.kwargs
+
+
+def test_chat_records_reasoning_text(monkeypatch):
+    response = _response(completion=70, reasoning=61)
+    response.choices[0].message.reasoning_content = "先核对口径，再看环比与基线"
+    _setup_chat(monkeypatch, response, thinking="disabled", model="LongCat-2.5")
+    llm_client.chat("s", "u", max_tokens=1200, thinking="enabled")
+    info = llm_client.last_reasoning
+    assert info["mode"] == "deep"
+    assert info["text"] == "先核对口径，再看环比与基线"
+    assert info["chars"] == len(info["text"])
+    assert info["tokens"] == 61
+    assert info["seconds"] >= 0
+
+
+def test_chat_fast_mode_has_no_reasoning_text(monkeypatch):
+    _setup_chat(monkeypatch, _response(), thinking="disabled", model="LongCat-2.5")
+    llm_client.chat("s", "u", max_tokens=1200)
+    assert llm_client.last_reasoning["mode"] == "fast"
+    assert llm_client.last_reasoning["text"] == ""
+
+
 def test_chat_empty_content_reports_response_meta(monkeypatch):
     response = _response(content="", finish_reason="length", completion=1200, reasoning=1200)
     _setup_chat(monkeypatch, response, thinking=None)

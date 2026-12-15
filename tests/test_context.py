@@ -271,7 +271,7 @@ def test_load_readthrough_from_db(monkeypatch):
     preset = _make_context()
     calls = []
 
-    def fake_db_load(session_id, *, engine=None):
+    def fake_db_load(session_id, *, engine=None, owner_id=None):
         calls.append(session_id)
         return preset
 

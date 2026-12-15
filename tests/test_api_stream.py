@@ -34,7 +34,7 @@ def test_rate_limit_returns_429(monkeypatch):
     assert second.status_code != 429
     assert third.status_code == 429
     assert third.json()["code"] == "rate_limited"
-    assert third.headers.get("access-control-allow-origin") == "*"
+    assert third.headers.get("access-control-allow-origin") in (None, "http://127.0.0.1:5173")
 
 
 def test_export_endpoint_returns_xlsx(monkeypatch):
@@ -134,6 +134,107 @@ def test_settings_test_db(monkeypatch):
     payload = response.json()
     assert payload["ok"] is True
     assert payload["message"] == "ok"
+
+
+def test_settings_models_lists_available_models(monkeypatch):
+    """/settings/models 用请求中的 Base URL 与 API Key 读取模型列表。"""
+    seen: dict[str, str] = {}
+
+    def fake_list(base_url: str, api_key: str, *, timeout: float = 15.0) -> list[str]:
+        seen.update(base_url=base_url, api_key=api_key)
+        return ["LongCat-2.5", "LongCat-2.5-Thinking"]
+
+    monkeypatch.setattr("app.main.list_available_models", fake_list)
+    with TestClient(app) as client:
+        response = client.post(
+            "/settings/models",
+            json={"base_url": "https://api.example.com/v1", "api_key": "sk-test"},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload == {
+        "ok": True,
+        "models": ["LongCat-2.5", "LongCat-2.5-Thinking"],
+        "error": "",
+    }
+    assert seen == {"base_url": "https://api.example.com/v1", "api_key": "sk-test"}
+
+
+def test_settings_models_reuses_saved_key(monkeypatch):
+    """编辑已有配置时密钥留空，后端复用该配置已保存的 Key。"""
+    seen: dict[str, str] = {}
+
+    def fake_list(base_url: str, api_key: str, *, timeout: float = 15.0) -> list[str]:
+        seen.update(base_url=base_url, api_key=api_key)
+        return ["deepseek-chat"]
+
+    monkeypatch.setattr(
+        "app.main.model_profiles",
+        lambda _settings: [
+            {
+                "name": "DeepSeek-Chat",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": "sk-saved",
+            }
+        ],
+    )
+    monkeypatch.setattr("app.main.list_available_models", fake_list)
+    with TestClient(app) as client:
+        response = client.post(
+            "/settings/models",
+            json={
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": "",
+                "profile_name": "DeepSeek-Chat",
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert seen["api_key"] == "sk-saved"
+
+
+def test_settings_models_requires_api_key():
+    with TestClient(app) as client:
+        response = client.post(
+            "/settings/models",
+            json={"base_url": "https://api.example.com/v1", "api_key": ""},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is False
+    assert "API Key" in payload["error"]
+
+
+def test_settings_test_single_profile_disables_fallback(monkeypatch):
+    """逐卡测试只测指定配置，不能靠兜底模型伪装成成功。"""
+    from app.core.llm import llm_client
+
+    captured = {}
+
+    def fake_chat(system, user, **kwargs):
+        captured.update(kwargs)
+        return "ok"
+
+    monkeypatch.setattr(llm_client, "chat", fake_chat)
+    with TestClient(app) as client:
+        response = client.post(
+            "/settings/test",
+            json={
+                "profile_name": "测试配置",
+                "base_url": "https://api.example.com/v1",
+                "api_key": "test-key",
+                "model": "test-model",
+                "timeout_sec": 12,
+            },
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["model"] == "test-model"
+    assert captured["allow_fallback"] is False
+    assert captured["profile"]["base_url"] == "https://api.example.com/v1"
+    assert captured["profile"]["model"] == "test-model"
+    assert captured["profile"]["timeout_sec"] == 12
 
 
 def test_context_compact_uses_model(monkeypatch):

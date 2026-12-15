@@ -118,6 +118,43 @@ def test_image_uses_vision_model(monkeypatch):
     assert "计划" in record["text"]
 
 
+def test_longcat_vision_disables_thinking_and_reserves_output(monkeypatch):
+    """LongCat 思考模型曾把 1200 tokens 全耗在 reasoning 上，导致正文为空、图片解析 500。"""
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            message = SimpleNamespace(content="| 日期 | 消耗 |\n| --- | --- |\n| 12/01 | 100 |")
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    class FakeOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr(attachments, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(
+        attachments,
+        "get_settings",
+        lambda: SimpleNamespace(
+            vision_base_url="",
+            vision_api_key="",
+            vision_model="LongCat-2.5",
+            llm_base_url="https://example.com/v1",
+            llm_api_key="test-key",
+            vision_timeout_sec=10,
+        ),
+    )
+
+    text = attachments._vision_extract(b"fake-image", "image/png")
+
+    assert "12/01" in text
+    assert captured["max_tokens"] == 3000
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
 def test_build_attachment_context():
     record = parse_upload("a.txt", b"hello", "text/plain")
     context, names = build_attachment_context([record["file_id"]])

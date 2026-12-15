@@ -2,7 +2,9 @@ import pytest
 
 from app.config import get_settings
 from app.core import attachments, mcp_hub, sql_guard
+from app.core import auth as auth_store
 from app.core import context as context_store
+from app.core import memory as memory_store
 from app.skills.registry import reload_skills
 
 
@@ -16,6 +18,8 @@ def isolate_log_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_AUTOLEARN", "0")
     # 不加载运行期自动学习的技能，保证路由测试与真实技能库无关
     monkeypatch.setenv("SKILL_LOAD_AUTO", "0")
+    # 测试不启用账号体系，避免所有接口都要求登录
+    monkeypatch.setenv("AUTH_ENABLED", "false")
 
     # 附件落盘目录指到临时目录，避免测试写进 config/attachments/
     monkeypatch.setattr(attachments, "STORE_DIR", tmp_path / "attachments")
@@ -27,12 +31,21 @@ def isolate_log_dir(tmp_path, monkeypatch):
 
     # 会话上下文：隔离内存并切断数据库访问（DAO 单测自行注入假引擎）
     context_store.clear_memory()
+    # 长期记忆：同样切断 MySQL，走进程内降级存储
+    memory_store.clear()
+    # 账号体系：切断 MySQL，走进程内用户表
+    auth_store.clear()
+    monkeypatch.setattr(auth_store, "_ensured", False)
 
     def _no_db(*_args, **_kwargs):
         raise RuntimeError("database disabled in tests")
 
     monkeypatch.setattr(context_store, "_ro_engine", _no_db)
     monkeypatch.setattr(context_store, "_rw_engine", _no_db)
+    monkeypatch.setattr(memory_store, "_ro_engine", _no_db)
+    monkeypatch.setattr(memory_store, "_rw_engine", _no_db)
+    monkeypatch.setattr(auth_store, "_ro_engine", _no_db)
+    monkeypatch.setattr(auth_store, "_rw_engine", _no_db)
 
     # 动态表白名单冻结为静态核心表：测试不连 imported_table
     # （test_data_import / test_sql_guard 按需覆写 allowed_tables）
@@ -46,3 +59,5 @@ def isolate_log_dir(tmp_path, monkeypatch):
     get_settings.cache_clear()
     reload_skills()
     context_store.clear_memory()
+    memory_store.clear()
+    auth_store.clear()
