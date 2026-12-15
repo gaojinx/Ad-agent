@@ -52,6 +52,10 @@ services:
       SETTINGS_TOKEN: ${SETTINGS_TOKEN:?请先在 deploy/.env 配置 SETTINGS_TOKEN}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
       RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+      # 前端 nginx 会写 X-Real-IP，容器内后端需信任它才能按真实客户端限流；
+      # 后端端口不要直接暴露到公网，只经 nginx 访问
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      SECURITY_HEADERS_ENABLED: ${SECURITY_HEADERS_ENABLED:-true}
       DATA_MAX_LAG_DAYS: ${DATA_MAX_LAG_DAYS:-2}
       TASK_WEBHOOK_URL: ${TASK_WEBHOOK_URL:-}
     ports:

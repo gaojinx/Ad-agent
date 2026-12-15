@@ -11,6 +11,7 @@ logs/
 *.sqlite
 
 # Runtime config (contains secrets)
+config/.auth_secret
 config/runtime_settings.json
 config/runtime_settings.tmp
 config/scheduled_tasks.json

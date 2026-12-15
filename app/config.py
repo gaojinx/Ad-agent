@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 本地 BGE 已缓存在 ~/.cache/huggingface：在 huggingface_hub 首次导入前关闭其
@@ -36,6 +37,25 @@ class Settings(BaseSettings):
     llm_active_model: str = ""
     # 当前模型未单独配置 context_window 时的兜底窗口（tokens）
     llm_context_window: int = 128000
+    # 模型角色：引用 llm_models 中的配置名；留空表示沿用主模型 / 不启用
+    # 视觉模型留空时沿用 LLM 配置；联网模型留空时通用问答仍用主模型
+    # fallback 仅主模型失败后使用
+    llm_vision_profile: str = ""
+    llm_web_profile: str = ""
+    llm_fallback_profile: str = ""
+
+    # 联网检索：开关打开后，需要实时信息的问题会先检索外部资料再作答。
+    # provider=bocha 需配 Key；无 Key 时自动退化为维基百科检索（无需密钥）。
+    web_search_enabled: bool = True
+    web_search_provider: str = "bocha"
+    web_search_api_key: str = ""
+    # 按搜索源分别保存密钥：{"bocha": "...", "doubao": "..."}
+    web_search_keys: dict[str, str] = Field(default_factory=dict)
+    web_search_max_results: int = 8
+    web_search_recency: str = "oneMonth"
+    # 火山方舟（豆包）源使用的模型，联网搜索通过它发起
+    web_search_doubao_model: str = "doubao-seed-2-1-pro-260915"
+
     # 环境级思考开关兜底：模型档位未配置 thinking 时生效；
     # 留空则 LongCat 系模型默认 disabled（其 API 默认开思考，reasoning 计入 max_tokens）
     llm_thinking: str = ""
@@ -53,6 +73,18 @@ class Settings(BaseSettings):
     settings_token: str = ""
     # 业务接口访问令牌（空字符串表示关闭鉴权）
     api_token: str = ""
+
+    # 账号体系：用户名密码 + 图形验证码登录，按用户隔离数据
+    auth_enabled: bool = True
+    # 令牌签名密钥；留空会自动生成并保存到 config/.auth_secret
+    auth_secret: str = ""
+    auth_token_ttl_hours: int = 12
+    auth_captcha_ttl_sec: int = 180
+    auth_max_login_fail: int = 5
+    auth_lock_minutes: int = 10
+    # 空库时自动创建的管理员（生产环境请改密码）
+    auth_bootstrap_admin: str = "admin"
+    auth_bootstrap_password: str = "admin123456"
 
     # 图片解析视觉模型（OpenAI 兼容，留空表示未启用）
     vision_base_url: str = ""
@@ -89,6 +121,16 @@ class Settings(BaseSettings):
     context_history_chars: int = 60000  # 历史消息的字符安全上限（默认由模型窗口决定）
     context_summary_turns: int = 12  # 旧版按轮数触发摘要；保留兼容，现优先按模型预算
     context_memory_turns: int = 200  # 内存/DB 读取保留的最近轮数
+
+    # 长期记忆（跨会话、按用户隔离；与会话上下文是两层数据）
+    memory_enabled: bool = True
+    memory_min_importance: float = 0.65
+    memory_ttl_days: int = 180
+    memory_max_items_per_user: int = 500
+    memory_top_k: int = 6
+    memory_max_prompt_chars: int = 900
+    # 生产多租户建议设为 true：缺少认证用户标识时拒绝记忆读写
+    memory_require_user: bool = False
     # 按需问题理解：仅引用续问、短句指代、省略追问等场景触发
     understanding_enabled: bool = True
 
@@ -99,6 +141,8 @@ class Settings(BaseSettings):
     knowledge_top_k: int = 2
     # 从成功取数对话中自动沉淀行业知识（KNOWLEDGE_AUTOLEARN=0 可关闭）
     knowledge_autolearn: bool = True
+    # 导入表保留天数：超过后删表+登记（列表加载时机会性清理）；0 = 永久保留
+    imported_table_retention_days: int = 0
 
     # 可观测
     langfuse_enabled: bool = False
@@ -108,10 +152,23 @@ class Settings(BaseSettings):
     log_dir: str = "logs"
 
     # 交付保障
-    cors_origins: str = "*"  # 逗号分隔；生产环境请收紧
+    # 默认只放行本地开发前端；跨域部署时在 .env 里显式列出来源，生产不要写 *
+    cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
     rate_limit_per_min: int = 30  # 每客户端每分钟请求上限，0 表示关闭
+    # 仅在反向代理（Nginx/Traefik）已覆盖 X-Real-IP / X-Forwarded-For 时开启；
+    # 直连暴露时开启会让客户端伪造该头绕过限流
+    trust_proxy_headers: bool = False
+    # 未配置 API_TOKEN / SETTINGS_TOKEN 时，业务与设置接口只允许本机回环访问，
+    # 防止本机服务被同网段其他设备直接调用；确需局域网免鉴权访问时置 false
+    unauth_local_only: bool = True
+    # 统一安全响应头（nosniff / DENY / no-referrer 等）
+    security_headers_enabled: bool = True
+    # 请求体上限（字节）：挡住超大的 JSON 导出/反馈请求，附件导入本身限 10MB
+    max_request_bytes: int = 12 * 1024 * 1024
     data_max_lag_days: int = 2  # 数据截止日落后自然日超过该值即告警
     task_webhook_url: str = ""  # 定时任务结果推送地址（飞书群机器人或通用 webhook）
+    # 通知中心外发地址：站内通知写库后同步推一份（企业微信/飞书/钉钉群机器人或通用 webhook）
+    notify_webhook_url: str = ""
 
     @property
     def llm_configured(self) -> bool:
@@ -177,6 +234,51 @@ def active_model_profile(settings: Settings) -> dict[str, Any]:
     profiles = model_profiles(settings)
     name = settings.llm_active_model
     return next((item for item in profiles if item.get("name") == name), profiles[0])
+
+
+def model_profile_by_name(settings: Settings, name: str | None) -> dict[str, Any] | None:
+    target = str(name or "").strip()
+    if not target:
+        return None
+    return next(
+        (item for item in model_profiles(settings) if str(item.get("name")) == target),
+        None,
+    )
+
+
+def vision_model_profile(settings: Settings) -> dict[str, Any] | None:
+    """视觉模型解析顺序：角色指定配置 → 旧 VISION_* 环境配置 → 当前主模型。"""
+    role_name = str(getattr(settings, "llm_vision_profile", "") or "").strip()
+    selected = model_profile_by_name(settings, role_name) if role_name else None
+    if selected:
+        return selected
+
+    model = str(getattr(settings, "vision_model", "") or "").strip()
+    if model:
+        return {
+            "name": "vision-env",
+            "base_url": getattr(settings, "vision_base_url", "") or settings.llm_base_url,
+            "api_key": getattr(settings, "vision_api_key", "") or settings.llm_api_key,
+            "model": model,
+            "timeout_sec": getattr(settings, "vision_timeout_sec", None)
+            or getattr(settings, "llm_timeout_sec", 60),
+        }
+
+    if not getattr(settings, "llm_configured", False):
+        return None
+    return active_model_profile(settings)
+
+
+def web_model_profile(settings: Settings) -> dict[str, Any] | None:
+    return model_profile_by_name(
+        settings, str(getattr(settings, "llm_web_profile", "") or "")
+    )
+
+
+def fallback_model_profile(settings: Settings) -> dict[str, Any] | None:
+    return model_profile_by_name(
+        settings, str(getattr(settings, "llm_fallback_profile", "") or "")
+    )
 
 
 def _positive_int(value: Any, default: int) -> int:

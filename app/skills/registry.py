@@ -125,7 +125,8 @@ def select_skill(question: str) -> Skill | None:
         # 自动学习技能必须有维度/指标以外的意图词，否则不参与路由
         if skill.auto and not skill.has_specific_keyword(metric_words):
             continue
-        score = skill.score(text)
+        # 指标口径词同样不参与打分：否则“各创意的消耗和线索成本”会被指标词带分
+        score = skill.score(text, metric_words)
         if score <= 0:
             continue
         if score > best_score or (

@@ -44,6 +44,8 @@ class MetaDoc:
     table_name: str = ""
     aliases: list[str] = field(default_factory=list)
     text: str = ""
+    imported_at: str = ""
+    source_file: str = ""
 
     def to_context(self) -> str:
         if self.meta_type == "table":
@@ -142,6 +144,172 @@ def _table_text(table_name: str, table: dict[str, Any]) -> str:
     return (
         f"{table_name}（{table.get('display_name', table_name)}）：{table.get('description', '')}。"
         f"字段：{column_text}。"
+    )
+
+
+def _format_import_time(value: Any) -> str:
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d %H:%M")
+    return str(value or "")
+
+
+# 导入表 display_name 里常见的通用词，不能拿来做表匹配，否则“数据/投放”会误命中所有表。
+_IMPORT_MATCH_STOPWORDS = {
+    "数据",
+    "历史",
+    "投放",
+    "仪表盘",
+    "仪表",
+    "报表",
+    "明细",
+    "数据表",
+    "统计",
+    "记录",
+    "导入",
+    "文件",
+    "周报",
+    "情况",
+}
+
+
+def _import_match_tokens(
+    display_name: str, table_name: str = "", source_file: str = ""
+) -> set[str]:
+    """从导入表名称里提取可用于问题匹配的词（中文 2-4 字片段 + 英文标识）。"""
+    labels = [display_name or "", table_name or "", source_file or ""]
+    tokens: set[str] = set()
+    for label in labels:
+        stem = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", str(label))
+        for chunk in re.findall(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9_]*|\d{4,}", stem):
+            lowered = chunk.lower()
+            if len(chunk) >= 2 and lowered not in _IMPORT_MATCH_STOPWORDS:
+                tokens.add(lowered)
+            if re.fullmatch(r"[\u4e00-\u9fff]+", chunk):
+                for size in (2, 3, 4):
+                    for start in range(0, max(0, len(chunk) - size + 1)):
+                        gram = chunk[start : start + size]
+                        if gram not in _IMPORT_MATCH_STOPWORDS:
+                            tokens.add(gram)
+    return tokens
+
+
+def question_matches_table(
+    question: str, display_name: str, table_name: str = "", source_file: str = ""
+) -> bool:
+    """问题中是否出现了这张导入表的品牌/文件名特征，例如“巨量”“三连”。"""
+    text = (question or "").lower()
+    if not text:
+        return False
+    return any(token in text for token in _import_match_tokens(display_name, table_name, source_file))
+
+
+def preferred_imported_table(question: str, engine=None) -> dict[str, Any] | None:
+    """优先返回问题名称匹配的导入表；没有匹配时回退最新导入表。"""
+    try:
+        engine = engine or db.get_read_engine()
+        with engine.connect() as conn:
+            rows = [
+                dict(row._mapping)
+                for row in conn.execute(
+                    text(
+                        "SELECT table_name, display_name, source_file, created_at "
+                        "FROM imported_table ORDER BY created_at DESC"
+                    )
+                )
+            ]
+    except Exception:
+        return None
+    if not rows:
+        return None
+    matched = [
+        row
+        for row in rows
+        if question_matches_table(
+            question,
+            str(row.get("display_name") or ""),
+            str(row.get("table_name") or ""),
+            str(row.get("source_file") or ""),
+        )
+    ]
+    return (matched or rows)[0]
+
+
+def _imported_table_context(rows: list[dict[str, Any]], question: str = "") -> str:
+    """把用户导入表按时间倒序列出，明确告诉模型默认该用哪张表。"""
+    imported = [row for row in rows if row.get("imported_at")]
+    if not imported:
+        return ""
+    imported.sort(key=lambda row: str(row.get("imported_at") or ""), reverse=True)
+    matched = [
+        row
+        for row in imported
+        if question_matches_table(
+            question,
+            str(row.get("imported_display_name") or row.get("display_name") or ""),
+            str(row.get("table_name") or row.get("meta_key") or ""),
+            str(row.get("source_file") or ""),
+        )
+    ]
+    latest = imported[0]
+    target = matched[0] if matched else latest
+    target_table = target.get("table_name") or target.get("meta_key") or ""
+    target_display = target.get("imported_display_name") or target.get("display_name") or target_table
+    lines = ["[用户导入表（按导入时间倒序）]"]
+    for index, row in enumerate(imported[:8], start=1):
+        table_name = row.get("table_name") or row.get("meta_key") or ""
+        display_name = row.get("imported_display_name") or row.get("display_name") or table_name
+        row_count = row.get("imported_row_count")
+        source = row.get("source_file") or "手工导入"
+        marker = "  ← 与问题匹配" if row is target and matched else ""
+        if not marker and index == 1:
+            marker = "  ← 最新导入"
+        lines.append(
+            f"{index}. {table_name}（{display_name}）："
+            f"{row_count if row_count is not None else '?'} 行，"
+            f"导入时间 {_format_import_time(row.get('imported_at'))}，来源 {source}{marker}"
+        )
+    if _is_overview_question(question):
+        if matched:
+            lines.append(
+                f"问题与导入表 {target_table}（{target_display}）名称匹配，必须查询该表，"
+                "并按账号/计划/日期等对象聚合核心指标；不能返回全量逐行原始明细，"
+                "也不能只取前几个对象就冒充全量结论。"
+                "不要用最新导入表或其他旧表替代这张匹配表。"
+            )
+        else:
+            lines.append(
+                f"本轮是「数据概况」类泛问，问题没有匹配到具体导入表，"
+                f"优先查询最新导入表 {target_table}；"
+                "并按账号/计划/日期等对象聚合核心指标；不能返回全量逐行原始明细，"
+                "也不能只取前几个对象就冒充全量结论。"
+            )
+    else:
+        lines.append(
+            "选择规则：问题中出现的品牌/表名（如“巨量”“三连”）如果匹配某张导入表，"
+            "优先使用匹配表；没有匹配时再使用最新导入表。"
+            "用户显式引用的数据表优先；只有明确写出其他表完整名称时才切换。"
+        )
+    return "\n".join(lines)
+
+
+def _is_overview_question(question: str) -> bool:
+    text = (question or "").strip()
+    return any(
+        token in text
+        for token in (
+            "数据情况",
+            "整体情况",
+            "数据概况",
+            "概况",
+            "数据怎么样",
+            "情况怎么样",
+            "数据源导入",
+            "刚导入",
+            "我导入",
+            "导入的",
+            "这份数据",
+            "这批数据",
+        )
     )
 
 
@@ -360,7 +528,26 @@ def _rows_from_db(engine=None) -> list[dict[str, Any]] | None:
                     "threshold, threshold_op, table_name, embedding FROM ad_metric_meta"
                 )
             )
-            return [dict(row._mapping) for row in result]
+            rows = [dict(row._mapping) for row in result]
+            # 导入表补上导入时间和来源，供检索时区分“用户最新导入”和旧表。
+            # 老库/测试库可能还没有 imported_table，失败时保留基础元信息即可。
+            try:
+                imported = conn.execute(
+                    text(
+                        "SELECT table_name, display_name AS imported_display_name, "
+                        "source_file, row_count AS imported_row_count, created_at AS imported_at "
+                        "FROM imported_table"
+                    )
+                ).mappings()
+                imported_by_table = {str(row["table_name"]).lower(): dict(row) for row in imported}
+                for row in rows:
+                    key = str(row.get("table_name") or row.get("meta_key") or "").lower()
+                    extra = imported_by_table.get(key)
+                    if extra:
+                        row.update(extra)
+            except Exception:
+                pass
+            return rows
     except Exception:
         return None
 
@@ -433,6 +620,17 @@ def search_meta(
             key = row["meta_key"]
             if row["meta_type"] == "table":
                 table_cfg = tables_cfg.get(key, {})
+                table_text = (
+                    _table_text(key, table_cfg)
+                    if table_cfg
+                    else f"{key}（{row['display_name']}）：{row.get('definition') or ''}。"
+                )
+                if row.get("imported_at"):
+                    table_text += (
+                        f"（用户导入表，导入时间 {_format_import_time(row['imported_at'])}，"
+                        f"来源 {row.get('source_file') or '手工导入'}，"
+                        f"共 {row.get('imported_row_count', '?')} 行）"
+                    )
                 docs.append(
                     MetaDoc(
                         meta_type="table",
@@ -441,9 +639,11 @@ def search_meta(
                         definition=row.get("definition") or table_cfg.get("description", ""),
                         table_name=row.get("table_name") or key,
                         aliases=[key, row["display_name"], table_cfg.get("display_name", "")],
-                        text=_table_text(key, table_cfg)
-                        if table_cfg
-                        else f"{key}（{row['display_name']}）：{row.get('definition') or ''}。",
+                        text=table_text,
+                        imported_at=_format_import_time(row["imported_at"])
+                        if row.get("imported_at")
+                        else "",
+                        source_file=str(row.get("source_file") or ""),
                     )
                 )
             else:
@@ -493,6 +693,32 @@ def search_meta(
 
     ranked = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
     table_indices = [index for index, doc in enumerate(docs) if doc.meta_type == "table"]
+    if _is_overview_question(question):
+        imported_tables = [
+            (index, docs[index])
+            for index in table_indices
+            if docs[index].imported_at
+        ]
+        if imported_tables:
+            matched_tables = [
+                (index, doc)
+                for index, doc in imported_tables
+                if question_matches_table(
+                    question, doc.display_name, doc.table_name, doc.source_file
+                )
+            ]
+            target_index, _target_doc = max(
+                matched_tables or imported_tables,
+                key=lambda item: item[1].imported_at,
+            )
+            table_indices = [
+                index
+                for index in table_indices
+                if index == target_index
+                or not docs[index].imported_at
+                or docs[index].display_name in question
+                or docs[index].table_name in question
+            ]
     metric_ranked = [
         index for index in ranked if docs[index].meta_type == "metric" and scores[index] > 0
     ]
@@ -510,4 +736,8 @@ def search_meta(
                 break
 
     mode = "vector+keyword" if used_vector else "keyword"
-    return [docs[index].to_context() for index in selected], mode
+    context = [docs[index].to_context() for index in selected]
+    import_context = _imported_table_context(db_rows, question) if db_rows else ""
+    if import_context:
+        context.insert(0, import_context)
+    return context, mode

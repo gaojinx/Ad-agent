@@ -25,6 +25,7 @@ from sqlalchemy import text
 
 from app.config import BASE_DIR, get_settings
 from app.core import db
+from app.core.notifier import build_payload
 
 logger = logging.getLogger("ad_agent.scheduler")
 
@@ -266,6 +267,8 @@ def normalize_task(
         else str(base.get("script_error") or "")[:300],
         # 单任务 webhook 优先于全局 TASK_WEBHOOK_URL
         "webhook": str(payload.get("webhook") or base.get("webhook") or "").strip()[:500],
+        # 任务归属：登录后按账号隔离，管理员可见全部
+        "owner_id": str(payload.get("owner_id") or base.get("owner_id") or "").strip()[:64],
     }
     task["next_run_at"] = compute_next_run(task)
     return task
@@ -336,7 +339,20 @@ def _backfill_request_ids(tasks: list[dict[str, Any]]) -> bool:
     return changed
 
 
-def list_tasks() -> list[dict[str, Any]]:
+def task_owner(task: dict[str, Any]) -> str:
+    """任务归属账号；老任务没有 owner_id 时为空（由管理员认领）。"""
+    return str(task.get("owner_id") or "").strip()[:64]
+
+
+def _owned_only(tasks: list[dict[str, Any]], owner_id: str | None) -> list[dict[str, Any]]:
+    """按账号过滤；owner_id 为空表示不做过滤（调度器内部 / 管理员）。"""
+    owner = (owner_id or "").strip()[:64]
+    if not owner:
+        return tasks
+    return [task for task in tasks if task_owner(task) in ("", owner)]
+
+
+def list_tasks(owner_id: str | None = None) -> list[dict[str, Any]]:
     tasks = load_tasks()
     changed = _assign_task_numbers(tasks)
     if _backfill_request_ids(tasks):
@@ -347,11 +363,31 @@ def list_tasks() -> list[dict[str, Any]]:
             changed = True
     if changed:
         save_tasks(tasks)
-    return tasks
+    return _owned_only(tasks, owner_id)
 
 
-def get_task(task_id: str) -> dict[str, Any] | None:
-    return next((item for item in list_tasks() if item.get("id") == task_id), None)
+def get_task(task_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
+    return next(
+        (item for item in list_tasks(owner_id) if item.get("id") == task_id), None
+    )
+
+
+def claim_legacy_task_owners(owner_id: str) -> int:
+    """把没有归属的历史任务一次性划给首个管理员，避免普通用户看到空列表。"""
+    owner = (owner_id or "").strip()[:64]
+    if not owner:
+        return 0
+    with _LOCK:
+        tasks = _read_all_locked()
+        changed = 0
+        for task in tasks:
+            if task_owner(task):
+                continue
+            task["owner_id"] = owner
+            changed += 1
+        if changed:
+            _write_locked(tasks)
+    return changed
 
 
 def task_code(task_or_id: dict[str, Any] | str) -> str:
@@ -449,7 +485,7 @@ def _drop_expired_trash(tasks: list[dict[str, Any]]) -> tuple[list[dict[str, Any
     return kept, removed
 
 
-def list_trashed_tasks() -> list[dict[str, Any]]:
+def list_trashed_tasks(owner_id: str | None = None) -> list[dict[str, Any]]:
     """回收站任务列表；读取时顺带清理超过保留期的记录。"""
     with _LOCK:
         tasks, removed = _drop_expired_trash(_read_all_locked())
@@ -457,6 +493,7 @@ def list_trashed_tasks() -> list[dict[str, Any]]:
         if changed:
             _write_locked(tasks)
         trashed = [item for item in tasks if item.get("deleted_at")]
+    trashed = _owned_only(trashed, owner_id)
     return sorted(trashed, key=lambda item: str(item.get("deleted_at")), reverse=True)
 
 
@@ -492,14 +529,18 @@ def purge_task(task_id: str) -> bool:
     return True
 
 
-def empty_trash() -> int:
-    """清空任务回收站，返回清理数量。"""
+def empty_trash(owner_id: str | None = None) -> int:
+    """清空任务回收站，返回清理数量；owner_id 非空时只清自己的。"""
+    owner = (owner_id or "").strip()[:64]
     with _LOCK:
         tasks = _read_all_locked()
-        remaining = [item for item in tasks if not item.get("deleted_at")]
-        removed_ids = [
-            str(item.get("id") or "") for item in tasks if item.get("deleted_at")
-        ]
+        remaining: list[dict[str, Any]] = []
+        removed_ids: list[str] = []
+        for item in tasks:
+            if item.get("deleted_at") and (not owner or task_owner(item) in ("", owner)):
+                removed_ids.append(str(item.get("id") or ""))
+                continue
+            remaining.append(item)
         removed = len(tasks) - len(remaining)
         if removed:
             _write_locked(remaining)
@@ -930,6 +971,8 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
             result = run_agent(
                 str(task.get("question") or DEFAULT_QUESTION),
                 request_id=request_id,
+                # 任务归属谁，落库的会话与记忆就记到谁名下
+                user_id=task_owner(task),
             )
             report = str(result.get("report") or "")
             if result.get("exec_error"):
@@ -1062,22 +1105,19 @@ def _notify(task: dict[str, Any], status: str, report: str, error: str) -> None:
         f"时间：{_now().isoformat(timespec='seconds')}\n"
     )
     text += report[:800] if status == "success" else f"错误：{error[:300]}"
-    lowered = url.lower()
-    if "qyapi.weixin.qq.com" in lowered:
-        # 企业微信群机器人：markdown 消息（正文上限 4096 字节）
-        payload: dict[str, Any] = {"msgtype": "markdown", "markdown": {"content": text[:4096]}}
-    elif "feishu" in lowered or "larksuite" in lowered or "/open-apis/bot" in lowered:
-        payload = {"msg_type": "text", "content": {"text": text}}
-    else:
-        payload = {
-            "event": "scheduled_task",
+    # payload 结构统一由 notifier 决定，和通知中心的外发保持同一套平台识别
+    payload = build_payload(
+        url,
+        text,
+        event="scheduled_task",
+        extra={
             "status": status,
             "task_id": task.get("id", ""),
             "task_name": task.get("name", ""),
-            "text": text,
             "report": report[:4000],
             "error": error,
-        }
+        },
+    )
     request = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

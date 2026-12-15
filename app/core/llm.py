@@ -7,9 +7,11 @@ import re
 import time
 from functools import lru_cache
 from string import Template
-from typing import Any
+from typing import Any, Callable
 
-from app.config import active_model_profile, get_settings
+import httpx
+
+from app.config import active_model_profile, fallback_model_profile, get_settings
 
 
 @lru_cache
@@ -171,12 +173,110 @@ def _meta_note(meta: dict[str, Any]) -> str:
     return f"（{', '.join(parts)}）" if parts else ""
 
 
+def _reasoning_meta(response: Any, thinking: str, elapsed: float) -> dict[str, Any]:
+    """提取本次思考过程：深度思考才有 reasoning_content，快速模式只留耗时。
+
+    思考文本只用于前端折叠展示，过长没有意义，按 4000 字截断。
+    """
+    choices = getattr(response, "choices", None) or []
+    message = getattr(choices[0], "message", None) if choices else None
+    text = str(getattr(message, "reasoning_content", "") or "").strip()
+    details = getattr(getattr(response, "usage", None), "completion_tokens_details", None)
+    return {
+        "mode": "deep" if thinking == "enabled" else "fast",
+        "text": text[:4000],
+        "chars": len(text),
+        "tokens": int(getattr(details, "reasoning_tokens", 0) or 0),
+        "seconds": round(elapsed, 2),
+    }
+
+
+class ModelListError(Exception):
+    """模型列表获取失败；message 直接面向设置页展示，避免泄露服务端响应细节。"""
+
+
+def _model_ids(payload: Any) -> list[str]:
+    """兼容 OpenAI 标准 data 列表及少数网关的 models/result 结构。"""
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = next(
+            (
+                payload[key]
+                for key in ("data", "models", "result", "items")
+                if isinstance(payload.get(key), list)
+            ),
+            [],
+        )
+    else:
+        items = []
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            value = item
+        elif isinstance(item, dict):
+            value = item.get("id") or item.get("name") or item.get("model")
+        else:
+            value = getattr(item, "id", None)
+        text = str(value or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return sorted(result, key=str.lower)
+
+
+def list_available_models(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 15.0,
+) -> list[str]:
+    """读取 OpenAI 兼容服务的 /models，返回可用模型 ID。"""
+    url = base_url.strip().rstrip("/")
+    if not url.lower().endswith("/models"):
+        url = f"{url}/models"
+
+    headers = {"Accept": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            response = client.get(url, headers=headers)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status in (401, 403):
+            raise ModelListError("鉴权失败，请检查 API Key") from exc
+        if status == 404:
+            raise ModelListError("该服务没有提供 /models 接口，请手动填写模型名") from exc
+        if status == 429:
+            raise ModelListError("请求过于频繁，请稍后再试") from exc
+        if status >= 500:
+            raise ModelListError(f"模型服务暂时不可用（HTTP {status}）") from exc
+        raise ModelListError(f"获取模型列表失败（HTTP {status}）") from exc
+    except httpx.RequestError as exc:
+        raise ModelListError("无法连接 Base URL，请检查地址与网络") from exc
+    except ValueError as exc:
+        raise ModelListError("服务返回的不是合法 JSON，无法解析模型列表") from exc
+
+    return _model_ids(payload)[:500]
+
+
 class LLMClient:
     def __init__(self) -> None:
         self._client: Any = None
+        self._alt_clients: dict[tuple[str, str, int], Any] = {}
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         # 最近一次响应的 finish_reason / token 构成，供失败时定位原因
         self.last_meta: dict[str, Any] = {}
+        # 最近一次成功调用实际使用的模型（含是否兜底），供前端如实展示
+        self.last_call_model: dict[str, Any] = {}
+        # 最近一次成功调用的思考过程（深度思考模式）：文本 / 耗时 / 思考 token
+        self.last_reasoning: dict[str, Any] = {}
 
     @property
     def available(self) -> bool:
@@ -185,58 +285,115 @@ class LLMClient:
     def reset(self) -> None:
         """运行时切换 base_url / api_key / model 后释放旧客户端。"""
         self._client = None
+        self._alt_clients = {}
 
-    def _get_client(self) -> Any:
-        if self._client is None:
+    def _get_client(self, profile: dict[str, Any] | None = None) -> Any:
+        if profile is None:
+            if self._client is None:
+                from openai import OpenAI
+
+                settings = get_settings()
+                self._client = OpenAI(
+                    base_url=settings.llm_base_url,
+                    api_key=settings.llm_api_key,
+                    timeout=settings.llm_timeout_sec,
+                    # SDK 层不再重试，避免与应用层 3 次退避叠加放大请求数
+                    max_retries=0,
+                )
+            return self._client
+
+        settings = get_settings()
+        base_url = str(profile.get("base_url") or "").strip()
+        api_key = str(profile.get("api_key") or "").strip()
+        timeout = int(profile.get("timeout_sec") or settings.llm_timeout_sec)
+        is_active = (
+            str(profile.get("name") or "") == settings.llm_active_model
+            and base_url == settings.llm_base_url
+        )
+        if is_active and not api_key:
+            api_key = str(settings.llm_api_key or "").strip()
+        # 只有地址、密钥、超时都与当前激活配置一致时才复用主客户端；
+        # 逐条测试允许临时改 Key 或超时，不能被旧客户端掩盖。
+        if (
+            is_active
+            and api_key == str(settings.llm_api_key or "").strip()
+            and timeout == settings.llm_timeout_sec
+        ):
+            return self._get_client(None)
+        key = (base_url, api_key, timeout)
+        if key not in self._alt_clients:
             from openai import OpenAI
 
-            settings = get_settings()
-            self._client = OpenAI(
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key,
-                timeout=settings.llm_timeout_sec,
-                # SDK 层不再重试，避免与应用层 3 次退避叠加放大请求数
+            self._alt_clients[key] = OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=timeout,
                 max_retries=0,
             )
-        return self._client
+        return self._alt_clients[key]
 
-    def chat(
-        self,
-        system: str,
-        user: str,
-        *,
-        json_mode: bool = False,
-        temperature: float = 0.1,
-        max_tokens: int | None = None,
-        history: list[dict[str, Any]] | None = None,
-    ) -> str:
-        """调用模型，失败时最多重试 3 次（1s/2s/4s 指数退避）。
+    @staticmethod
+    def _profile_values(
+        profile: dict[str, Any] | None, settings: Any
+    ) -> tuple[str, str, str, int, str]:
+        if profile is None:
+            thinking = str(
+                active_model_profile(settings).get("thinking") or settings.llm_thinking or ""
+            ).strip().lower()
+            return (
+                settings.llm_base_url,
+                settings.llm_api_key,
+                settings.llm_model,
+                settings.llm_timeout_sec,
+                thinking,
+            )
 
-        history 为可选的多轮消息（role 只认 user/assistant），插在 system 之后、
-        本轮 user 之前；不传时行为与单轮完全一致。
-        """
-        settings = get_settings()
-        # 思考模型（如 LongCat）的 reasoning token 计入 max_tokens 且显著增加延迟，
-        # 关闭优先级：模型档位 thinking 字段 > LLM_THINKING 环境变量 >
-        # LongCat 系模型默认 disabled（其 API 默认开思考）；其他网关不传该参数保持兼容
+        name = str(profile.get("name") or "")
+        is_active = name == settings.llm_active_model
+        base_url = str(
+            profile.get("base_url") or (settings.llm_base_url if is_active else "")
+        ).strip()
+        api_key = str(
+            profile.get("api_key") or (settings.llm_api_key if is_active else "")
+        ).strip()
+        model = str(profile.get("model") or (settings.llm_model if is_active else "")).strip()
+        timeout = int(profile.get("timeout_sec") or settings.llm_timeout_sec)
         thinking = str(
-            active_model_profile(settings).get("thinking") or settings.llm_thinking or ""
+            profile.get("thinking") or (settings.llm_thinking if is_active else "") or ""
         ).strip().lower()
-        if not thinking and "longcat" in str(settings.llm_model).lower():
+        return base_url, api_key, model, timeout, thinking
+
+    def _call_profile(
+        self,
+        profile: dict[str, Any] | None,
+        messages: list[dict[str, Any]],
+        *,
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int | None,
+        attempts: int = 3,
+        thinking_override: str | None = None,
+    ) -> str:
+        settings = get_settings()
+        base_url, api_key, model, _timeout, thinking = self._profile_values(profile, settings)
+        if not (base_url and api_key and model):
+            raise RuntimeError("模型配置不完整（Base URL / API Key / 模型名）")
+        # 思考模型（如 LongCat）的 reasoning token 计入 max_tokens 且显著增加延迟，
+        # 关闭优先级：单次请求覆盖（深度思考）> 模型档位 thinking 字段 >
+        # LLM_THINKING 环境变量 > LongCat 系模型默认 disabled（其 API 默认开思考）；
+        # 其他网关不传该参数保持兼容
+        override = str(thinking_override or "").strip().lower()
+        if override in {"enabled", "disabled"} and "longcat" in model.lower():
+            thinking = override
+        if not thinking and "longcat" in model.lower():
             thinking = "disabled"
+
         last_error: Exception | None = None
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
-        for item in history or []:
-            role = str(item.get("role", ""))
-            content = str(item.get("content", "") or "").strip()
-            if role in {"user", "assistant"} and content:
-                messages.append({"role": role, "content": content[:2000]})
-        messages.append({"role": "user", "content": user})
-        for attempt in range(3):
+        for attempt in range(max(1, attempts)):
             self.last_meta = {}
             try:
                 kwargs: dict[str, Any] = {
-                    "model": settings.llm_model,
+                    "model": model,
                     "messages": messages,
                     "temperature": temperature,
                 }
@@ -248,7 +405,9 @@ class LLMClient:
                 if max_tokens is not None:
                     # 开思考时给 4 倍余量，避免 reasoning 占满 max_tokens 截断正文
                     kwargs["max_tokens"] = max_tokens * 4 if thinking == "enabled" else max_tokens
-                response = self._get_client().chat.completions.create(**kwargs)
+                started = time.perf_counter()
+                response = self._get_client(profile).chat.completions.create(**kwargs)
+                elapsed = time.perf_counter() - started
                 usage = getattr(response, "usage", None)
                 if usage is not None:
                     self.last_usage = {
@@ -264,12 +423,278 @@ class LLMClient:
                         # 推理模型把 max_tokens 全用在 reasoning 上，正文为空
                         raise ValueError(f"模型推理占满 max_tokens，正文为空{meta_note}")
                     raise ValueError(f"模型返回空内容{meta_note}")
+                self.last_reasoning = _reasoning_meta(response, thinking, elapsed)
                 return content
             except Exception as exc:  # 网络、限流、鉴权等统一重试后降级
                 last_error = exc
-                if attempt < 2:
+                if attempt < max(1, attempts) - 1:
                     wait = _retry_after_seconds(exc)
                     time.sleep(wait if wait is not None else 2**attempt)
+        raise RuntimeError(str(last_error))
+
+    @staticmethod
+    def _fit_history(
+        profile: dict[str, Any] | None,
+        history: list[dict[str, Any]],
+        system: str,
+        user: str,
+    ) -> list[dict[str, Any]]:
+        """按候选模型的上下文窗口从最新往前保留历史。
+
+        兜底模型窗口可能比主模型小（如 128K vs 512K），不做裁剪会把
+        主模型的完整上下文原样发过去、整轮超窗失败；这里从最新一条
+        往前累计估算 token，超出预算即丢弃更早的历史，保证兜底接管后
+        会话仍带着最近的上下文连续作答。
+        """
+        window = int((profile or {}).get("context_window") or 0)
+        if not window or not history:
+            return list(history)
+
+        def est(text: str) -> int:
+            # 中英混排经验值：约 1.5 字符 / token
+            return (len(text) * 2) // 3 + 1
+
+        # 预留 system + 本轮 user + 回答空间；小窗口模型按比例预留，避免挤光历史
+        reserve_answer = min(4096, max(512, int(window * 0.2)))
+        reserved = est(system) + est(user) + reserve_answer
+        budget = max(0, int(window * 0.8) - reserved)
+        kept: list[dict[str, Any]] = []
+        total = 0
+        for item in reversed(history):
+            cost = est(str(item.get("content", "") or ""))
+            if kept and total + cost > budget:
+                break
+            kept.append(item)
+            total += cost
+        kept.reverse()
+        return kept
+
+    def chat(
+        self,
+        system: str,
+        user: str,
+        *,
+        json_mode: bool = False,
+        temperature: float = 0.1,
+        max_tokens: int | None = None,
+        history: list[dict[str, Any]] | None = None,
+        profile: dict[str, Any] | None = None,
+        allow_fallback: bool = True,
+        thinking: str | None = None,
+    ) -> str:
+        """调用模型；主模型重试后仍失败时自动切换兜底模型，上下文完整带过去。
+
+        profile 可指定一套模型配置（联网 / 视觉等角色），不传则用当前激活模型。
+        allow_fallback=False 用于逐条测试配置，避免兜底成功掩盖当前配置失败。
+        history 为可选的多轮消息（role 只认 user/assistant），插在 system 之后、
+        本轮 user 之前；不传时行为与单轮完全一致。
+        thinking 为本轮请求级覆盖（"enabled"/"disabled"），优先级高于档位与环境变量，
+        只影响 LongCat 系模型；不传时完全走原有全局配置。
+        """
+        settings = get_settings()
+        history = [
+            item
+            for item in (history or [])
+            if str(item.get("role", "")) in {"user", "assistant"}
+            and str(item.get("content", "") or "").strip()
+        ]
+        self.last_call_model = {}
+        self.last_reasoning = {}
+
+        primary = profile if profile is not None else active_model_profile(settings)
+        candidates: list[dict[str, Any] | None] = [primary]
+        fallback = fallback_model_profile(settings) if allow_fallback else None
+        primary_name = str((primary or {}).get("name") or "")
+        fallback_name = str((fallback or {}).get("name") or "")
+        has_fallback = fallback is not None and bool(fallback_name) and fallback_name != primary_name
+        if has_fallback:
+            candidates.append(fallback)
+
+        last_error: Exception | None = None
+        for index, candidate in enumerate(candidates):
+            is_fallback = index > 0
+            messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+            for item in self._fit_history(candidate, history, system, user):
+                messages.append({"role": item["role"], "content": str(item["content"])[:2000]})
+            messages.append({"role": "user", "content": user})
+            # 主模型有兜底时减到 2 次尝试：瞬时抖动仍能重试，快速失败让兜底尽早接管
+            attempts = 2 if (has_fallback and not is_fallback) else 3
+            try:
+                content = self._call_profile(
+                    candidate,
+                    messages,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    attempts=attempts,
+                    thinking_override=thinking,
+                )
+                model_id = self._profile_values(candidate, settings)[2]
+                self.last_call_model = {
+                    "name": str((candidate or {}).get("name") or "") or str(settings.llm_active_model or ""),
+                    "model": model_id,
+                    "fallback": is_fallback,
+                }
+                return content
+            except Exception as exc:
+                last_error = exc
+                continue
+        raise RuntimeError(f"LLM 调用失败：{last_error}")
+
+    def _stream_profile(
+        self,
+        profile: dict[str, Any] | None,
+        messages: list[dict[str, Any]],
+        *,
+        on_delta: Callable[[str, str], None],
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int | None,
+        thinking_override: str | None = None,
+    ) -> str:
+        """单候选流式调用：逐 token 回调 on_delta("reasoning"|"content", text)。"""
+        settings = get_settings()
+        base_url, api_key, model, _timeout, thinking = self._profile_values(profile, settings)
+        if not (base_url and api_key and model):
+            raise RuntimeError("模型配置不完整（Base URL / API Key / 模型名）")
+        override = str(thinking_override or "").strip().lower()
+        if override in {"enabled", "disabled"} and "longcat" in model.lower():
+            thinking = override
+        if not thinking and "longcat" in model.lower():
+            thinking = "disabled"
+
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if thinking in {"enabled", "disabled"}:
+            kwargs["extra_body"] = {"thinking": {"type": thinking}}
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens * 4 if thinking == "enabled" else max_tokens
+
+        started = time.perf_counter()
+        stream = self._get_client(profile).chat.completions.create(**kwargs)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        for chunk in stream:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            reasoning = getattr(delta, "reasoning_content", None) or (
+                getattr(delta, "model_extra", None) or {}
+            ).get("reasoning_content")
+            if reasoning:
+                reasoning_parts.append(str(reasoning))
+                on_delta("reasoning", str(reasoning))
+            piece = getattr(delta, "content", None)
+            if piece:
+                content_parts.append(str(piece))
+                on_delta("content", str(piece))
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                self.last_usage = {
+                    "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                    "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                    "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+                }
+        elapsed = time.perf_counter() - started
+        content = "".join(content_parts)
+        if reasoning_parts:
+            self.last_reasoning = {
+                "mode": thinking or "enabled",
+                "text": "".join(reasoning_parts)[:4000],
+                "chars": len("".join(reasoning_parts)),
+                "tokens": 0,
+                "seconds": round(elapsed, 2),
+            }
+        if not content.strip():
+            raise ValueError(f"模型返回空内容{_meta_note(self.last_meta)}")
+        return content
+
+    def chat_stream(
+        self,
+        system: str,
+        user: str,
+        *,
+        on_delta: Callable[[str, str], None],
+        json_mode: bool = False,
+        temperature: float = 0.1,
+        max_tokens: int | None = None,
+        history: list[dict[str, Any]] | None = None,
+        profile: dict[str, Any] | None = None,
+        allow_fallback: bool = True,
+        thinking: str | None = None,
+    ) -> str:
+        """流式调用模型：边收边回调，返回完整文本。
+
+        与 chat() 的区别只有传输方式：主模型已吐出内容后中断，不再重试
+        （会造成正文重复），直接返回已收到的部分，由调用方按完整性校验处理；
+        一个字都没吐出来时仍原样走重试和兜底模型。
+        """
+        settings = get_settings()
+        history = [
+            item
+            for item in (history or [])
+            if str(item.get("role", "")) in {"user", "assistant"}
+            and str(item.get("content", "") or "").strip()
+        ]
+        self.last_call_model = {}
+        self.last_reasoning = {}
+
+        primary = profile if profile is not None else active_model_profile(settings)
+        candidates: list[dict[str, Any] | None] = [primary]
+        fallback = fallback_model_profile(settings) if allow_fallback else None
+        primary_name = str((primary or {}).get("name") or "")
+        fallback_name = str((fallback or {}).get("name") or "")
+        if fallback is not None and fallback_name and fallback_name != primary_name:
+            candidates.append(fallback)
+
+        last_error: Exception | None = None
+        for index, candidate in enumerate(candidates):
+            is_fallback = index > 0
+            messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+            for item in self._fit_history(candidate, history, system, user):
+                messages.append({"role": item["role"], "content": str(item["content"])[:2000]})
+            messages.append({"role": "user", "content": user})
+            emitted = False
+
+            def tracked(kind: str, text: str, _emit=on_delta) -> None:
+                nonlocal emitted
+                if text:
+                    emitted = True
+                _emit(kind, text)
+
+            try:
+                content = self._stream_profile(
+                    candidate,
+                    messages,
+                    on_delta=tracked,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    thinking_override=thinking,
+                )
+            except Exception as exc:
+                last_error = exc
+                # 已经吐过字的流不能换模型重来，否则前端会看到两段正文
+                if emitted:
+                    return ""
+                continue
+            model_id = self._profile_values(candidate, settings)[2]
+            self.last_call_model = {
+                "name": str((candidate or {}).get("name") or "")
+                or str(settings.llm_active_model or ""),
+                "model": model_id,
+                "fallback": is_fallback,
+            }
+            return content
         raise RuntimeError(f"LLM 调用失败：{last_error}")
 
 

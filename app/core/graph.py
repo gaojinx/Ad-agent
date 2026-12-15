@@ -11,16 +11,25 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 
 from app.config import context_budget, get_settings
-from app.core import attachments, followups, mcp_hub, meta_store, nodes
+from app.core import attachments, followups, mcp_hub, meta_store, nodes, project_guide
 from app.core import context as context_store
+from app.core import memory as memory_store
 from app.core.state import AgentState
 
 
 def _out_of_scope_target(state: AgentState) -> str:
-    """域外问题的去向：配置了可用的 MCP 外部工具时先尝试工具路由，否则通用回答。
+    """域外问题的去向：项目配置/接入类先走配置指引，其余看 MCP 或通用回答。
 
     乱码/待澄清输入由 mcp_answer_node 内部退回拒答，这里不重复判断。
     """
+    question = (
+        state.get("normalized_question")
+        or state.get("original_question")
+        or state.get("question")
+        or ""
+    )
+    if state.get("project_help") or project_guide.is_project_config_question(question):
+        return "config_answer"
     try:
         return "mcp_answer" if mcp_hub.mcp_enabled() else "general_answer"
     except Exception:
@@ -33,7 +42,17 @@ def route_intent(state: AgentState) -> str:
         return "reject"
     if state.get("action_type"):
         return "action"
+    if state.get("data_status"):
+        return "data_status"
     if intent == "out_of_scope":
+        # 配置/接入类问题即使被理解节点改写，也要走配置指引而不是通用回答
+        if state.get("project_help") or project_guide.is_project_config_question(
+            state.get("normalized_question")
+            or state.get("original_question")
+            or state.get("question")
+            or ""
+        ):
+            return "config_answer"
         # 理解节点已把引用/短句补全成明确问句时，直接走通用回答，
         # 不再让外部工具路由改写这轮语义。
         if state.get("understanding_applied"):
@@ -62,6 +81,8 @@ def route_validate(state: AgentState) -> str:
 
 def route_gen_sql(state: AgentState) -> str:
     """合并意图与生成后，域外/危险问题不再进入 SQL 校验链。"""
+    if state.get("identity_only"):
+        return "gen_report"
     if state.get("intent") == "out_of_scope" and not state.get("sql"):
         return _out_of_scope_target(state)
     if state.get("intent") == "unsafe" and not state.get("sql"):
@@ -98,7 +119,9 @@ _STREAM_NODE_NAMES = {
     "gen_report",
     "reject",
     "general_answer",
+    "config_answer",
     "mcp_answer",
+    "data_status",
     "action",
     "trace_log",
 }
@@ -119,7 +142,9 @@ def build_graph():
     builder.add_node("gen_report", nodes.gen_report_node)
     builder.add_node("reject", nodes.reject_node)
     builder.add_node("general_answer", nodes.general_answer_node)
+    builder.add_node("config_answer", nodes.config_answer_node)
     builder.add_node("mcp_answer", nodes.mcp_answer_node)
+    builder.add_node("data_status", nodes.data_status_node)
     builder.add_node("action", nodes.action_node)
     builder.add_node("trace_log", nodes.trace_log_node)
 
@@ -136,15 +161,19 @@ def build_graph():
         {
             "reject": "reject",
             "general_answer": "general_answer",
+            "config_answer": "config_answer",
             "mcp_answer": "mcp_answer",
             "action": "action",
+            "data_status": "data_status",
             "answer_attachment": "answer_attachment",
             "retrieve_meta": "retrieve_meta",
         },
     )
     builder.add_edge("answer_attachment", "trace_log")
     builder.add_edge("general_answer", "trace_log")
+    builder.add_edge("config_answer", "trace_log")
     builder.add_edge("mcp_answer", "trace_log")
+    builder.add_edge("data_status", "trace_log")
     builder.add_edge("action", "trace_log")
     builder.add_edge("retrieve_meta", "gen_sql")
     builder.add_conditional_edges(
@@ -154,7 +183,9 @@ def build_graph():
             "validate_sql": "validate_sql",
             "reject": "reject",
             "general_answer": "general_answer",
+            "config_answer": "config_answer",
             "mcp_answer": "mcp_answer",
+            "gen_report": "gen_report",
         },
     )
     builder.add_conditional_edges(
@@ -198,6 +229,7 @@ def _initial_state(
     skill_override: str = "",
     user_references: list[dict[str, Any]] | None = None,
     question_source: str = "",
+    thinking_mode: str = "",
 ) -> AgentState:
     return {
         "request_id": request_id,
@@ -210,6 +242,14 @@ def _initial_state(
         "needs_clarification": False,
         "clarification_question": "",
         "question_source": question_source or "",
+        "thinking_mode": str(thinking_mode or "fast").strip().lower()
+        if str(thinking_mode or "").strip().lower() in {"fast", "deep", "auto"}
+        else "fast",
+        # 实际执行模式由作答节点按数据判定后回写；这里先给保守默认
+        "thinking_resolved": "deep"
+        if str(thinking_mode or "").strip().lower() == "deep"
+        else "fast",
+        "thinking_reason": "",
         "skill_name": "",
         "skill_override": skill_override or "",
         "user_references": user_references or [],
@@ -222,8 +262,13 @@ def _initial_state(
         "meta_context": [],
         "sql": "",
         "sql_valid": False,
+        "sql_tables": [],
         "validate_msg": "",
         "retry_count": 0,
+        "entity_note": "",
+        "entity_kind": "",
+        "entity_accounts": [],
+        "identity_only": False,
         "exec_error": False,
         "result_ok": True,
         "rows": [],
@@ -357,7 +402,17 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "follow_up": follow_up.get("prompt", ""),
         "suggestions": follow_up.get("suggestions", []),
         "latency_ms": result.get("latency_ms"),
-        "model": get_settings().llm_model,
+        # 如实展示本轮实际作答的模型；兜底接管时置 fallback_used 供前端提示
+        "model": str((result.get("answer_model") or {}).get("model") or get_settings().llm_model),
+        "answer_profile": str((result.get("answer_model") or {}).get("name") or ""),
+        "fallback_used": bool((result.get("answer_model") or {}).get("fallback")),
+        # 联网检索结果：ok=True 表示本轮确实取到了外部资料
+        "web_lookup": result.get("web_lookup") or {},
+        # 回答模式与思考过程：deep/auto 时前端展示可折叠的推理摘要与耗时
+        "thinking_mode": result.get("thinking_mode") or "fast",
+        "thinking_resolved": result.get("thinking_resolved") or "fast",
+        "thinking_reason": result.get("thinking_reason") or "",
+        "reasoning": result.get("reasoning") or {},
         "context_meta": result.get("context_meta", {}),
         "created_at": result.get("created_at")
         or datetime.now().isoformat(timespec="seconds"),
@@ -369,21 +424,35 @@ def _prepare_context(
     original: str,
     session_id: str | None,
     context_seed: str = "",
+    user_id: str = "",
 ) -> tuple[context_store.ResolvedQuestion, list[dict[str, Any]], str, dict[str, Any]]:
-    """加载会话上下文：自动压缩 + 追问改写 + 历史消息 + 摘要。
+    """加载会话上下文与用户长期记忆：自动压缩 + 追问改写 + 历史消息 + 摘要。
 
     context_seed 用于“任务对话续开”：新会话没有历史，但需要继承上一段
-    对话的最近上下文；将它并入摘要，供 SQL 生成提示词使用。
+    对话的最近上下文；长期记忆按 user_id 召回后一起并入摘要，供后续
+    提示词使用，并明确标注仅作背景。
     """
-    context, history, summary, context_meta = context_store.prepare_for_prompt(session_id)
+    context, history, summary, context_meta = context_store.prepare_for_prompt(
+        session_id, owner_id=user_id or None
+    )
     resolved = context_store.resolve_question(context, original)
     limits = context_budget()
     seed_limit = min(2000, max(400, limits["summary_chars"]))
     seed = (context_seed or "").strip()[:seed_limit]
+    memory_text, memory_count = memory_store.prompt_for(user_id, original) if user_id else ("", 0)
+    parts = [part for part in (memory_text, seed, summary) if part]
+    if parts:
+        memory_limit = get_settings().memory_max_prompt_chars
+        total_limit = min(7000, seed_limit + limits["summary_chars"] + memory_limit)
+        summary = "\n\n".join(parts).strip()[:total_limit]
     if seed:
-        total_limit = min(6000, seed_limit + limits["summary_chars"])
-        summary = f"{seed}\n\n{summary}".strip()[:total_limit]
         context_meta = {**context_meta, "seeded": True, "seed_chars": len(seed)}
+    if memory_count:
+        context_meta = {
+            **context_meta,
+            "memory_count": memory_count,
+            "memory_chars": len(memory_text),
+        }
     return resolved, history, summary, context_meta
 
 
@@ -415,6 +484,7 @@ def _finalize(
     session_id: str | None,
     started: float,
     resolved: context_store.ResolvedQuestion | None = None,
+    user_id: str = "",
 ) -> dict[str, Any]:
     result["request_id"] = request_id
     result["question"] = question
@@ -444,7 +514,18 @@ def _finalize(
         slots=slots,
         mode=resolved.mode if resolved else "standalone",
         preserve_slots=bool(result.get("general_answer")),
+        request_id=request_id,
+        owner_id=user_id,
     )
+    # 长期记忆只从用户稳定陈述中异步沉淀，不阻塞本次响应
+    if user_id:
+        memory_store.remember_turn_async(
+            user_id,
+            question,
+            result.get("report", ""),
+            session_id=session_id or "",
+            request_id=request_id,
+        )
     # 后台从成功对话中沉淀技能，不阻塞本次响应
     try:
         from app.skills.learner import schedule_learn
@@ -481,7 +562,10 @@ def run_agent(
     skill: str | None = None,
     references: list[dict[str, Any]] | None = None,
     source: str | None = None,
+    reference_ids: list[str] | None = None,
     context_seed: str = "",
+    user_id: str = "",
+    thinking_mode: str = "",
 ) -> dict[str, Any]:
     original = (question or "").strip()
     if not original:
@@ -490,7 +574,7 @@ def run_agent(
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
     resolved, history, context_summary, context_meta = _prepare_context(
-        original, session_id, context_seed
+        original, session_id, context_seed, user_id
     )
     effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
     attachment_context, attachment_names = (
@@ -517,10 +601,11 @@ def run_agent(
             skill_override=skill or "",
             user_references=references or [],
             question_source=(source or "").strip()[:16],
+            thinking_mode=thinking_mode,
         )
     )
     result["context_meta"] = context_meta
-    return _finalize(result, original, request_id, session_id, started, resolved)
+    return _finalize(result, original, request_id, session_id, started, resolved, user_id)
 
 
 def stream_agent(
@@ -531,7 +616,10 @@ def stream_agent(
     skill: str | None = None,
     references: list[dict[str, Any]] | None = None,
     source: str | None = None,
+    reference_ids: list[str] | None = None,
     context_seed: str = "",
+    user_id: str = "",
+    thinking_mode: str = "",
 ):
     """按节点流式产出事件，最后给出与 /chat 一致的完整响应。"""
     original = (question or "").strip()
@@ -541,7 +629,7 @@ def stream_agent(
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
     resolved, history, context_summary, context_meta = _prepare_context(
-        original, session_id, context_seed
+        original, session_id, context_seed, user_id
     )
     effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
     attachment_context, attachment_names = (
@@ -567,6 +655,7 @@ def stream_agent(
         skill_override=skill or "",
         user_references=references or [],
         question_source=(source or "").strip()[:16],
+        thinking_mode=thinking_mode,
     )
     initial["context_meta"] = context_meta
     final: dict[str, Any] = dict(initial)
@@ -611,5 +700,5 @@ def stream_agent(
 
     final["context_meta"] = context_meta
     yield {"type": "done", "response": public_response(
-        _finalize(final, original, request_id, session_id, started, resolved)
+        _finalize(final, original, request_id, session_id, started, resolved, user_id)
     )}

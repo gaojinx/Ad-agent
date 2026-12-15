@@ -18,3 +18,39 @@ columns:
   created_at:     { label: 创建时间,    type: date }
   video_type:     { label: 创意类型,    type: string }
   duration_sec:   { label: 时长(秒),    type: number, precision: 0 }
+  # 导入表里常用的英文别名（模型生成 SQL 时会用 AS 重命名）
+  account_id:     { label: 账号ID,      type: string }
+  account_name:   { label: 账号名称,    type: string }
+  customer_id:    { label: 客户ID,      type: string }
+  customer_name:  { label: 客户名称,    type: string }
+  order_amount:   { label: 下单金额,    type: currency, precision: 2 }
+  play_count:     { label: 播放量,      type: number, precision: 0 }
+  play_cnt:       { label: 播放量,      type: number, precision: 0 }
+  play:           { label: 播放量,      type: number, precision: 0 }
+  interaction_count: { label: 互动量,   type: number, precision: 0 }
+  interaction:    { label: 互动量,      type: number, precision: 0 }
+  interact_cnt:   { label: 互动量,      type: number, precision: 0 }
+  follower_gain:  { label: 涨粉数,      type: number, precision: 0 }
+  fans_add:       { label: 涨粉数,      type: number, precision: 0 }
+  fans_added:     { label: 涨粉数,      type: number, precision: 0 }
+  fans_gained:    { label: 涨粉数,      type: number, precision: 0 }
+  followers_count: { label: 涨粉数,     type: number, precision: 0 }
+  fans_gain:      { label: 涨粉数,      type: number, precision: 0 }
+  followers:      { label: 涨粉数,      type: number, precision: 0 }
+  fans_cnt:       { label: 涨粉数,      type: number, precision: 0 }
+  fans_count:     { label: 涨粉数,      type: number, precision: 0 }
+  fans:           { label: 涨粉数,      type: number, precision: 0 }
+  cpc:            { label: 单次点击成本, type: currency, precision: 2 }
+  app_cost:       { label: 应用唤起成本, type: currency, precision: 2 }
+  live_reservation: { label: 直播预约数, type: number, precision: 0 }
+  live_reservation_cost: { label: 直播间预约成本, type: currency, precision: 2 }
+  play_cost:      { label: 播放成本,    type: currency, precision: 2 }
+  play_rate:      { label: 播放率,      type: percent, precision: 2 }
+  play_interaction_count: { label: 播放互动量, type: number, precision: 0 }
+  play_interaction_rate: { label: 播放互动率, type: percent, precision: 2 }
+  play_interaction_cost: { label: 播放互动成本, type: currency, precision: 2 }
+  fans_cost:      { label: 涨粉成本,    type: currency, precision: 2 }
+  comment_click:  { label: 评论点击数,  type: number, precision: 0 }
+  comment_click_count: { label: 评论点击数, type: number, precision: 0 }
+  comment_click_cost: { label: 评论点击成本, type: currency, precision: 2 }
+  comment_click_rate: { label: 评论点击率, type: percent, precision: 2 }

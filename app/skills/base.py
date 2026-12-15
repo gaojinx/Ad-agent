@@ -59,17 +59,20 @@ class Skill:
     # 是否由对话自动学习生成
     auto: bool = False
 
-    def score(self, question: str) -> int:
+    def score(self, question: str, noisy: frozenset[str] | set[str] = frozenset()) -> int:
         """按命中关键词计分；关键词越长越具体，权重越高。
 
-        维度类通用词（如“计划”“各渠道”）单独命中不计分；异常类词额外
-        加固定分，确保“线索成本异常”优先落到异常诊断而不是指标解读。
+        维度类通用词（如“计划”“各渠道”）与指标口径词（如“线索成本”“cpl”）
+        单独命中都不计分，避免“各创意的消耗和线索成本”这类普通聚合问题
+        被自动技能抢走；异常类词额外加固定分，确保“线索成本异常”优先落到
+        异常诊断而不是指标解读。
         """
         text = question.lower()
+        blocked = _GENERIC_KEYWORDS | set(noisy)
         total = 0
         for word in self.keywords:
             cleaned = word.strip().lower()
-            if cleaned in _GENERIC_KEYWORDS:
+            if cleaned in blocked:
                 continue
             if cleaned in text:
                 total += len(cleaned)

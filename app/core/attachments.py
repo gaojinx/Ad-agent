@@ -24,7 +24,7 @@ from docx import Document
 from openai import OpenAI
 from pypdf import PdfReader
 
-from app.config import BASE_DIR, get_settings
+from app.config import BASE_DIR, get_settings, vision_model_profile
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_CHARS = 20000
@@ -258,44 +258,58 @@ def _parse_docx(content: bytes) -> dict[str, Any]:
 
 def _vision_extract(content: bytes, mime_type: str) -> str:
     settings = get_settings()
-    base_url = settings.vision_base_url or settings.llm_base_url
-    api_key = settings.vision_api_key or settings.llm_api_key
-    model = settings.vision_model
+    profile = vision_model_profile(settings)
+    base_url = str((profile or {}).get("base_url") or "").strip()
+    api_key = str((profile or {}).get("api_key") or "").strip()
+    model = str((profile or {}).get("model") or "").strip()
     if not (base_url and api_key and model):
         raise AttachmentError(
-            "未配置视觉模型：请设置 VISION_MODEL；"
-            "VISION_BASE_URL / VISION_API_KEY 留空时复用 LLM 配置"
+            "未配置视觉模型：请在「AI 模型配置 - 模型角色」中选择视觉模型，"
+            "或设置 VISION_MODEL 环境变量"
         )
 
     client = OpenAI(
         api_key=api_key,
         base_url=base_url,
-        timeout=settings.vision_timeout_sec,
+        timeout=int((profile or {}).get("timeout_sec") or settings.vision_timeout_sec or 60),
         max_retries=1,
     )
     mime = mime_type or "image/png"
     data_url = f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "请提取图片中的文字和关键数据，保留表格结构，用 Markdown 输出。"
-                            "只输出图片中真实存在的信息，不要编造。"
-                        ),
-                    },
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ],
-            }
-        ],
-        temperature=0,
-        max_tokens=1200,
-    )
-    text = (response.choices[0].message.content or "").strip()
+    # LongCat 等思考模型默认会把 max_tokens 全部耗在 reasoning 上，正文返回 null；
+    # 视觉抽取是纯转写任务，关闭思考并留足正文预算，否则宽表格图片必然解析失败。
+    thinking_off = "longcat" in str(model).lower()
+    text = ""
+    for max_tokens in (3000, 6000):
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "请提取图片中的文字和关键数据，保留表格结构，用 Markdown 输出。"
+                                "只输出图片中真实存在的信息，不要编造。"
+                            ),
+                        },
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        }
+        if thinking_off:
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        response = client.chat.completions.create(**kwargs)
+        text = (response.choices[0].message.content or "").strip()
+        if text:
+            break
+        # 非思考模型可能是输出预算不足；思考模型关闭后仍为空则不再重复烧 token
+        if thinking_off:
+            break
     if not text:
         raise AttachmentError("视觉模型返回空内容")
     return text

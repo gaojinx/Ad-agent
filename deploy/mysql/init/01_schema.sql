@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS chat_session (
   summary        TEXT COMMENT '旧轮次 LLM 摘要（≤600 字符）',
   summarized_seq INT NOT NULL DEFAULT 0 COMMENT '已摘要到的轮次',
   turn_count     INT NOT NULL DEFAULT 0 COMMENT '累计轮数',
+  pinned         TINYINT NOT NULL DEFAULT 0 COMMENT '置顶（服务端持久化）',
+  deleted_at     DATETIME NULL DEFAULT NULL COMMENT '移入回收站时间，NULL 表示正常',
   created_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at     DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) COMMENT='多轮会话上下文';
@@ -96,13 +98,27 @@ CREATE TABLE IF NOT EXISTS chat_turn (
   seq        INT NOT NULL COMMENT '会话内轮次序号',
   question   TEXT NOT NULL COMMENT '用户原句',
   rewritten  TEXT COMMENT '改写后的独立问题（追问槽位替换）',
-  answer     TEXT COMMENT '报告文本（截断存储）',
+  answer     TEXT COMMENT '报告文本（≤8000 字）',
   sql_text   TEXT,
   intent     VARCHAR(16) DEFAULT '',
+  request_id VARCHAR(64) NOT NULL DEFAULT '' COMMENT '回答追踪码，用于历史回看定位',
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uk_session_seq (session_id, seq),
   KEY idx_session_time (session_id, created_at)
 ) COMMENT='多轮会话轮次';
+
+-- 通知中心（app/core/notices.py：失败 / 异常 / 技能学习提醒按账号持久化）
+CREATE TABLE IF NOT EXISTS user_notice (
+  id         VARCHAR(64) PRIMARY KEY,
+  owner_id   VARCHAR(64) NOT NULL COMMENT '账号 ID',
+  kind       VARCHAR(16) NOT NULL DEFAULT 'error' COMMENT 'anomaly/error/skill',
+  title      VARCHAR(200) NOT NULL DEFAULT '',
+  detail     VARCHAR(500) NOT NULL DEFAULT '',
+  read_flag  TINYINT NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_notice_owner_time (owner_id, created_at),
+  KEY idx_notice_owner_read (owner_id, read_flag)
+) COMMENT='通知中心';
 
 -- 数据导入登记（app/core/data_import.py：sql_guard 动态白名单的唯一来源，表名恒为 imp_ 前缀）
 CREATE TABLE IF NOT EXISTS imported_table (

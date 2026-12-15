@@ -38,6 +38,8 @@ class AgentState(TypedDict, total=False):
     clarify_message: str  # 反问澄清的完整文案（reject 直接使用）
     reply_title: str  # 拒答/澄清场景的用户可见标题，优先于默认标题
     general_answer: bool  # 域外问题已由模型正常回答（末尾附投放分析引导）
+    project_help: bool  # 项目配置/接入类问题，走 config_answer 按代码现状给地址与步骤
+    data_status: bool  # 数据覆盖情况（最新到几号/有哪些数据源），查库直答
     mcp_server: str  # 域外问题命中的 MCP server 名（外部工具链路，空表示未走该链路）
     mcp_tool: str  # 实际调用的工具名
     action_type: str  # 对话动作：create_skill / create_task / run_task / enable_task / disable_task / view_task / update_task
@@ -51,8 +53,15 @@ class AgentState(TypedDict, total=False):
     meta_context: list[str]
     sql: str
     sql_valid: bool
+    # SQL 校验后实际引用的表（小写），用于按查询数据源判断新鲜度
+    sql_tables: list[str]
     validate_msg: str
     retry_count: int
+    # 数字ID归属识别（账号ID/客户ID）与面向用户的解释；客户ID时按名下账号拆分
+    entity_note: str
+    entity_kind: str
+    entity_accounts: list[dict[str, str]]
+    identity_only: bool  # 只问“这个ID是什么”，不取数
     exec_error: bool
     result_ok: bool
     rows: list[dict[str, Any]]
@@ -76,6 +85,17 @@ class AgentState(TypedDict, total=False):
     context_summary: str  # 旧轮次的模型摘要 + 任务续开摘要（长度随模型窗口缩放）
     context_hint: str  # 追问改写兜底模式的结构化上下文提示（空表示无需提示）
     report: str
+    # 实际作答模型（主模型失败由兜底接管时记录真实配置），供前端如实标注
+    answer_model: dict[str, Any]
+    # 联网检索结果 {ok, provider, count, urls, error}；未触发检索时为空
+    web_lookup: dict[str, Any]
+    # 本轮回答模式：fast（默认）/ deep（深度思考）/ auto（模型按难度自行判断）
+    thinking_mode: str
+    # auto 落地后的实际模式与判断依据（fast/deep 时分别固定为选中的模式）
+    thinking_resolved: str
+    thinking_reason: str
+    # 思考过程 {mode, text, chars, tokens, seconds}：仅深度思考有 text，供前端折叠展示
+    reasoning: dict[str, Any]
     # 回答末尾的上下文追问与下一步问题（由 followups.build 生成，随响应返回前端）
     follow_up: str
     suggestions: list[dict[str, str]]
