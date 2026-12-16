@@ -17,6 +17,7 @@ import type {
   MemoryListResponse,
   ModelListRequest,
   ModelListResult,
+  DemoDataResult,
   ModelProfile,
   ParsedAttachment,
   PendingKnowledgeItem,
