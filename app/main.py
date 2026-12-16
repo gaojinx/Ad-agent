@@ -352,6 +352,7 @@ _PUBLIC_PATHS = {
     "/docs",
     "/redoc",
     "/openapi.json",
+    "/prometheus/metrics",
 }
 _PUBLIC_PREFIXES = ("/assets/", "/static/")
 
