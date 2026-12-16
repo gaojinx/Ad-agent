@@ -162,9 +162,35 @@ services:
       - "8021:8021"
     profiles: ["demo"]
 
+  # Prometheus 指标抓取（演示可观测栈；--profile demo 启动）
+  prometheus:
+    image: prom/prometheus:v2.54.0
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=2h"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    profiles: ["demo"]
+
+  # Grafana 可视化（预配置 Prometheus 数据源；--profile demo 启动）
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    profiles: ["demo"]
+
 volumes:
   mysql_data:
   agent_logs:
   agent_config:
   agent_skills:
   backup_data:
+  grafana_data:
