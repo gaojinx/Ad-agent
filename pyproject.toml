@@ -8,4 +8,7 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not integration'"
+markers = [
+    "integration: 需要真实 MySQL 的集成测试（CI service 容器或本地库）",
+]

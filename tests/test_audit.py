@@ -1,6 +1,5 @@
 """审计日志测试：写入、action 映射、查询、should_audit 过滤。"""
 
-from types import SimpleNamespace
 
 from app.core import audit
 
@@ -67,7 +66,6 @@ def test_record_writes_with_action_mapping(monkeypatch):
         request_id="req-1",
         detail={"question": "昨天消耗"},
     )
-    insert = next(sql for sql, _p in engine.statements if "INSERT INTO audit_log" in sql)
     params = next(p for sql, p in engine.statements if "INSERT INTO audit_log" in sql)
     assert params["a"] == "chat"  # /chat 前缀映射
     assert params["u"] == "u1" and params["r"] == "req-1"

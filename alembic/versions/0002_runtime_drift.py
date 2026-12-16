@@ -16,8 +16,32 @@ down_revision = "0001"
 branch_labels = None
 depends_on = None
 
-from alembic import op  # noqa: E402
+import os  # noqa: E402
+
 import sqlalchemy as sa  # noqa: E402
+
+from alembic import op  # noqa: E402
+
+# 这三张表装的是登录账号、长期记忆和反馈，降级会直接 DROP。
+# 2026-12-15 有一次 downgrade 把开发库的账号全删了，这里加硬闸：有数据就拒绝，
+# 必须显式声明“我知道会丢数据”。
+DESTRUCTIVE_TABLES = ("app_user", "user_memory", "suggestion_feedback")
+
+
+def _guard_destructive_downgrade() -> None:
+    if os.environ.get("ALLOW_DESTRUCTIVE_MIGRATION") == "1":
+        return
+    bind = op.get_bind()
+    for table in DESTRUCTIVE_TABLES:
+        try:
+            rows = bind.execute(sa.text(f"SELECT COUNT(*) FROM {table}")).scalar()
+        except Exception:
+            continue
+        if rows:
+            raise RuntimeError(
+                f"{table} 里还有 {rows} 行数据，降级会直接删表（账号/记忆会丢）。"
+                "确认要丢弃请设置 ALLOW_DESTRUCTIVE_MIGRATION=1 后重跑。"
+            )
 
 
 def _column_exists(table: str, column: str) -> bool:
@@ -82,8 +106,11 @@ def upgrade() -> None:
           question    TEXT NOT NULL,
           answer      TEXT,
           suggestions JSON,
-          rating      TINYINT NOT NULL COMMENT '1=好 0=差',
+          rating      VARCHAR(8) NOT NULL DEFAULT 'good' COMMENT 'good=好 bad=差',
           reason      VARCHAR(500),
+          advice_quality VARCHAR(16) NOT NULL DEFAULT '',
+          adopted     VARCHAR(16) NOT NULL DEFAULT '',
+          outcome     VARCHAR(16) NOT NULL DEFAULT '',
           created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
           KEY idx_owner_time (owner_id, created_at)
         ) COMMENT='回答反馈回流'
@@ -104,9 +131,15 @@ def upgrade() -> None:
     _add_column("imported_table", "platform",
                 "VARCHAR(64) NOT NULL DEFAULT '' COMMENT '所属平台'")
 
-    # --- suggestion_feedback.owner_id 兜底（旧库可能缺） ---
+    # --- suggestion_feedback 兜底：归属 + 建议标注回填三列（旧库可能缺） ---
     _add_column("suggestion_feedback", "owner_id",
                 "VARCHAR(64) NOT NULL DEFAULT '' AFTER request_id")
+    _add_column("suggestion_feedback", "advice_quality",
+                "VARCHAR(16) NOT NULL DEFAULT '' AFTER reason")
+    _add_column("suggestion_feedback", "adopted",
+                "VARCHAR(16) NOT NULL DEFAULT '' AFTER advice_quality")
+    _add_column("suggestion_feedback", "outcome",
+                "VARCHAR(16) NOT NULL DEFAULT '' AFTER adopted")
 
     # --- 索引（存在性不判定，重复创建由 IF NOT EXISTS / 忽略错误处理） ---
     op.execute(
@@ -130,6 +163,7 @@ def _index_exists(table: str, index: str) -> bool:
 
 
 def downgrade() -> None:
+    _guard_destructive_downgrade()
     op.execute("DROP TABLE IF EXISTS suggestion_feedback")
     op.execute("DROP TABLE IF EXISTS user_memory")
     op.execute("DROP TABLE IF EXISTS app_user")

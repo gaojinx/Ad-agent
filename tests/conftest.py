@@ -1,7 +1,7 @@
 import pytest
 
 from app.config import get_settings
-from app.core import attachments, mcp_hub, sql_guard
+from app.core import attachments, mcp_hub, ratelimit, sql_guard
 from app.core import auth as auth_store
 from app.core import context as context_store
 from app.core import memory as memory_store
@@ -9,7 +9,7 @@ from app.skills.registry import reload_skills
 
 
 @pytest.fixture(autouse=True)
-def isolate_log_dir(tmp_path, monkeypatch):
+def isolate_log_dir(tmp_path, monkeypatch, request):
     """测试 trace 只写临时目录，避免污染生产 logs/。"""
     monkeypatch.setenv("LOG_DIR", str(tmp_path))
     # 自动学习会写 app/skills/library，测试期间必须关闭
@@ -20,6 +20,10 @@ def isolate_log_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("SKILL_LOAD_AUTO", "0")
     # 测试不启用账号体系，避免所有接口都要求登录
     monkeypatch.setenv("AUTH_ENABLED", "false")
+
+    # 限流桶按测试清零：全量跑到后面的文件时，前面文件对 /chat 的累计
+    # POST 会把桶打满，让本应 422/400 的用例吃到 429（test_error_envelope 实测踩中）
+    ratelimit.rate_limiter.reset()
 
     # 附件落盘目录指到临时目录，避免测试写进 config/attachments/
     monkeypatch.setattr(attachments, "STORE_DIR", tmp_path / "attachments")
@@ -36,6 +40,14 @@ def isolate_log_dir(tmp_path, monkeypatch):
     # 账号体系：切断 MySQL，走进程内用户表
     auth_store.clear()
     monkeypatch.setattr(auth_store, "_ensured", False)
+
+    # 集成测试（-m integration）连真库，不切断 DAO 引擎
+    if request.node.get_closest_marker("integration"):
+        yield
+        get_settings.cache_clear()
+        reload_skills()
+        context_store.clear_memory()
+        return
 
     def _no_db(*_args, **_kwargs):
         raise RuntimeError("database disabled in tests")

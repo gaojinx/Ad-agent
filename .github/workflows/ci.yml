@@ -7,6 +7,27 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ad_agent
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ad_agent
+      MYSQL_USER_RW: root
+      MYSQL_PASSWORD_RW: root
+      MYSQL_USER_RO: ad_ro
+      MYSQL_PASSWORD_RO: ro_pass_123
     steps:
       - uses: actions/checkout@v4
 
@@ -29,8 +50,14 @@ jobs:
       - name: Lint
         run: ruff check .
 
-      - name: Test
+      - name: Init schema
+        run: python scripts/init_db.py
+
+      - name: Test (unit)
         run: pytest -q
+
+      - name: Test (integration, real MySQL)
+        run: pytest -q -m integration
 
   frontend:
     runs-on: ubuntu-latest
