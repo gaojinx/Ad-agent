@@ -52,7 +52,7 @@ from app.core import notices as notice_store
 from app.core import notifier as notify_channel
 from app.core.attachments import MAX_FILE_BYTES, AttachmentError, parse_upload
 from app.core.data_import import DataImportError
-from app.core.graph import public_response, run_agent, stream_agent
+from app.core.graph import public_response, run_agent, stream_agent, timeout_result
 from app.core.llm import ModelListError, list_available_models, llm_client
 from app.core.ratelimit import rate_limiter
 from app.core.stream_sessions import stream_registry
@@ -214,16 +214,28 @@ def _error_code(status_code: int) -> str:
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
-    """每请求生成 X-Request-Id + 写操作审计日志（谁/何时/对什么/结果）。"""
+    """每请求生成 X-Request-Id + Prometheus 指标 + 写操作审计日志。"""
+    import time as time_mod
+
     from app.core import audit as audit_store
+    from app.core import metrics as prom
 
     request_id = (
         request.headers.get("x-request-id", "").strip()[:64]
         or uuid.uuid4().hex[:12]
     )
     request.state.request_id = request_id
+    started = time_mod.perf_counter()
     response = await call_next(request)
+    duration = time_mod.perf_counter() - started
     response.headers["X-Request-Id"] = request_id
+
+    # Prometheus：请求计数与延迟（path 用路由模板避免高基数）
+    try:
+        prom.record_http(request.method, prom.route_path(request), response.status_code, duration)
+    except Exception:
+        pass  # 指标不能阻断请求
+
     # 审计：只记写操作且成功（<400）的请求；失败已有错误包络与日志
     if audit_store.should_audit(request.method, request.url.path) and response.status_code < 400:
         user = getattr(request.state, "user", None)
@@ -854,6 +866,21 @@ def audit_logs(
     from app.core import audit as audit_store
 
     return {"items": audit_store.query_logs(limit, user_id, path_prefix)}
+
+
+@app.get("/prometheus/metrics")
+def prometheus_metrics() -> Response:
+    """Prometheus 抓取端点（业务 /metrics 已被指标口径占用，故用此路径）。
+
+    auth_guard 会拦截——部署时把 /prometheus/metrics 加入 _PUBLIC_PATHS
+    或在 Prometheus scraper 配 Authorization 头。
+    """
+    from app.core.metrics import get_metrics
+
+    return Response(
+        content=get_metrics(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.get("/health")
@@ -1685,6 +1712,11 @@ def chat_stream(
         json.dumps(request.model_dump(mode="json"), sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:16]
 
+    # 单轮硬超时（默认 30 分钟）：到点先由看门狗给出「已完成 / 未完成 / 预计耗时」收尾，
+    # 让客户端立即拿到结果，后台线程随节点边界止损退出
+    timeout_sec = max(0, int(get_settings().reply_timeout_sec or 0))
+    progress: dict[str, Any] = {}
+
     def producer(_session):
         # 节点产出的 thinking / content / tool 事件直接写进会话缓冲，
         # 与图节点的进度事件共用同一个 seq 序列，断线后仍可从 Last-Event-ID 续传
@@ -1706,14 +1738,39 @@ def chat_stream(
                 context_seed=request.context_seed or "",
                 user_id=user_id,
                 thinking_mode=request.thinking_mode,
+                timeout_sec=timeout_sec,
+                progress=progress,
             )
         except ValueError as exc:
             yield {"type": "error", "message": str(exc)}
+        except TimeoutError:
+            # 已到截止时间：由看门狗统一收口并回传超时说明，这里不再重复报错
+            return
         finally:
             stream_bus.unbind(token)
 
+    def on_timeout(_session) -> dict[str, Any]:
+        result = timeout_result(
+            question=request.question,
+            request_id=stream_id,
+            session_id=request.session_id,
+            started=progress.get("started") or time.perf_counter(),
+            timeout_sec=timeout_sec,
+            snapshot=progress.get("snapshot") or {},
+            current_node=str(progress.get("current_node") or ""),
+            resolved=progress.get("resolved"),
+            user_id=user_id,
+        )
+        return {"type": "done", "response": public_response(result)}
+
     try:
-        session = stream_registry.get_or_start(stream_id, fingerprint, producer)
+        session = stream_registry.get_or_start(
+            stream_id,
+            fingerprint,
+            producer,
+            timeout_sec=timeout_sec,
+            on_timeout=on_timeout,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:

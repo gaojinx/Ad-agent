@@ -29,3 +29,6 @@ sentence-transformers>=3.0; python_version < "3.14"  # 3.15+ 需手动安装（P
 # 可选：trace 上报（默认关闭，写本地 jsonl）
 langfuse>=2.50; python_version < "3.14"
 alembic>=1.13
+# Prometheus 请求指标（main.py 每请求中间件硬依赖）
+prometheus-client>=0.20
+prometheus-client>=0.21
