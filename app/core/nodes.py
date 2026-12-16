@@ -35,6 +35,7 @@ from app.core.anomalies import (
     check_metric_consistency,
     detect_anomalies,
     format_metric_value,
+    sample_requirement,
 )
 from app.core.llm import extract_json_any, llm_client, render_prompt
 from app.core.sql_guard import validate_sql
@@ -195,10 +196,11 @@ def _usage() -> dict[str, int]:
 # 只约束表达方式，不改变各节点自己的内容口径与数据约束。
 _ANSWER_STYLE = """
 【回答风格（全部作答场景通用）】
-- 结论先行：第一句直接给答案或判断（含关键对象与数值），之后再展开 1-3 条证据与原因，不铺垫背景、不绕弯子。
-- 结构清晰：需要分步时用有序列表（1. 2. 3.），并列要点用短横线；单层结构不超过 3 级，不堆砌大段文字。
+- 先给答案：第一句直接回应问句（答案、判断或关键数字），之后再展开证据与原因，不铺垫背景、不绕弯子。
+- 结构随问法：按本轮问句类型选骨架（取数直答 / 排名 / 对比 / 趋势 / 诊断 / 决策 / 复盘 / 说明），不同问法不共用同一套结构与建议栏。
+- 自然行文：开头与句式随问句变化，不每轮都用同一种开头（如固定「日期区间 + 合计 + 最高」）；短回答直接成段，需要分步时用有序列表（1. 2. 3.），并列要点用短横线，不堆砌大段文字。
 - 多对象对比：正文用一句话点出关键差距（差值或倍数），明细交给界面结果表，不重复罗列整张表。
-- 可执行：涉及操作时写清对象、时段、预算幅度等可落地参数，不写"优化投放""加强关注"这类空话。
+- 可执行：涉及操作时写清对象、时段、预算幅度等可落地参数，不写"优化投放""加强关注"这类空话；同一依据不需要出现在每条建议里。
 - 语言：中文作答；指标与专业术语保留英文原文（如 CPL、CTR、CVR、ROI、CPM），首次出现可带中文名。
 - 涉及取数或外部工具时，用一句话说明本轮查了什么（时间范围 + 对象），不罗列执行过程与表名字段。
 """
@@ -3163,10 +3165,173 @@ def _metric_evidence(item: dict) -> str:
     return f"依据：{'，'.join(bits)}" if bits else ""
 
 
+def _verify_note(item: dict) -> str:
+    """给建议补上可验证的收尾：验证窗口 + 观察指标 + 止损条件。
+
+    完全由本轮异常（指标、阈值、样本要求）推导，模型不参与，保证每条建议
+    都能"照着做、做完知道该不该停"。
+    """
+    metric = str(item.get("metric") or "")
+    name = str(item.get("metric_name") or metric)
+    op = str(item.get("threshold_op") or "gt")
+    if item.get("kind") == "consistency":
+        return "复核口径后重跑同一问句，确认指标与公式一致。"
+    target = _fmt_metric_value(metric, item.get("threshold"))
+    if not target:
+        return ""
+    label, floor = sample_requirement(metric) or ("", 0)
+    sample = f"（累计{label}≥{floor:,.0f}）" if label and floor else ""
+    window = "跑满 3 天"
+    if op == "lt":
+        return (
+            f"验证：{window}{sample}后看{name}是否回到 {target} 以上；"
+            f"仍低于 {target} 就停投该对象或换一组素材重测。"
+        )
+    threshold = item.get("threshold")
+    alert = _fmt_metric_value(metric, float(threshold) * 1.5) if threshold else ""
+    stop = f"连续 2 天仍高于 {alert} " if alert else "连续 2 天仍未改善"
+    return (
+        f"验证：{window}{sample}后看{name}是否回到 {target} 以内；"
+        f"{stop}就暂停该对象或把预算降到一半。"
+    )
+
+
 def _with_evidence(action: str, item: dict) -> str:
-    """建议后面补上依据；没有可用数据就不加括号，避免空依据。"""
+    """建议后面补上依据与验证/止损；没有可用数据就不加括号，避免空依据。"""
     evidence = _metric_evidence(item)
-    return f"{action}（{evidence}）" if evidence else action
+    verify = _verify_note(item)
+    text = f"{action}（{evidence}）" if evidence else action
+    if verify:
+        text = f"{text}。{verify}"
+    return text if text.endswith("。") else f"{text}。"
+
+
+def _row_evidence(action: str, rows: list[dict]) -> str:
+    """无异常时用查询结果里的对象数值做依据，比「未发现越界」更有信息量。"""
+    for row in rows[:50]:
+        name = next(
+            (
+                str(value)
+                for value in row.values()
+                if isinstance(value, str) and value and value in action
+            ),
+            "",
+        )
+        if not name:
+            continue
+        bits: list[str] = []
+        cost = row.get("cost")
+        if isinstance(cost, (int, float)):
+            bits.append(f"消耗 {cost:,.0f} 元")
+        leads = row.get("leads")
+        if isinstance(leads, (int, float)):
+            bits.append(f"线索 {leads:.0f} 条")
+        if bits:
+            return f"依据：{'，'.join(bits)}"
+    return ""
+
+
+def _hinted_metrics(action: str) -> tuple[str, ...]:
+    """动作里点到的指标（按关键词映射），用于挑同口径的依据。"""
+    text = action or ""
+    picked: list[str] = []
+    for words, metrics in _EVIDENCE_HINTS:
+        if any(word in text for word in words):
+            for key in metrics:
+                if key not in picked:
+                    picked.append(key)
+    return tuple(picked)
+
+
+def _verify_for_key(key: str) -> str:
+    """按指标口径生成验证与止损话术（阈值来自 metrics.yaml）。"""
+    meta = (meta_store.load_metrics_config().get(key) or {})
+    threshold = meta.get("threshold")
+    name = str(meta.get("display_name", key))
+    target = _fmt_metric_value(key, threshold)
+    if threshold is None or not target:
+        return ""
+    label, floor = sample_requirement(key) or ("", 0)
+    sample = f"（累计{label}≥{floor:,.0f}）" if label and floor else ""
+    op = str(meta.get("threshold_op") or "gt")
+    if op == "lt":
+        return (
+            f"验证：跑满 3 天{sample}后看{name}是否回到 {target} 以上；"
+            f"仍低于 {target} 就停投该对象或换一组素材重测。"
+        )
+    alert = _fmt_metric_value(key, float(threshold) * 1.5)
+    stop = f"连续 2 天仍高于 {alert} " if alert else "连续 2 天仍未改善"
+    return f"验证：跑满 3 天{sample}后看{name}是否回到 {target} 以内；{stop}就暂停该对象或把预算降到一半。"
+
+
+def _row_metric_evidence(action: str, rows: list[dict], keys: tuple[str, ...]) -> str:
+    """无异常时，用同一行结果里该对象的具体指标值做依据（比合计更有针对性）。"""
+    metrics = meta_store.load_metrics_config()
+    for row in rows[:60]:
+        name = next(
+            (
+                str(value)
+                for value in row.values()
+                if isinstance(value, str) and value and value in action
+            ),
+            "",
+        )
+        if not name:
+            continue
+        for key in keys:
+            value = row.get(key)
+            formatted = _fmt_metric_value(key, value)
+            if not formatted:
+                continue
+            meta = metrics.get(key) or {}
+            label = str(meta.get("display_name", key))
+            target = _fmt_metric_value(key, meta.get("threshold"))
+            suffix = f"，阈值 {target}" if target else ""
+            return f"依据：{name} {label} {formatted}{suffix}"
+    return ""
+
+
+def _attach_evidence(action: str, anomalies: list[dict], rows: list[dict] | None = None) -> str:
+    """去掉模型自带的依据，用本轮真实数据重新拼，再补验证与止损条件。
+
+    原则：动作点到哪个指标，就只挂那个指标的异常依据；没有该环节异常时
+    宁可用同一对象的具体数值，也不拿别的指标顶替（避免"说CVR、挂CPM"）。
+    """
+    clean = _EVIDENCE_PATTERN.sub("", action or "").strip().rstrip("。.,，")
+    keys = _hinted_metrics(clean)
+    item = _pick_evidence_item(clean, anomalies, strict=bool(keys))
+    if item:
+        evidence = _metric_evidence(item)
+        verify = _verify_note(item)
+        text = f"{clean}（{evidence}）" if evidence else clean
+        if verify:
+            text = f"{text}。{verify}"
+        return text.rstrip("。") + "。"
+
+    rows = rows or []
+    for key in keys:
+        row_evidence = _row_metric_evidence(clean, rows, (key,))
+        if row_evidence:
+            verify = _verify_for_key(key) or _threshold_verify(clean)
+            return f"{clean}（{row_evidence}）。{verify}"
+
+    row_evidence = _row_evidence(clean, rows)
+    if row_evidence:
+        return f"{clean}（{row_evidence}）。{_threshold_verify(clean)}"
+    if keys:
+        return (
+            f"{clean}（依据：本轮数据未在该环节检出越界）。{_threshold_verify(clean)}"
+        )
+    return f"{clean}（依据：本轮规则检测未发现越界指标）。{_threshold_verify(clean)}"
+
+
+def _threshold_verify(action: str) -> str:
+    """按动作涉及的指标取口径阈值，生成验证与止损；无匹配指标时给通用复盘。"""
+    for key in _hinted_metrics(action):
+        verify = _verify_for_key(key)
+        if verify:
+            return verify
+    return "验证：3 天后复盘同一指标；若没有改善就先暂停这个动作，避免继续放量。"
 
 
 # 动作关键词 → 异常指标：模型给动作、代码按本轮数据拼依据，避免模型自算数字出错
@@ -3176,24 +3341,62 @@ _EVIDENCE_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("投产", "roi", "ROI"), ("roi",)),
     (("转化率", "cvr", "CVR", "落地页", "表单", "转化"), ("cvr", "leads")),
     (("千次", "cpm", "CPM", "展现"), ("cpm",)),
-    (("消耗", "预算", "花费", "放量"), ("cost",)),
+    # 预算/放量类动作看的是成本效率，按「消耗 → CPM → CPL → ROI」找依据
+    (("消耗", "预算", "花费", "放量", "收缩", "减半", "关停"), ("cost", "cpm", "cpl", "roi")),
 )
 
 _EVIDENCE_PATTERN = re.compile(r"[（(]\s*依据[:：].*?[)）]")
 
+# 动作关键词 → 漏斗阶段：先定位环节，再挑该环节的异常做依据
+_STAGE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("素材", "封面", "前 3 秒", "前3秒", "标题", "钩子", "点击率", "ctr", "CTR", "曝光", "展现"),
+        "曝光→点击",
+    ),
+    (
+        ("落地页", "表单", "转化率", "cvr", "CVR", "线索成本", "cpl", "CPL", "私信", "客服", "咨询"),
+        "点击→转化",
+    ),
+    (("预算", "出价", "投产", "roi", "ROI", "成交", "放量", "收缩", "关停", "暂停"), "转化→成交"),
+)
 
-def _pick_evidence_item(action: str, anomalies: list[dict]) -> dict | None:
-    """为一条建议挑依据来源：先认点名对象，再按动作关键词映射指标，最后回落到首条异常。"""
+
+def _stage_of_action(action: str) -> str:
+    text = action or ""
+    for words, stage in _STAGE_HINTS:
+        if any(word in text for word in words):
+            return stage
+    return ""
+
+
+def _pick_evidence_item(
+    action: str, anomalies: list[dict], *, strict: bool = False
+) -> dict | None:
+    """为一条建议挑依据来源：点名对象 > 动作映射指标 > 漏斗阶段 > 首条异常。
+
+    strict=True（动作已点明指标/环节）时不回落到无关指标，宁可返回 None。
+    """
     text = action or ""
     for item in anomalies:
         obj = str(item.get("object") or "")
         if obj and obj in text:
             return item
-    for words, metrics in _EVIDENCE_HINTS:
-        if any(word in text for word in words):
+    hinted = _hinted_metrics(text)
+    if hinted:
+        # 按动作关键词的优先级挑：先命中的指标组优先
+        for key in hinted:
             for item in anomalies:
-                if str(item.get("metric") or "") in metrics:
+                if str(item.get("metric") or "") == key:
                     return item
+        if strict:
+            return None
+    stage = _stage_of_action(text)
+    if stage:
+        for item in anomalies:
+            if str(item.get("stage") or "") == stage:
+                return item
+    if strict:
+        return None
     return anomalies[0] if anomalies else None
 
 
@@ -3222,19 +3425,6 @@ def _row_evidence(action: str, rows: list[dict]) -> str:
     return ""
 
 
-def _attach_evidence(action: str, anomalies: list[dict], rows: list[dict] | None = None) -> str:
-    """去掉模型自带的依据，用本轮真实数据重新拼，保证每个数字都能对上。"""
-    clean = _EVIDENCE_PATTERN.sub("", action or "").strip().rstrip("。.,，")
-    item = _pick_evidence_item(clean, anomalies)
-    if item:
-        evidence = _metric_evidence(item)
-        return f"{clean}（{evidence}）。" if evidence else f"{clean}。"
-    row_evidence = _row_evidence(clean, rows or [])
-    if row_evidence:
-        return f"{clean}（{row_evidence}）。"
-    return f"{clean}（依据：本轮规则检测未发现越界指标）。"
-
-
 def _suggestions(anomalies: list[dict]) -> list[str]:
     suggestions: list[str] = []
     for item in anomalies:
@@ -3242,7 +3432,7 @@ def _suggestions(anomalies: list[dict]) -> list[str]:
         obj = _display_object(item.get("object"))
         if item.get("kind") == "consistency":
             suggestions.append(
-                _with_evidence(f"复核 {obj} 的 {item.get('metric_name')} 计算口径", item) + "。"
+                _with_evidence(f"复核 {obj} 的 {item.get('metric_name')} 计算口径", item)
             )
         elif item.get("kind") == "baseline":
             window = str((item.get("baseline") or {}).get("window") or "近30天")
@@ -3251,20 +3441,19 @@ def _suggestions(anomalies: list[dict]) -> list[str]:
                     f"核对 {obj} 的 {item.get('metric_name')} 在 {window} 以来的变更后再调整",
                     item,
                 )
-                + "。"
             )
         elif metric == "cpl":
-            suggestions.append(_with_evidence(f"优先排查 {obj} 的定向与素材", item) + "。")
+            suggestions.append(_with_evidence(f"优先排查 {obj} 的定向与素材", item))
         elif metric == "ctr":
-            suggestions.append(_with_evidence(f"更换 {obj} 的素材封面或前 3 秒", item) + "。")
+            suggestions.append(_with_evidence(f"更换 {obj} 的素材封面或前 3 秒", item))
         elif metric == "roi":
-            suggestions.append(_with_evidence(f"对 {obj} 收缩预算", item) + "。")
+            suggestions.append(_with_evidence(f"对 {obj} 收缩预算", item))
         elif metric == "cvr":
-            suggestions.append(_with_evidence(f"检查 {obj} 的落地页与转化链路", item) + "。")
+            suggestions.append(_with_evidence(f"检查 {obj} 的落地页与转化链路", item))
         elif metric == "leads":
-            suggestions.append(_with_evidence(f"检查 {obj} 的落地页与表单", item) + "。")
+            suggestions.append(_with_evidence(f"检查 {obj} 的落地页与表单", item))
         elif metric == "cpm":
-            suggestions.append(_with_evidence(f"关注 {obj} 的流量成本", item) + "。")
+            suggestions.append(_with_evidence(f"关注 {obj} 的流量成本", item))
         if len(suggestions) >= 3:
             break
     if not suggestions:
@@ -3456,33 +3645,104 @@ def _period_line(changes: list[dict], question: str = "") -> str:
     )
 
 
+_EVIDENCE_TAIL = re.compile(r"[（(]\s*(依据[:：][^)）]*)[)）][。.]?\s*$")
+_EVIDENCE_ANY = _EVIDENCE_TAIL
+_VERIFY_TAIL = re.compile(r"。\s*(验证[:：].+)$")
+
+
+def _split_suggestion_tails(item: str) -> tuple[str, str, str]:
+    """把一条建议拆成 (动作, 验证说明, 依据)，供相同尾巴的去重合并。
+
+    顺序先验证后依据：模型可能把「验证：…」放在最末（证据嵌在验证段里），
+    也可能证据在末尾而验证在其前，两种排布都要拆得出来。
+    """
+    text = str(item).strip()
+    verify_text = ""
+    match = _VERIFY_TAIL.search(text)
+    if match:
+        verify_text = match.group(1).strip()
+        text = text[: match.start()].rstrip("。.,， ")
+    evidence = ""
+    match = _EVIDENCE_TAIL.search(text)
+    if match:
+        evidence = match.group(1)
+        text = text[: match.start()].rstrip("。.,， ")
+    elif verify_text:
+        # 证据 paren 嵌在验证段末尾：从验证里剥出来
+        nested = _EVIDENCE_TAIL.search(verify_text)
+        if nested:
+            evidence = nested.group(1)
+            verify_text = verify_text[: nested.start()].rstrip("。.,， ")
+    verify = re.sub(r"^验证[:：]\s*", "", verify_text.strip().rstrip("。"))
+    return text, verify, evidence
+
+
+def _suggestion_section(suggestions: list[str]) -> str:
+    """建议列表的 Markdown：各条的「依据 / 验证」完全相同时只在末尾各附一次。
+
+    模型被要求给每条建议附验证窗口与止损条件，同一轮多条建议适用的窗口
+    往往相同——逐条重复同一段「验证：…」与重复依据一样是模板感来源。
+    """
+    items = [str(item).strip() for item in suggestions if str(item).strip()][:2]
+    if not items:
+        return ""
+    parts = [_split_suggestion_tails(item) for item in items]
+    shared_verify = ""
+    if len(parts) > 1 and all(verify for _body, verify, _ev in parts):
+        shared_verify = parts[0][1] if len({verify for _b, verify, _e in parts}) == 1 else ""
+    shared_evidence = ""
+    if len(parts) > 1 and all(evidence for _b, _v, evidence in parts):
+        shared_evidence = parts[0][2] if len({ev for _b, _v, ev in parts}) == 1 else ""
+    lines = []
+    for body, verify, evidence in parts:
+        text = body.rstrip("。.,， ")
+        if verify and not shared_verify:
+            text += f"。验证：{verify}"
+        if evidence and not shared_evidence:
+            text += f"（{evidence}）"
+        lines.append(f"- {text}。")
+    section = "\n".join(lines)
+    if shared_verify:
+        section += f"\n\n验证：{shared_verify}"
+    if shared_evidence:
+        label = (
+            shared_evidence[3:]
+            if shared_evidence.startswith("依据：")
+            else shared_evidence
+        )
+        section += f"\n\n依据：{label}"
+    return section
+
+
 def _compose_report(
     answer: str,
     suggestions: list[str],
     period_changes: list[dict] | None = None,
     question: str = "",
+    *,
+    include_period: bool = True,
+    suggestion_title: str = "建议",
 ) -> str:
-    """面向用户的精简报告：先直接回答，再给建议；明细交给界面表格。"""
-    parts = [f"**回答**\n{answer}"]
-    period_line = _period_line(period_changes or [], question)
-    if period_line:
-        parts.append(f"**环比**\n{period_line}")
-    if suggestions:
-        items = "\n".join(f"- {item}" for item in suggestions[:2])
-        parts.append(f"**建议**\n{items}")
+    """面向用户的精简报告：正文直出，建议按需附加；明细交给界面表格。
+
+    include_period=False 用于模型路径（环比已要求织入正文）；模板兜底路径
+    保持 True，用固定行补上环比信息。
+    """
+    parts = [answer.strip()]
+    if include_period:
+        period_line = _period_line(period_changes or [], question)
+        if period_line:
+            parts.append(f"**环比**\n{period_line}")
+    section = _suggestion_section(suggestions)
+    if section:
+        parts.append(f"**{suggestion_title}**\n{section}")
     return "\n\n".join(parts)
 
 
-def _report_tail(suggestions: list[str], period_changes: list[dict] | None, question: str) -> str:
-    """_compose_report 里跟在回答正文后的部分（环比 + 建议），供流式补发。"""
-    parts: list[str] = []
-    period_line = _period_line(period_changes or [], question)
-    if period_line:
-        parts.append(f"**环比**\n{period_line}")
-    if suggestions:
-        items = "\n".join(f"- {item}" for item in suggestions[:2])
-        parts.append(f"**建议**\n{items}")
-    return "".join(f"\n\n{part}" for part in parts)
+def _report_tail(suggestions: list[str], title: str = "建议") -> str:
+    """模型路径流式补发：只补建议（环比已由模型织入正文），供流式阶段对齐最终 report。"""
+    section = _suggestion_section(suggestions)
+    return f"\n\n**{title}**\n{section}" if section else ""
 
 
 def _fallback_report(state: AgentState) -> str:
@@ -3500,7 +3760,7 @@ def _fallback_report(state: AgentState) -> str:
             else (start or end or "当前统计窗口")
         )
         return _time_note(state) + _threshold_note(state) + (
-            f"**回答**\n在 {period} 未查询到符合条件的数据；这不等于数据缺失。\n\n"
+            f"在 {period} 未查询到符合条件的数据；这不等于数据缺失。\n\n"
             "**口径提醒**\n"
             "- 如果是 ROI / 成本类阈值筛选，长周期按累计值计算，短期低于阈值的计划"
             "可能被长周期摊平；可以改用最近 7 天或按日复核。\n"
@@ -3519,6 +3779,152 @@ def _fallback_report(state: AgentState) -> str:
         state.get("period_changes", []),
         _current_question(state),
     )
+
+
+_DIRECT_LOOKUP_PATTERN = re.compile(
+    r"最高|最低|最多|最少|最大|最小|多少|几[条个天号]|哪[个条天一]|排[名在]第|第一名|最后一名"
+)
+
+
+def _is_direct_lookup(state: AgentState) -> bool:
+    """简单取数直答档：结果极少且无异常无环比时 1-3 句直答，不带建议栏。
+
+    单行结果（聚合值 / Top-1）一律直答；2-3 行还需问句本身是单值查询
+    （最高 / 多少 / 哪个…），多行列举与对比仍走完整分析。
+    """
+    if state.get("anomalies") or state.get("period_changes"):
+        return False
+    rows = state.get("rows") or []
+    if not rows:
+        return False
+    if len(rows) == 1:
+        return True
+    return len(rows) <= 3 and bool(_DIRECT_LOOKUP_PATTERN.search(_current_question(state)))
+
+
+# ---------------------------------------------------------------- 回答形态
+# 按问句问法选择作答骨架：取数只要数值，对比讲差距，诊断讲环节，决策给取舍。
+# 形态只决定「怎么讲」，不改变数据口径与事实约束（那些仍由 gen_report 的规则管）。
+_SHAPE_LABELS = {
+    "lookup": "单点取数",
+    "rank": "排名盘点",
+    "compare": "对象对比",
+    "trend": "趋势变化",
+    "diagnose": "异常诊断",
+    "decide": "投放决策",
+    "summary": "整体复盘",
+    "explain": "概念与操作说明",
+}
+
+# 每种形态写给模型看的作答契约：首句要做什么、正文怎么推进、给不给建议
+_SHAPE_CONTRACTS = {
+    "lookup": (
+        "1 句给对象与数值，必要时第 2 句补口径或与上一周期的差距；"
+        "不分段、不列点、不写小标题、不给建议。"
+    ),
+    "rank": (
+        "第 1 句给第一名是谁、数值多少；随后 1 个有序列表列前 3 名（名次 + 数值 + 与前一名差距）；"
+        "其余对象交给界面表格，不给建议。"
+    ),
+    "compare": (
+        "第 1 句直接给差距（差值或倍数），第 2 句点出差距落在哪个环节；"
+        "对象不超过 4 个时可用一张小对照表（行=对象，列=关键指标），超过 4 个只讲头部与差距，不给建议。"
+    ),
+    "trend": (
+        "第 1 句给方向与拐点（哪天开始变、变成多少）；随后按「拐点 → 幅度 → 可能环节」两三句推进，"
+        "不堆指标列表；有异常时才给 1-2 条动作。"
+    ),
+    "diagnose": (
+        "按「现象 → 环节 → 原因假设 → 缺什么数据」推进，2-4 段；"
+        "原因只写可能性与验证方式，不写确定因果；动作放到建议里，最多 2 条。"
+    ),
+    "decide": (
+        "第 1 句直接给判断（加投 / 减半 / 维持 / 暂停）；随后 2-3 条取舍理由（对象 + 指标 + 幅度），"
+        "每条理由对应一个动作，动作写清对象与力度；建议不超过 2 条，不重复理由。"
+    ),
+    "summary": (
+        "第 1 句给整体判断（正常 / 分化 / 哪一块拖累）；随后按对象或渠道分 2-3 点，只展开异常项与头部项；"
+        "不逐行复述表格；无异常时不给削减类动作。"
+    ),
+    "explain": (
+        "直接讲是什么 / 怎么做：2-4 句或 3-5 步有序列表，给具体入口与参数；"
+        "不掺投放数据结论、不写建议。"
+    ),
+}
+
+# 判定顺序＝优先级：决策、诊断这类问句即使只返回少量行，也不该压成一句取数
+_SHAPE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("explain", ("怎么配置", "如何配置", "怎么设置", "怎么用", "在哪里", "入口", "是什么",
+                 "什么意思", "区别是", "支持吗", "能不能", "步骤")),
+    ("decide", ("要不要", "该不该", "值不值", "加投", "加预算", "停投", "暂停", "关掉",
+                "怎么调整", "怎么优化", "如何优化", "怎么分配", "给多少预算", "建议怎么")),
+    ("diagnose", ("为什么", "原因", "归因", "异常", "诊断", "排查", "掉量", "下滑", "下降",
+                  "飙升", "波动", "跑不动", "起不来", "变差")),
+    ("compare", ("对比", "比较", "差异", "差别", "差距", "vs", "哪个更", "谁更好", "哪个高", "哪个低")),
+    ("trend", ("趋势", "走势", "变化", "按天", "每天", "逐日", "环比", "同比", "这几天", "最近几天")),
+    ("rank", ("排名", "排行", "榜单", "前几", "top", "最高", "最低", "最多", "最少", "第一名", "倒数")),
+)
+
+
+def _answer_shape(state: AgentState) -> str:
+    """本轮建议采用的作答形态；模型可在 JSON 里改判，这里只给一个高置信起点。"""
+    question = _current_question(state).lower()
+    shape = ""
+    for candidate, terms in _SHAPE_RULES:
+        if any(term in question for term in terms):
+            shape = candidate
+            break
+    # 结果极少时才允许压成一句直答，且不能覆盖对比 / 诊断 / 决策 / 说明这类需要展开的问法
+    if _is_direct_lookup(state) and shape not in ("compare", "diagnose", "decide", "explain"):
+        return "lookup"
+    return shape or "summary"
+
+
+def _shape_brief(shape: str, state: AgentState) -> str:
+    """拼给模型的形态推荐：说明推荐理由，并明确允许它按自己的判断改判。"""
+    signals = [f"结果 {len(state.get('rows') or [])} 行"]
+    if state.get("anomalies"):
+        signals.append(f"规则异常 {len(state.get('anomalies') or [])} 条")
+    if state.get("period_changes"):
+        signals.append("含环比")
+    return (
+        f"推荐形态：{_SHAPE_LABELS[shape]}（{'、'.join(signals)}）\n"
+        f"{_SHAPE_CONTRACTS[shape]}\n"
+        "这只是参考：若按问句判断应采用别的形态，直接换，并在 JSON 的 shape 字段"
+        "写上你实际采用的形态。"
+    )
+
+
+def _previous_answer_opening(state: AgentState) -> str:
+    """上一轮回答的首句，供本轮换开头、换骨架，避免连续两轮同款。"""
+    for message in reversed(state.get("history") or []):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = str(message.get("content") or "").strip()
+        if text:
+            return text.split("\n", 1)[0].strip()[:60]
+    return ""
+
+
+# 这些形态本来就以动作为落点；复盘 / 趋势要有异常才值得给动作
+_SHAPE_ACTION_SHAPES = ("diagnose", "decide")
+
+
+def _allows_suggestions(state: AgentState, shape: str) -> bool:
+    if shape in _SHAPE_ACTION_SHAPES:
+        return True
+    if shape in ("trend", "summary"):
+        return bool(state.get("anomalies"))
+    return False
+
+
+# 建议栏标题随形态换，避免每条回答都以同一句「**建议**」收尾
+_SHAPE_TAIL_TITLES = {
+    "decide": "下一步",
+    "diagnose": "建议",
+    "trend": "建议",
+    "summary": "建议",
+}
 
 
 _SUM_METRIC_KEYS = {
@@ -3616,9 +4022,12 @@ def _anomalies_compact(anomalies: list[dict], limit: int = 10) -> str:
         return "无"
     items: list[str] = []
     for item in anomalies[:limit]:
+        stage = str(item.get("stage") or "")
         parts = [
             f"{item.get('metric_name')} {item.get('object')} 当前 {item.get('value')}",
         ]
+        if stage:
+            parts.append(f"环节 {stage}")
         baseline = item.get("baseline") or {}
         if item.get("kind") == "baseline":
             parts.append(
@@ -3883,11 +4292,17 @@ def gen_report_node(state: AgentState) -> dict:
                 date_range_text = (
                     f"{date_start} 至 {date_end}" if date_start and date_end else "未指定"
                 )
+                # 回答形态：先定本轮骨架（形态只影响怎么讲，口径仍由下方规则约束）
+                shape = _answer_shape(state)
+                answer_shape = _shape_brief(shape, state)
+                previous_opening = _previous_answer_opening(state) or "无（本会话第一轮）"
                 raw = _llm_reply(
                     _answer_system("你是短视频投放数据分析师，只输出 JSON。"),
                     render_prompt(
                         "gen_report",
                         question=prompt_question,
+                        answer_shape=answer_shape,
+                        previous_opening=previous_opening,
                         date_range=date_range_text,
                         data_scope=_data_scope_note(state),
                         data=data,
@@ -3898,10 +4313,7 @@ def gen_report_node(state: AgentState) -> dict:
                         feedback=feedback_section,
                     ),
                     json_answer=True,
-                    on_first=lambda: (
-                        stream_bus.content(report_prefix),
-                        stream_bus.content("**回答**\n"),
-                    ),
+                    on_first=lambda: stream_bus.content(report_prefix),
                     json_mode=True,
                     temperature=0,
                     max_tokens=1600,
@@ -3912,33 +4324,53 @@ def gen_report_node(state: AgentState) -> dict:
                 answer = str(
                     insight.get("answer") or insight.get("conclusion") or ""
                 ).strip()
-                suggestions = [
-                    _attach_evidence(
-                        str(item).strip(), state.get("anomalies") or [], state.get("rows") or []
-                    )
-                    for item in (insight.get("suggestions") or [])
-                    if str(item).strip()
-                ][:2]
+                # 模型可改判形态：以它实际采用的骨架为准，再决定要不要给动作
+                chosen = str(insight.get("shape") or "").strip().lower()
+                if chosen in _SHAPE_LABELS and chosen != shape:
+                    shape = chosen
+                direct = shape == "lookup"
+                suggestions = (
+                    [
+                        _attach_evidence(
+                            str(item).strip(),
+                            state.get("anomalies") or [],
+                            state.get("rows") or [],
+                        )
+                        for item in (insight.get("suggestions") or [])
+                        if str(item).strip()
+                    ][:2]
+                    if _allows_suggestions(state, shape)
+                    else []
+                )
                 if answer and _answer_looks_complete(answer):
-                    report_tail = _report_tail(
-                        suggestions, state.get("period_changes", []), _current_question(state)
-                    )
-                    # 环比/建议在 JSON 解析后才确定，流式时补发到正文末尾
+                    tail_title = _SHAPE_TAIL_TITLES.get(shape, "建议")
+                    report_tail = _report_tail(suggestions, tail_title)
+                    # 建议在 JSON 解析后才确定，流式时补发到正文末尾
                     stream_bus.content(report_tail)
                     return {
                         **_answer_model_patch(),
                         **_reasoning_patch(),
                         "thinking_resolved": attempt_mode,
                         "thinking_reason": attempt_reason,
+                        "direct_answer": direct,
+                        "answer_shape": shape,
                         "report": report_prefix
                         + _compose_report(
                             answer,
                             suggestions,
                             state.get("period_changes", []),
                             _current_question(state),
+                            include_period=False,
+                            suggestion_title=tail_title,
                         ),
                         "trace": _append_trace(
-                            state, "gen_report", started, "llm", source="llm", tokens=_usage()
+                            state,
+                            "gen_report",
+                            started,
+                            "llm",
+                            source="llm",
+                            tokens=_usage(),
+                            shape=shape,
                         ),
                     }
                 note = (
@@ -3995,9 +4427,11 @@ def trace_log_node(state: AgentState) -> dict:
         "retry_count": state.get("retry_count", 0),
         "row_count": len(state.get("rows", [])),
         "anomaly_count": len(state.get("anomalies", [])),
+        "answer_shape": state.get("answer_shape", ""),
         "truncated": bool(state.get("truncated", False)),
         "time_matched": bool(state.get("time_matched", True)),
         "model": settings.llm_model,
+        "prompt_hash": llm_client.prompt_hashes_snapshot(),
         "usage": usage,
         "latency_ms": round((time.time() - state.get("started_at", time.time())) * 1000, 2),
         "report": state.get("report", ""),

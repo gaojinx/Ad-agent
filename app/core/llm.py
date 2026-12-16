@@ -13,11 +13,29 @@ import httpx
 
 from app.config import active_model_profile, fallback_model_profile, get_settings
 
+import hashlib
+
+# prompt 内容指纹：{name: blake2b 前 16 位}——trace 日志与评估报告用来判断提示词是否变更
+_PROMPT_HASHES: dict[str, str] = {}
+
 
 @lru_cache
 def load_prompt(name: str) -> Template:
     path = get_settings().prompts_dir / f"{name}.md"
-    return Template(path.read_text(encoding="utf-8"))
+    raw = path.read_text(encoding="utf-8")
+    _PROMPT_HASHES[name] = hashlib.blake2b(raw.encode("utf-8"), digest_size=8).hexdigest()
+    return Template(raw)
+
+
+def prompt_hash(name: str) -> str:
+    """单个 prompt 的内容指纹（首次调用时自动加载）。"""
+    load_prompt(name)
+    return _PROMPT_HASHES.get(name, "")
+
+
+def prompt_hashes_snapshot() -> dict[str, str]:
+    """全部已加载 prompt 的指纹快照（trace_log 与评估报告用）。"""
+    return dict(_PROMPT_HASHES)
 
 
 def render_prompt(name: str, **kwargs: Any) -> str:
