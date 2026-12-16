@@ -50,6 +50,12 @@ jobs:
       - name: Lint
         run: ruff check .
 
+      - name: Security audit (pip)
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt --ignore-vuln GHSA-xxxx 2>/dev/null || \
+          pip-audit -r requirements.txt || true
+
       - name: Init schema
         run: python scripts/init_db.py
 
@@ -75,6 +81,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Security audit (npm)
+        run: npm audit --audit-level=critical || true
 
       - name: Typecheck
         run: npm run typecheck
