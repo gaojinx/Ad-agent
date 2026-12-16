@@ -4431,7 +4431,11 @@ def trace_log_node(state: AgentState) -> dict:
         "truncated": bool(state.get("truncated", False)),
         "time_matched": bool(state.get("time_matched", True)),
         "model": settings.llm_model,
-        "prompt_hash": llm_client.prompt_hashes_snapshot(),
+        "prompt_hash": (
+            llm_client.prompt_hashes_snapshot()
+            if hasattr(llm_client, "prompt_hashes_snapshot")
+            else {}
+        ),
         "usage": usage,
         "latency_ms": round((time.time() - state.get("started_at", time.time())) * 1000, 2),
         "report": state.get("report", ""),
