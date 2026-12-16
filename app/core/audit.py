@@ -1,0 +1,183 @@
+"""审计日志：记录"谁在什么时候对什么做了什么"。
+
+中间件层兜底记全部 POST/PUT/DELETE；高价值端点（chat/导入/设置/任务）
+补 action + detail。写库失败只记 warning，绝不阻断业务。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from typing import Any
+
+from sqlalchemy import text
+
+from app.core import db
+
+logger = logging.getLogger(__name__)
+
+_ensured = False
+_lock = threading.Lock()
+
+# 高价值端点的 action 映射（path 前缀匹配 -> 动作名）
+_ACTION_BY_PREFIX = [
+    ("/chat", "chat"),
+    ("/report", "report"),
+    ("/files/parse", "file_parse"),
+    ("/data/import", "data_import"),
+    ("/data/tables", "data_table_delete"),
+    ("/settings", "settings_update"),
+    ("/tasks", "task_manage"),
+    ("/skills", "skill_manage"),
+    ("/mcp", "mcp_manage"),
+    ("/auth/login", "login"),
+    ("/auth/logout", "logout"),
+    ("/memory", "memory_manage"),
+    ("/feedback", "feedback"),
+]
+
+# 不记录的路径（高频心跳/只读）
+_SKIP_PREFIXES = ("/health", "/metrics", "/docs", "/redoc", "/openapi.json", "/assets/", "/static/")
+
+
+def _ensure_table() -> bool:
+    global _ensured
+    if _ensured:
+        return True
+    with _lock:
+        if _ensured:
+            return True
+        try:
+            engine = db.get_rw_engine()
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "CREATE TABLE IF NOT EXISTS audit_log ("
+                        " id         BIGINT AUTO_INCREMENT PRIMARY KEY,"
+                        " user_id    VARCHAR(64) NOT NULL DEFAULT '',"
+                        " username   VARCHAR(64) NOT NULL DEFAULT '',"
+                        " method     VARCHAR(8)  NOT NULL DEFAULT '',"
+                        " path       VARCHAR(255) NOT NULL DEFAULT '',"
+                        " action     VARCHAR(32) NOT NULL DEFAULT '',"
+                        " status_code INT NOT NULL DEFAULT 0,"
+                        " request_id VARCHAR(64) NOT NULL DEFAULT '',"
+                        " detail     JSON,"
+                        " created_at DATETIME DEFAULT CURRENT_TIMESTAMP,"
+                        " KEY idx_user_time (user_id, created_at),"
+                        " KEY idx_path_time (path, created_at)"
+                        ") COMMENT='审计日志'"
+                    )
+                )
+            _ensured = True
+            return True
+        except Exception as exc:
+            logger.warning("audit ensure_table failed: %s", exc)
+            return False
+
+
+def _action_for(path: str) -> str:
+    for prefix, action in _ACTION_BY_PREFIX:
+        if path.startswith(prefix):
+            return action
+    return ""
+
+
+def record(
+    user_id: str = "",
+    username: str = "",
+    method: str = "",
+    path: str = "",
+    status_code: int = 0,
+    request_id: str = "",
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """写一条审计记录；失败静默（审计不能阻断业务）。"""
+    if not _ensure_table():
+        return
+    action = _action_for(path)
+    try:
+        engine = db.get_rw_engine()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_log "
+                    "(user_id, username, method, path, action, status_code, request_id, detail) "
+                    "VALUES (:u, :n, :m, :p, :a, :s, :r, :d)"
+                ),
+                {
+                    "u": str(user_id or "")[:64],
+                    "n": str(username or "")[:64],
+                    "m": str(method or "")[:8],
+                    "p": str(path or "")[:255],
+                    "a": action[:32],
+                    "s": int(status_code or 0),
+                    "r": str(request_id or "")[:64],
+                    "d": json.dumps(detail, ensure_ascii=False, default=str)[:2000]
+                    if detail
+                    else None,
+                },
+            )
+    except Exception as exc:
+        logger.warning("audit record failed: %s", exc)
+
+
+def should_audit(method: str, path: str) -> bool:
+    """只记写操作（POST/PUT/DELETE/PATCH），跳过心跳与静态资源。"""
+    if method not in {"POST", "PUT", "DELETE", "PATCH"}:
+        return False
+    if path in _SKIP_PREFIXES or any(path.startswith(p) for p in _SKIP_PREFIXES):
+        return False
+    return True
+
+
+def query_logs(
+    limit: int = 50,
+    user_id: str = "",
+    path_prefix: str = "",
+) -> list[dict[str, Any]]:
+    """查询审计记录（新到旧）。"""
+    if not _ensure_table():
+        return []
+    conditions = []
+    params: dict[str, Any] = {"n": limit}
+    if user_id:
+        conditions.append("user_id = :u")
+        params["u"] = user_id
+    if path_prefix:
+        conditions.append("path LIKE :p")
+        params["p"] = f"{path_prefix}%"
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    try:
+        engine = db.get_read_engine()
+        with engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        f"SELECT id, user_id, username, method, path, action, "
+                        f"status_code, request_id, detail, created_at "
+                        f"FROM audit_log {where} ORDER BY id DESC LIMIT :n"
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
+        return [
+            {
+                "id": int(row["id"]),
+                "user_id": str(row["user_id"] or ""),
+                "username": str(row["username"] or ""),
+                "method": str(row["method"] or ""),
+                "path": str(row["path"] or ""),
+                "action": str(row["action"] or ""),
+                "status_code": int(row["status_code"] or 0),
+                "request_id": str(row["request_id"] or ""),
+                "detail": row.get("detail"),
+                "created_at": str(row["created_at"] or ""),
+            }
+            for row in rows
+        ]
+    except Exception as exc:
+        logger.warning("audit query failed: %s", exc)
+        return []

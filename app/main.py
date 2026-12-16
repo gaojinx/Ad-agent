@@ -214,7 +214,9 @@ def _error_code(status_code: int) -> str:
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
-    """每请求生成 X-Request-Id（客户端带了的沿用），挂到 state 与响应头。"""
+    """每请求生成 X-Request-Id + 写操作审计日志（谁/何时/对什么/结果）。"""
+    from app.core import audit as audit_store
+
     request_id = (
         request.headers.get("x-request-id", "").strip()[:64]
         or uuid.uuid4().hex[:12]
@@ -222,6 +224,17 @@ async def request_context_middleware(request: Request, call_next):
     request.state.request_id = request_id
     response = await call_next(request)
     response.headers["X-Request-Id"] = request_id
+    # 审计：只记写操作且成功（<400）的请求；失败已有错误包络与日志
+    if audit_store.should_audit(request.method, request.url.path) and response.status_code < 400:
+        user = getattr(request.state, "user", None)
+        audit_store.record(
+            user_id=str(getattr(user, "id", "") or ""),
+            username=str(getattr(user, "username", "") or ""),
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            request_id=request_id,
+        )
     return response
 
 
@@ -508,6 +521,12 @@ class FeedbackRequest(BaseModel):
     report: str = Field(default="", max_length=8000)
     rating: str = Field(..., pattern="^(good|bad)$")
     reason: str = Field(default="", max_length=200)
+
+
+class FeedbackPatchRequest(BaseModel):
+    advice_quality: str | None = Field(default=None, max_length=16)
+    adopted: str | None = Field(default=None, max_length=16)
+    outcome: str | None = Field(default=None, max_length=16)
 
 
 class ModelProfileUpdate(BaseModel):
@@ -823,6 +842,18 @@ def usage_summary(days: int = Query(default=7, ge=1, le=30)) -> dict[str, Any]:
     from app.core import usage as usage_stats
 
     return usage_stats.summary(days)
+
+
+@app.get("/audit", dependencies=[Depends(require_settings_token)])
+def audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    user_id: str = Query(default="", max_length=64),
+    path_prefix: str = Query(default="", max_length=128),
+) -> dict[str, Any]:
+    """审计日志查询：谁在什么时候对什么做了什么（写操作）。"""
+    from app.core import audit as audit_store
+
+    return {"items": audit_store.query_logs(limit, user_id, path_prefix)}
 
 
 @app.get("/health")
@@ -1807,6 +1838,23 @@ def feedback_records(
 ) -> dict[str, Any]:
     """反馈明细：设置页「回答反馈」用，返回全量统计 + 当前页记录 + 是否还有下一页。"""
     return feedback.list_records(rating=rating, limit=limit, offset=offset, keyword=q)
+
+
+@app.patch("/feedback/records/{record_id}", dependencies=[Depends(require_api_token)])
+def feedback_update(record_id: int, payload: FeedbackPatchRequest) -> dict[str, Any]:
+    """回填建议评价 / 是否照做 / 实际效果，供反馈页逐条标注（空串=清除）。"""
+    try:
+        ok = feedback.update_record(
+            record_id,
+            advice_quality=payload.advice_quality,
+            adopted=payload.adopted,
+            outcome=payload.outcome,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="反馈不存在、已删除或没有可更新字段")
+    return {"ok": True, "id": record_id, **feedback.stats()}
 
 
 @app.delete("/feedback/records", dependencies=[Depends(require_api_token)])
