@@ -173,6 +173,29 @@ docker compose up -d --build
 
 上线与验收清单见 [doc/P0交付与验收.md](doc/P0交付与验收.md)。
 
+## 快速演示（5 分钟）
+
+```bash
+# 后端
+make install          # pip install
+make init             # 建库建表 + 只读账号
+make gen              # 生成约 1.9 万行演示数据
+make meta             # 指标口径入库
+make api              # 启动 FastAPI（端口 8000）
+
+# 前端（另一个终端）
+cd frontend && npm install && npm run dev
+```
+
+打开 <http://localhost:5173>，问「上周各计划的消耗和线索成本是多少」。
+
+Docker 一键启动（含 MySQL + Prometheus + Grafana + 模拟数据源）：
+
+```bash
+cd deploy && docker compose --profile demo up -d --build
+# 前端 http://localhost:8501 | Grafana http://localhost:3000 | 模拟巨量 API http://localhost:8021
+```
+
 ## ETL 去重演示
 
 事实表主键为 `(stat_date, plan_id, creative_id)`。`scripts/etl_demo.py` 模拟原始层重复投递，再按主键保留最新一条幂等写回：
@@ -395,6 +418,43 @@ make eval-gate
 - 5 条危险语句（DELETE/DROP/UPDATE/多语句/敏感字段）+ 2 条不含口语危险词的 guard 隔离用例
 - 3 条域外问题
 
+## 质量保障
+
+### CI 流水线
+
+每次 push/PR 自动执行四层检查：
+
+1. **Lint**：`ruff check .`
+2. **安全扫描**：`pip-audit -r requirements.txt` + `npm audit --audit-level=critical`
+3. **单元测试**：607 个测试（mock DB，秒级完成）
+4. **集成测试**：MySQL 8.0 service 容器 + `pytest -m integration`（4 条真库路径：schema/导入/会话/审计）
+
+前端独立 job：`vue-tsc` 类型检查 + `vite build` + Playwright E2E。
+
+### Playwright E2E
+
+5 条关键流程（`cd frontend && npm run e2e`）：
+
+- 首页渲染并可提问
+- 问数后回答卡片渲染（等待 SSE 完成）
+- 危险语句被拦截
+- 看板 KPI 卡片与 ECharts canvas
+- 任务页可新建
+
+> E2E 由 Playwright `webServer` 自起 `AUTH_ENABLED=false` 后端，与开发后端不冲突。Agent 请求耗时 5~15 秒，`workers: 1` 串行执行避免压垮后端。
+
+### Prompt 版本化
+
+所有提示词文件（`app/prompts/*.md`）在加载时计算 blake2b 内容指纹，写入 trace JSONL 的 `prompt_hash` 字段。修改提示词后：
+
+- trace 日志立刻反映变更
+- 两次评估的 hash 不同 → 可归因效果差异
+
+```bash
+python -c "from app.core.llm import prompt_hash; print(prompt_hash('gen_sql'))"
+# f98a2876ee3f8fe4
+```
+
 ## 可观测
 
 默认每次请求写入 `logs/trace-YYYYMMDD.jsonl`，包含 `request_id`、问题、SQL、`validate_result`、重试次数、行数、异常数、模型、`latency_ms` 和节点 trace。
@@ -408,6 +468,29 @@ LANGFUSE_SECRET_KEY=sk-lf-...
 LANGFUSE_HOST=https://cloud.langfuse.com
 ```
 
+### Prometheus 指标
+
+`GET /prometheus/metrics` 输出标准 Prometheus 文本格式（已加入公开路径，scraper 可直接抓取）：
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `http_requests_total` | Counter | method/path/status | HTTP 请求总数（path 用路由模板防高基数） |
+| `http_request_duration_seconds` | Histogram | method/path | 请求延迟分布（10 个桶：50ms~60s） |
+| `llm_tokens_total` | Counter | type | LLM token 消耗（prompt/completion） |
+| `sql_executions_total` | Counter | result | SQL 执行结果（valid/invalid/error） |
+| `agent_requests_total` | Counter | intent | Agent 意图分布（in_scope/out_of_scope/unsafe） |
+| `active_sessions` | Gauge | — | 当前活跃会话数 |
+
+Docker 演示栈含 Prometheus + Grafana（`--profile demo` 启动，见部署章节）。
+
+### 审计日志
+
+所有写操作（POST/PUT/DELETE）自动记录到 `audit_log` 表：
+
+- **记录粒度**：用户（user_id/username）+ 方法 + 路径 + action 映射（chat/data_import/settings/task/login 等 13 种）+ 状态码 + 追踪码
+- **查询**：`GET /audit?limit=50&user_id=&path_prefix=`（需 `SETTINGS_TOKEN`）
+- 写库失败静默降级（审计不阻断业务）；GET 请求不记录（避免噪音）
+
 ## 安全设计
 
 1. **只读账号**：应用不使用 root，MySQL 权限层拒绝写操作。
@@ -416,6 +499,31 @@ LANGFUSE_HOST=https://cloud.langfuse.com
 4. **字段校验**：执行前按表校验字段归属，能提前发现 `SELECT channel FROM ad_stat` 这类漏 JOIN；同时比对 `information_schema`（导入表建表后自动纳入）。
 5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数；导入限 10MB / 20 万行 / 64 列。
 6. **密钥隔离**：`.env` 与 `config/runtime_settings.json` 已加入 `.gitignore`。
+
+## 错误处理
+
+所有错误响应统一为三键包络 `{detail, code, request_id}`：
+
+- **`detail`**：中文原文案（人可读，前端直接展示）
+- **`code`**：机器可读标识（12 种：`bad_request`/`unauthorized`/`forbidden`/`not_found`/`method_not_allowed`/`conflict`/`payload_too_large`/`validation_error`/`rate_limited`/`internal_error`/`bad_gateway`/`unavailable`）
+- **`request_id`**：追踪码，与 `X-Request-Id` 响应头一致——从错误定位到 trace 日志只需一个 ID
+
+```bash
+curl -s http://127.0.0.1:8000/nonexistent
+# {"detail":"Not Found","code":"not_found","request_id":"abc123def456"}
+```
+
+前端 `ApiError` 类已预留 `code` 字段读取（`http.ts`），可按 code 分支处理（如 401 + `unauthorized` 自动清令牌）。
+
+## 建议的依据与可信度
+
+报告里的「建议」不是模型自由发挥，链路是：规则先定问题 → 模型只写动作 → 代码回填依据并补验证/止损。
+
+- **小样本闸门**：CTR 需曝光 ≥1000、CVR 需点击 ≥30、CPL 需线索 ≥3、ROI 需消耗 ≥300 才参与异常判定（`config/metrics.yaml` 里用 `min_sample_field` / `min_sample` 逐指标调整，设为 0 即关闭）。
+- **漏斗定位**：每个异常带 `stage`（曝光→点击 / 点击→转化 / 转化→成交），建议先定位环节再给动作；动作点到哪个指标，就只挂该指标的异常依据，宁可用同对象的具体数值，也不拿别的指标顶替。
+- **可验证收尾**：每条建议自动附「验证：跑满 3 天（累计曝光/点击/线索≥N）后看某指标是否回到阈值内；止损：连续 2 天仍越界就暂停或把预算降到一半」。
+- **数据边界**：库里只有效果数据（消耗/曝光/点击/线索/转化/成交），计划配置只有 `ad_plan.budget`；出价、定向、素材画面不在数据内，回答会明说缺哪些维度，不编造。
+- **建议采纳回填**：设置 → 回答反馈 里可给每条建议打标「可执行 / 太空泛 / 不适用」，并登记「已照做 / 没照做」和「变好 / 持平 / 变差」。这些标注直接决定回流：照做后变好的进 few-shot 正例，照做后变差或被标「太空泛」的进负例，页面顶部还会算「建议可执行率」作为质量指标。
 
 ## 账号与权限
 
@@ -569,7 +677,9 @@ tests/
 - 技能自动学习直接写 `app/skills/library`，只适合单进程、可写文件系统；多 worker 或只读镜像部署需关闭 `SKILL_AUTOLEARN`，或把技能目录换成共享存储。
 - 自动生成的技能来自演示提问（当前库内有 2 个），会参与关键词路由；追求可复现评估时可设置 `SKILL_LOAD_AUTO=0` 只加载内置技能。
 - 技能只影响提示词与取数角度，不绕过 SQL 校验；命中不准时可在「技能」页停用，立即对后续请求生效。
-- Docker 编排文件已包含 MySQL、agent、frontend，但当前开发机没有 Docker，未做容器实跑验证；首次启动 embedding 模型需联网下载，离线场景可加 `--no-embed` 或挂载模型缓存。
+- Docker 编排文件已包含 MySQL、agent、frontend、Prometheus、Grafana、模拟数据源，但当前开发机没有 Docker，未做容器实跑验证；首次启动 embedding 模型需联网下载，离线场景可加 `--no-embed` 或挂载模型缓存。
+- Playwright E2E 的 `webServer` 会自起 `AUTH_ENABLED=false` 后端，需先停掉正在运行的开发后端（端口冲突）。
+- Agent 请求耗时 5~15 秒，E2E `workers: 1` 串行执行；CI 全套（含集成+E2E）约 5 分钟。
 
 ## 合规声明
 
@@ -578,6 +688,8 @@ tests/
 ## Roadmap
 
 - 二期：多平台指标口径适配（抖音 / 快手 / 小红书差异化）、指标字典版本化
-- 二期：会话级 Redis 缓存与多 worker 部署、权限体系与操作审计
-- 二期：更多数据源接入（Excel 批量导入、数仓只读视图）与行业基准对比
+- 二期：会话级 Redis 缓存与多 worker 部署
+- 二期：更多数据源接入（数仓只读视图）与行业基准对比
 - 长期：基于历史异常做趋势预测与自动预警，不涉及自动调价/改预算
+
+> ✅ 已完成：权限体系与操作审计（2026-12-16）、Excel 批量导入（数据源同步三通道）、Alembic 迁移、Prometheus 指标、Playwright E2E、依赖安全扫描、CI 真库集成测试
