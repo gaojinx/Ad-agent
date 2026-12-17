@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -12,8 +13,6 @@ from typing import Any, Callable
 import httpx
 
 from app.config import active_model_profile, fallback_model_profile, get_settings
-
-import hashlib
 
 # prompt 内容指纹：{name: blake2b 前 16 位}——trace 日志与评估报告用来判断提示词是否变更
 _PROMPT_HASHES: dict[str, str] = {}

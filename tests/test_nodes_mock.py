@@ -732,7 +732,9 @@ def test_graph_end_to_end_with_mock_db(monkeypatch):
     assert result["intent"] == "in_scope"
     assert result["sql_valid"] is True
     assert len(result["rows"]) == 1
-    assert result["report"].startswith("**回答**")
+    # 回答正文直出（不再套 **回答** 标题），建议栏按需附加
+    assert not result["report"].startswith("**")
+    assert result["report"].startswith("共 1 项")
     assert "核心数据" not in result["report"]
     executed_nodes = [item["node"] for item in result["trace"]]
     assert "validate_sql" in executed_nodes

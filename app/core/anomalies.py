@@ -119,6 +119,46 @@ def _object_label(row: dict[str, Any]) -> str:
     return "整体"
 
 
+# 小样本闸门：样本不足时指标波动是噪声，不给结论（阈值可在 metrics.yaml 覆盖）
+_SAMPLE_RULES: dict[str, tuple[str, float]] = {
+    "ctr": ("impression", 1000),
+    "cpm": ("impression", 1000),
+    "cvr": ("click", 30),
+    "cpl": ("leads", 3),
+    "roi": ("cost", 300),
+}
+
+
+def sample_floor(metric_key: str, metric: dict[str, Any], row: dict[str, Any]) -> tuple[str, float] | None:
+    """返回该指标要求的最小样本（列名, 阈值）；metrics.yaml 可逐指标覆盖。"""
+    default = _SAMPLE_RULES.get(metric_key)
+    field = str(metric.get("min_sample_field") or (default[0] if default else ""))
+    value = to_float(metric.get("min_sample"))
+    if not field:
+        return None
+    if value is None:
+        value = default[1] if default else 0.0
+    return field, value
+
+
+SAMPLE_LABELS = {"impression": "曝光", "click": "点击", "leads": "线索", "cost": "消耗"}
+
+
+def sample_requirement(
+    metric_key: str, metrics: dict[str, dict[str, Any]] | None = None
+) -> tuple[str, float] | None:
+    """该指标的最小样本要求（中文列名, 阈值），用于给建议写“验证前提”。"""
+    metrics = metrics or load_metrics_config()
+    metric = metrics.get(metric_key) or {}
+    rule = sample_floor(metric_key, metric, {})
+    if not rule:
+        return None
+    field, value = rule
+    if value <= 0:
+        return None
+    return SAMPLE_LABELS.get(field, field), value
+
+
 def format_metric_value(metric_key: str, value: float | None, metrics: dict[str, dict] | None = None) -> str:
     if value is None:
         return "-"

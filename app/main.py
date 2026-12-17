@@ -52,7 +52,7 @@ from app.core import notices as notice_store
 from app.core import notifier as notify_channel
 from app.core.attachments import MAX_FILE_BYTES, AttachmentError, parse_upload
 from app.core.data_import import DataImportError
-from app.core.graph import public_response, run_agent, stream_agent, timeout_result
+from app.core.graph import public_response, run_agent, stream_agent
 from app.core.llm import ModelListError, list_available_models, llm_client
 from app.core.ratelimit import rate_limiter
 from app.core.stream_sessions import stream_registry
@@ -1713,11 +1713,6 @@ def chat_stream(
         json.dumps(request.model_dump(mode="json"), sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:16]
 
-    # 单轮硬超时（默认 30 分钟）：到点先由看门狗给出「已完成 / 未完成 / 预计耗时」收尾，
-    # 让客户端立即拿到结果，后台线程随节点边界止损退出
-    timeout_sec = max(0, int(get_settings().reply_timeout_sec or 0))
-    progress: dict[str, Any] = {}
-
     def producer(_session):
         # 节点产出的 thinking / content / tool 事件直接写进会话缓冲，
         # 与图节点的进度事件共用同一个 seq 序列，断线后仍可从 Last-Event-ID 续传
@@ -1739,8 +1734,6 @@ def chat_stream(
                 context_seed=request.context_seed or "",
                 user_id=user_id,
                 thinking_mode=request.thinking_mode,
-                timeout_sec=timeout_sec,
-                progress=progress,
             )
         except ValueError as exc:
             yield {"type": "error", "message": str(exc)}
@@ -1750,27 +1743,11 @@ def chat_stream(
         finally:
             stream_bus.unbind(token)
 
-    def on_timeout(_session) -> dict[str, Any]:
-        result = timeout_result(
-            question=request.question,
-            request_id=stream_id,
-            session_id=request.session_id,
-            started=progress.get("started") or time.perf_counter(),
-            timeout_sec=timeout_sec,
-            snapshot=progress.get("snapshot") or {},
-            current_node=str(progress.get("current_node") or ""),
-            resolved=progress.get("resolved"),
-            user_id=user_id,
-        )
-        return {"type": "done", "response": public_response(result)}
-
     try:
         session = stream_registry.get_or_start(
             stream_id,
             fingerprint,
             producer,
-            timeout_sec=timeout_sec,
-            on_timeout=on_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

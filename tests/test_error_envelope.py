@@ -41,7 +41,6 @@ def test_unauthorized_401_code(client, monkeypatch):
     """auth 开启 + 无 token -> 401 code=unauthorized（前端据此广播登出）。"""
     from types import SimpleNamespace
 
-    from app.main import get_settings
 
     monkeypatch.setattr(
         "app.main.get_settings",
