@@ -60,14 +60,33 @@ class SyncResult:
     imported_rows: int
     replaced_rows: int
     created: bool
+    # 窗口内数据源返回 0 行：水位保持不变，避免一次异常空响应把中间日期永久跳过
+    empty_window: bool = False
+    # 手动指定日期区间补数：只回补目标区间，不改变定时任务的同步水位
+    manual: bool = False
 
     def as_markdown(self) -> str:
         created = "新建" if self.created else "增量更新"
+        if self.empty_window:
+            return (
+                f"## 数据同步完成（窗口内无数据）\n\n"
+                f"- 目标表：`{self.table_name}`（{self.platform}）\n"
+                f"- 窗口：{self.date_start} ~ {self.date_end}\n"
+                f"- 本次数据源未返回任何行，**同步水位保持不变**，下次运行会继续尝试补拉该窗口。\n"
+                f"- 如果连续多次为空，请检查数据源配置、令牌是否有效以及对应账号是否有投放数据。\n"
+            )
+        title = "手动补数完成" if self.manual else "数据同步完成"
+        extra = (
+            "- 本次为指定区间补数，不改变定时任务原有的同步水位。\n"
+            if self.manual
+            else ""
+        )
         return (
-            f"## 数据同步完成\n\n"
+            f"## {title}\n\n"
             f"- 目标表：`{self.table_name}`（{self.platform}，{created}）\n"
             f"- 窗口：{self.date_start} ~ {self.date_end}\n"
             f"- 写入 {self.imported_rows} 行，其中覆盖旧数据 {self.replaced_rows} 行\n"
+            f"{extra}"
         )
 
 
@@ -118,10 +137,10 @@ class MockOceanEngineProvider(DataSourceProvider):
                     return
                 page += 1
 
-    def _fetch_page(
-        self, client: httpx.Client, start: date, end: date, page: int
-    ) -> tuple[list[dict[str, Any]], int]:
-        params = {
+    def _request_params(
+        self, start: date, end: date, page: int
+    ) -> dict[str, Any]:
+        return {
             "start_date": start.isoformat(),
             "end_date": end.isoformat(),
             "dimensions": "stat_time,ad_id",
@@ -130,9 +149,19 @@ class MockOceanEngineProvider(DataSourceProvider):
             "page_size": PAGE_SIZE,
             "access_token": self.token,
         }
+
+    def _headers(self) -> dict[str, str]:
+        return {}
+
+    def _fetch_page(
+        self, client: httpx.Client, start: date, end: date, page: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        params = self._request_params(start, end, page)
         for attempt in range(_MAX_429_RETRIES + 1):
             response = client.get(
-                f"{self.base_url}/open_api/v3.0/report/integrated/get/", params=params
+                f"{self.base_url}/open_api/v3.0/report/integrated/get/",
+                params=params,
+                headers=self._headers(),
             )
             if response.status_code == 429 and attempt < _MAX_429_RETRIES:
                 wait = _retry_after_seconds(response)
@@ -159,16 +188,75 @@ class MockOceanEngineProvider(DataSourceProvider):
 
     @staticmethod
     def _convert_row(item: dict[str, Any]) -> dict[str, Any]:
-        row: dict[str, Any] = {}
+        # 真实 API 的维度/指标常嵌套在 dimensions / metrics 中，模拟契约为扁平结构，两种都兼容
+        flat: dict[str, Any] = {}
         for key, value in item.items():
+            if key in {"dimensions", "metrics"} and isinstance(value, dict):
+                flat.update(value)
+            else:
+                flat[key] = value
+        row: dict[str, Any] = {}
+        for key, value in flat.items():
             mapped = _OCEANENGINE_FIELD_MAP.get(str(key))
             if mapped:
                 row[mapped] = value
+        # 报表接口可能只返回 ad_id，名称/日期放在维度里或需要单独映射的情况兜底
+        if "plan_id" not in row and "ad_id" in flat:
+            row["plan_id"] = flat["ad_id"]
         return row
+
+
+class OceanEngineProvider(MockOceanEngineProvider):
+    """真实巨量引擎 Marketing API 数据源（OAuth 访问令牌 + 广告主 ID）。
+
+    与模拟源共用分页 / 429 退避 / 字段映射逻辑；在
+    「设置 → AI 与数据 → 数据源」页面配置访问令牌与广告主 ID 后即可使用，
+    任务同步选择数据源「oceanengine」。
+    """
+
+    name = "oceanengine"
+    platform_label = "巨量引擎"
+
+    def __init__(self, base_url: str = "", token: str = "", advertiser_id: str = "", timeout: int = 0):
+        settings = get_settings()
+        self.base_url = (base_url or settings.oceanengine_base_url).rstrip("/")
+        self.token = token or settings.oceanengine_access_token
+        self.advertiser_id = str(advertiser_id or settings.oceanengine_advertiser_id).strip()
+        self.timeout = timeout or int(settings.oceanengine_timeout_sec or 30)
+        if not self.token:
+            raise DataSourceError(
+                "未配置巨量引擎访问令牌，请到「设置 → AI 与数据 → 数据源」页面填写")
+
+        if not self.advertiser_id:
+            raise DataSourceError(
+                "未配置巨量引擎广告主 ID，请到「设置 → AI 与数据 → 数据源」页面填写")
+
+
+    def _request_params(self, start: date, end: date, page: int) -> dict[str, Any]:
+        params = super()._request_params(start, end, page)
+        params.pop("access_token", None)
+        params["advertiser_id"] = self.advertiser_id
+        return params
+
+    def _headers(self) -> dict[str, str]:
+        return {"Access-Token": self.token}
+
+    def _fetch_page(
+        self, client: httpx.Client, start: date, end: date, page: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        try:
+            return super()._fetch_page(client, start, end, page)
+        except DataSourceError as exc:
+            if "401" in str(exc) or "403" in str(exc):
+                raise DataSourceError(
+                    "巨量引擎令牌无效或已过期，请到「设置 → AI 与数据 → 数据源」页面更新访问令牌"
+                ) from exc
+            raise
 
 
 PROVIDERS: dict[str, type[DataSourceProvider]] = {
     MockOceanEngineProvider.name: MockOceanEngineProvider,
+    OceanEngineProvider.name: OceanEngineProvider,
 }
 
 
@@ -200,6 +288,22 @@ def _sync_window(
     return start, yesterday
 
 
+def _manual_window(date_start: str, date_end: str) -> tuple[date, date]:
+    """校验手动补数区间：格式合法、起止不倒挂、跨度不超过 90 天、不晚于今天。"""
+    try:
+        start = date.fromisoformat(str(date_start)[:10])
+        end = date.fromisoformat(str(date_end)[:10])
+    except ValueError as exc:
+        raise DataSourceError("补数日期格式应为 YYYY-MM-DD") from exc
+    if start > end:
+        raise DataSourceError("补数开始日期不能晚于结束日期")
+    if end > date.today():
+        raise DataSourceError("补数结束日期不能晚于今天")
+    if (end - start).days > 90:
+        raise DataSourceError("单次补数范围不能超过 90 天，请分段补数")
+    return start, end
+
+
 def run_sync(
     source: str,
     table_name: str,
@@ -207,26 +311,37 @@ def run_sync(
     lookback_days: int = 7,
     last_synced: str | None = None,
     engine=None,
+    date_start: str | None = None,
+    date_end: str | None = None,
 ) -> tuple[SyncResult, str]:
     """拉取一个窗口并幂等写回；返回 (结果, 新水位日期字符串)。
 
+    普通模式按水位窗口拉取；传入 date_start/date_end 时为手动补数，只回补指定区间。
     写回复用 data_import 的"平台+日期先删后插"合并：同窗口重跑行数不变。
+    窗口内 0 行不会推进水位（SyncResult.empty_window=True），由调度器保留原水位。
     """
     provider = get_provider(source)
-    start, end = _sync_window(last_synced, lookback_days)
+    manual = bool(date_start and date_end)
+    if date_start or date_end:
+        if not (date_start and date_end):
+            raise DataSourceError("补数需要同时指定开始日期和结束日期")
+        start, end = _manual_window(date_start, date_end)
+    else:
+        start, end = _sync_window(last_synced, lookback_days)
 
     batches = list(provider.fetch_window(start, end))
     total_rows = sum(len(batch) for batch in batches)
     if not batches or total_rows == 0:
-        # 空窗口也算成功：只推进水位
         result = SyncResult(
-            table_name=table_name,
+            table_name=table_name or f"{provider.name}_{end.isoformat()}",
             platform=provider.platform_label,
             date_start=start.isoformat(),
             date_end=end.isoformat(),
             imported_rows=0,
             replaced_rows=0,
             created=False,
+            empty_window=True,
+            manual=manual,
         )
         return result, end.isoformat()
 
@@ -253,5 +368,6 @@ def run_sync(
         imported_rows=int(outcome.get("imported_rows", outcome.get("row_count", 0)) or 0),
         replaced_rows=int(outcome.get("replaced_rows", 0) or 0),
         created=bool(outcome.get("created")),
+        manual=manual,
     )
     return result, end.isoformat()

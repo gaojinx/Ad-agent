@@ -15,22 +15,17 @@ import {
 } from '@/api'
 import type { SkillItem, TrashedSkill } from '@/api/types'
 import { useChatStore } from '@/stores/chat'
+import { usePreferencesStore } from '@/stores/preferences'
 
-/** 已知自动技能名单：新出现的推送到通知中心；首次访问只记录不打扰 */
-const KNOWN_AUTO_SKILLS_KEY = 'ad-agent:known-auto-skills'
-
+/** 已知自动技能名单：新出现的推送到通知中心；首次访问只记录不打扰（随账号入库） */
 function notifyAutoLearned(items: SkillItem[]): void {
   const autoItems = items.filter((item) => item.auto)
   if (!autoItems.length) return
-  let known: string[] | null = null
-  try {
-    const raw = window.localStorage.getItem(KNOWN_AUTO_SKILLS_KEY)
-    known = raw ? (JSON.parse(raw) as string[]) : null
-  } catch {
-    known = null
-  }
+  const preferences = usePreferencesStore()
+  const stored = preferences.prefs.known_auto_skills
+  const known = Array.isArray(stored) ? stored : null
   if (known) {
-    const fresh = autoItems.filter((item) => !known!.includes(item.name))
+    const fresh = autoItems.filter((item) => !known.includes(item.name))
     if (fresh.length) {
       const chatStore = useChatStore()
       for (const skill of fresh.slice(0, 3)) {
@@ -42,13 +37,9 @@ function notifyAutoLearned(items: SkillItem[]): void {
       }
     }
   }
-  try {
-    window.localStorage.setItem(
-      KNOWN_AUTO_SKILLS_KEY,
-      JSON.stringify(autoItems.map((item) => item.name)),
-    )
-  } catch {
-    /* localStorage 不可用时忽略 */
+  const next = autoItems.map((item) => item.name).slice(0, 200)
+  if (!known || JSON.stringify(next) !== JSON.stringify(known)) {
+    preferences.set({ known_auto_skills: next })
   }
 }
 
@@ -59,6 +50,7 @@ export const useSkillsStore = defineStore('skills', () => {
   const reloading = ref(false)
   const savingName = ref('')
   const loaded = ref(false)
+  const loadError = ref('')
   const trash = ref<TrashedSkill[]>([])
   const trashLoading = ref(false)
   const trashLoaded = ref(false)
@@ -70,13 +62,16 @@ export const useSkillsStore = defineStore('skills', () => {
   async function load(force = false): Promise<void> {
     if (loaded.value && !force) return
     loading.value = true
+    loadError.value = ''
     try {
       const items = (await getSkills()).items
       skills.value = items
       loaded.value = true
+      loadError.value = ''
       notifyAutoLearned(items)
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : '技能加载失败')
+      const message = error instanceof Error ? error.message : '技能加载失败'
+      loadError.value = message
     } finally {
       loading.value = false
     }
@@ -87,10 +82,14 @@ export const useSkillsStore = defineStore('skills', () => {
     try {
       const items = (await reloadSkills()).items
       skills.value = items
+      loaded.value = true
+      loadError.value = ''
       notifyAutoLearned(items)
       ElMessage.success('技能注册表已重新加载')
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : '重新加载失败')
+      const message = error instanceof Error ? error.message : '重新加载失败'
+      loadError.value = message
+      ElMessage.error(message)
     } finally {
       reloading.value = false
     }
@@ -227,6 +226,7 @@ export const useSkillsStore = defineStore('skills', () => {
     reloading,
     savingName,
     loaded,
+    loadError,
     trash,
     trashLoading,
     trashBusy,

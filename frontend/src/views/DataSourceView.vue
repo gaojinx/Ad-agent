@@ -1,30 +1,43 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
 
-import { Connection, Delete, EditPen, Plus, Upload, View } from '@element-plus/icons-vue'
+import { CircleCheck, Connection, Delete, EditPen, Plus, Refresh, Upload, View, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+
 import {
+  checkDataQuality,
+  cleanupAttachmentTables,
+  createTask,
   deleteImportedTable,
+  generateDemoData,
+  getDataQuality,
   getImportedTables,
   getMcpServers,
   getSettings,
+  getTasks,
   importData,
   previewImportedTable,
+  setTaskMode,
   testDbConnection,
   testMcpServer,
   updateMcpServers,
   updateSettings,
+  updateTask,
 } from '@/api'
 import { ApiError, setSettingsToken } from '@/api/http'
+import { useAuthStore } from '@/stores/auth'
 import type {
+  DataQualityResponse,
   DbTestResult,
+  DemoDataResult,
   ImportPreview,
   ImportResult,
   ImportedTableItem,
   McpServerProfile,
   McpTestResult,
+  ScheduledTask,
   SettingsResponse,
   SettingsUpdate,
 } from '@/api/types'
@@ -41,7 +54,12 @@ const form = reactive({
   mysql_host: '',
   mysql_port: 3306,
   mysql_db: '',
+  oceanengine_base_url: 'https://ad.oceanengine.com',
+  oceanengine_access_token: '',
+  oceanengine_advertiser_id: '',
+  oceanengine_timeout_sec: 30,
 })
+const oeTokenClear = ref(false)
 
 const baseline = ref('')
 
@@ -53,6 +71,12 @@ const dirty = computed(
   () => !!settings.value && baseline.value !== '' && formSnapshot() !== baseline.value,
 )
 
+useUnsavedGuard({
+  scope: 'datasource',
+  label: '数据源配置',
+  isDirty: () => dirty.value,
+})
+
 function applySettings(data: SettingsResponse): void {
   settings.value = data
   form.sql_timeout_sec = data.sql_timeout_sec
@@ -60,6 +84,11 @@ function applySettings(data: SettingsResponse): void {
   form.mysql_host = data.mysql_host
   form.mysql_port = data.mysql_port
   form.mysql_db = data.mysql_db
+  form.oceanengine_base_url = data.oceanengine_base_url || 'https://ad.oceanengine.com'
+  form.oceanengine_access_token = ''
+  form.oceanengine_advertiser_id = data.oceanengine_advertiser_id || ''
+  form.oceanengine_timeout_sec = data.oceanengine_timeout_sec || 30
+  oeTokenClear.value = false
   baseline.value = formSnapshot()
 }
 
@@ -79,12 +108,13 @@ async function load(): Promise<void> {
   }
 }
 
-/** 后端开启 SETTINGS_TOKEN 鉴权且令牌无效时，弹窗收集令牌并允许重试一次。 */
+/** 单机模式开启 SETTINGS_TOKEN 鉴权且令牌无效时，弹窗收集令牌并允许重试一次；账号模式 401 交给登录失效流程。 */
 async function handleAuthError(error: unknown): Promise<boolean> {
   if (!(error instanceof ApiError) || error.status !== 401) return false
+  if (useAuthStore().authEnabled) return false
   try {
     const { value } = await ElMessageBox.prompt(
-      '后端已开启设置访问鉴权（SETTINGS_TOKEN），请输入访问令牌后重试。',
+      '后端已开启设置访问鉴权（SETTINGS_TOKEN），请输入访问令牌后重试。令牌仅保存在当前标签页。',
       '需要访问令牌',
       {
         confirmButtonText: '确认',
@@ -109,6 +139,11 @@ function validateForm(): string | null {
   if (!form.mysql_host.trim()) return '数据库主机不能为空'
   if (form.mysql_port < 1 || form.mysql_port > 65535) return '数据库端口需在 1~65535 之间'
   if (!form.mysql_db.trim()) return '数据库名不能为空'
+  const oeBase = form.oceanengine_base_url.trim()
+  if (oeBase && !/^https?:\/\//i.test(oeBase)) return '巨量引擎 API 地址需以 http:// 或 https:// 开头'
+  if (form.oceanengine_timeout_sec < 5 || form.oceanengine_timeout_sec > 120) {
+    return '巨量引擎请求超时需在 5~120 秒之间'
+  }
   return null
 }
 
@@ -128,7 +163,13 @@ async function save(silent = false): Promise<boolean> {
     mysql_host: form.mysql_host.trim(),
     mysql_port: form.mysql_port,
     mysql_db: form.mysql_db.trim(),
+    oceanengine_base_url: form.oceanengine_base_url.trim() || 'https://ad.oceanengine.com',
+    oceanengine_advertiser_id: form.oceanengine_advertiser_id.trim(),
+    oceanengine_timeout_sec: form.oceanengine_timeout_sec,
   }
+  const oeToken = form.oceanengine_access_token.trim()
+  if (oeTokenClear.value) payload.oceanengine_access_token = '-'
+  else if (oeToken) payload.oceanengine_access_token = oeToken
 
   saving.value = true
   try {
@@ -197,25 +238,162 @@ onBeforeUnmount(() => {
   dbToast = null
 })
 
-onBeforeRouteLeave(async () => {
-  if (!dirty.value) return true
-  try {
-    await ElMessageBox.confirm(
-      '当前有未保存的数据源配置，离开后修改会丢失。确定离开吗？',
-      '有未保存的修改',
-      { confirmButtonText: '离开', cancelButtonText: '继续编辑', type: 'warning' },
-    )
-    return true
-  } catch {
-    return false
-  }
+/* ---------- 数据健康（新鲜度 / 空表 / 行数突变） ---------- */
+
+const dataHealth = ref<DataQualityResponse | null>(null)
+const dataHealthLoading = ref(false)
+const dataHealthChecking = ref(false)
+const dataHealthError = ref('')
+let dataHealthSeq = 0
+
+const dataHealthTone = computed(() => {
+  if (!dataHealth.value) return 'idle'
+  return dataHealth.value.issues.length ? 'warn' : 'ok'
 })
+const dataHealthBadgeText = computed(() => {
+  if (!dataHealth.value) return ''
+  const count = dataHealth.value.issues.length
+  return count ? `${count} 项待关注` : '运行正常'
+})
+
+function healthTimeText(value?: string): string {
+  return value ? value.replace('T', ' ').slice(0, 16) : '—'
+}
+
+async function loadDataHealth(): Promise<void> {
+  const seq = ++dataHealthSeq
+  dataHealthLoading.value = true
+  dataHealthError.value = ''
+  try {
+    const result = await getDataQuality()
+    if (seq !== dataHealthSeq) return
+    dataHealth.value = result
+    if (result.error) dataHealthError.value = result.error
+  } catch (error) {
+    if (seq !== dataHealthSeq) return
+    dataHealthError.value = error instanceof Error ? error.message : '数据质量状态加载失败'
+  } finally {
+    if (seq === dataHealthSeq) dataHealthLoading.value = false
+  }
+}
+
+async function runDataHealthCheck(): Promise<void> {
+  if (dataHealthChecking.value) return
+  dataHealthChecking.value = true
+  dataHealthError.value = ''
+  try {
+    const result = await checkDataQuality()
+    // 使更早发出的读取请求失效，避免旧结果覆盖刚检查出的结果
+    dataHealthSeq += 1
+    dataHealthLoading.value = false
+    dataHealth.value = result
+    if (result.error) {
+      dataHealthError.value = result.error
+      ElMessage.error(`数据质量检查失败：${result.error}`)
+    } else if (result.issues.length) {
+      ElMessage.warning(`检查完成：发现 ${result.issues.length} 项数据质量问题`)
+    } else {
+      ElMessage.success('检查完成：未发现数据质量问题')
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '数据质量检查失败'
+    dataHealthError.value = message
+    ElMessage.error(message)
+  } finally {
+    dataHealthChecking.value = false
+  }
+}
 
 onMounted(() => {
   void load()
   void loadMcp()
   void loadImported()
+  void loadDemoTask()
+  void loadDataHealth()
 })
+
+/* ---------- 模拟数据（生成 + 每日定时） ---------- */
+
+const DEMO_TASK_NAME = '每日生成模拟数据'
+const DEMO_TASK_TIME = '05:00'
+const demoGenerating = ref(false)
+const demoResult = ref<DemoDataResult | null>(null)
+const demoTask = ref<ScheduledTask | null>(null)
+const demoSwitching = ref(false)
+const demoAuto = computed(() => !!demoTask.value?.enabled)
+
+async function loadDemoTask(): Promise<void> {
+  try {
+    const items = (await getTasks()).items
+    demoTask.value = items.find((item) => item.execution_mode === 'demo') ?? null
+  } catch {
+    /* 任务接口不可用时只影响开关态展示 */
+  }
+}
+
+async function runDemoGenerate(): Promise<void> {
+  demoGenerating.value = true
+  try {
+    demoResult.value = await generateDemoData()
+    ElMessage.success(
+      `已生成 ${demoResult.value.stats} 行模拟数据（${demoResult.value.date_start} ~ ${demoResult.value.date_end}）`,
+    )
+    void loadDataHealth()
+  } catch (error) {
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '生成失败')
+    }
+  } finally {
+    demoGenerating.value = false
+  }
+}
+
+async function toggleDemoAuto(value: boolean | string | number): Promise<void> {
+  demoSwitching.value = true
+  try {
+    if (value) {
+      let task = demoTask.value
+      if (!task) {
+        task = await createTask({
+          name: DEMO_TASK_NAME,
+          question: '生成模拟数据',
+          frequency: 'daily',
+          time: DEMO_TASK_TIME,
+          enabled: true,
+        })
+        await setTaskMode(task.id, 'demo')
+      } else {
+        task = await updateTask(task.id, {
+          name: task.name || DEMO_TASK_NAME,
+          question: task.question || '生成模拟数据',
+          frequency: (task.frequency || 'daily') as 'daily' | 'weekdays' | 'weekly',
+          time: task.time || DEMO_TASK_TIME,
+          enabled: true,
+        })
+      }
+      demoTask.value = task
+      ElMessage.success(`已开启：每天 ${demoTask.value.time || DEMO_TASK_TIME} 自动生成`)
+    } else if (demoTask.value) {
+      const task = demoTask.value
+      await updateTask(task.id, {
+        name: task.name || DEMO_TASK_NAME,
+        question: task.question || '生成模拟数据',
+        frequency: (task.frequency || 'daily') as 'daily' | 'weekdays' | 'weekly',
+        time: task.time || DEMO_TASK_TIME,
+        enabled: false,
+      })
+      demoTask.value = { ...task, enabled: false }
+      ElMessage.success('已关闭每日自动生成')
+    }
+  } catch (error) {
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '定时配置失败')
+    }
+    await loadDemoTask()
+  } finally {
+    demoSwitching.value = false
+  }
+}
 
 /* ---------- 真实数据导入 ---------- */
 
@@ -232,12 +410,46 @@ const IMPORT_PLATFORMS = [
   '知乎',
   '微博',
 ]
+/** 文件名里常见的平台标识，用于选择文件时自动补平台。 */
+const PLATFORM_FILE_HINTS: { pattern: RegExp; platform: string }[] = [
+  { pattern: /千川|qianchuan/i, platform: '巨量千川' },
+  { pattern: /巨量|oceanengine|oe[_-]|ad\.oceanengine/i, platform: '巨量引擎' },
+  { pattern: /douyin|抖音/i, platform: '抖音' },
+  { pattern: /快手|kuaishou|ks[_-]/i, platform: '快手' },
+  { pattern: /小红书|xiaohongshu|xhs|redbook/i, platform: '小红书' },
+  { pattern: /腾讯|tencent|gdt|广点通/i, platform: '腾讯广告' },
+  { pattern: /百度|baidu/i, platform: '百度营销' },
+  { pattern: /哔哩|bilibili|b站/i, platform: '哔哩哔哩' },
+  { pattern: /知乎|zhihu/i, platform: '知乎' },
+  { pattern: /微博|weibo/i, platform: '微博' },
+]
+
+function guessPlatformFromFileName(name: string): string {
+  return PLATFORM_FILE_HINTS.find((item) => item.pattern.test(name))?.platform || ''
+}
+
+/** 平台没填时按文件名猜一次，猜不到就让用户在按钮里手选 */
+function onBeforeImport(file: File): boolean {
+  if (importPlatform.value.trim()) return true
+  const guessed = guessPlatformFromFileName(file.name)
+  if (guessed) {
+    importPlatform.value = guessed
+    importResult.value = null
+    ElMessage.info(`已按文件名识别平台：${guessed}`)
+  }
+  return true
+}
+
 const importing = ref(false)
 const importDisplayName = ref('')
 const importPlatform = ref('')
 const importTarget = ref('')
 const importResult = ref<ImportResult | null>(null)
 const importedTables = ref<ImportedTableItem[]>([])
+const cleaningAttachments = ref(false)
+const attachmentTableCount = computed(
+  () => importedTables.value.filter((item) => item.is_attachment).length,
+)
 
 const selectedImportTarget = computed(() =>
   importedTables.value.find((item) => item.table_name === importTarget.value),
@@ -250,7 +462,6 @@ const autoMatchedTable = computed(() =>
     (item) => item.platform && item.platform === importPlatform.value.trim(),
   ),
 )
-const importReady = computed(() => Boolean(effectiveImportPlatform.value))
 
 function onImportTargetChange(): void {
   importResult.value = null
@@ -298,7 +509,7 @@ async function runImport(options: { file: File }): Promise<void> {
     importResult.value = result
     // 导入后下一条对话自动带入这张表，避免“数据源导入的”仍被旧表/核心表抢走
     try {
-      localStorage.setItem(
+      sessionStorage.setItem(
         'ad-agent:pending-imported-table',
         JSON.stringify({
           table_name: result.table_name,
@@ -318,6 +529,7 @@ async function runImport(options: { file: File }): Promise<void> {
     )
     importDisplayName.value = ''
     await loadImported()
+    void loadDataHealth()
   } catch (error) {
     if (!(await handleAuthError(error))) {
       ElMessage.error(error instanceof Error ? error.message : '导入失败，请检查文件格式')
@@ -355,11 +567,42 @@ async function openPreview(item: ImportedTableItem): Promise<void> {
   }
 }
 
-async function removeImported(item: ImportedTableItem): Promise<void> {
+async function cleanupAttachments(): Promise<void> {
+  if (cleaningAttachments.value) return
   try {
     await ElMessageBox.confirm(
-      `删除导入表「${item.display_name || item.table_name}」（${item.row_count} 行）？删除后不可恢复。`,
-      '删除导入表',
+      '仅清理原附件已过期或已被删除的临时表，仍在有效期内的附件表会自动保留。',
+      '清理过期附件表？',
+      { type: 'info', confirmButtonText: '开始清理', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  cleaningAttachments.value = true
+  try {
+    const result = await cleanupAttachmentTables()
+    if (result.count > 0) {
+      ElMessage.success(`已清理 ${result.count} 张过期附件表`)
+    } else {
+      ElMessage.info('当前附件仍在有效期内，没有需要清理的临时表')
+    }
+    await loadImported()
+    void loadDataHealth()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '清理附件临时表失败')
+  } finally {
+    cleaningAttachments.value = false
+  }
+}
+
+async function removeImported(item: ImportedTableItem): Promise<void> {
+  const name = item.display_name || item.table_name
+  try {
+    await ElMessageBox.confirm(
+      item.is_attachment
+        ? `删除附件临时表「${name}」（${item.row_count} 行）？原附件不受影响，删除后表内数据不可恢复。`
+        : `删除导入表「${name}」（${item.row_count} 行）？删除后不可恢复。`,
+      item.is_attachment ? '删除附件临时表' : '删除导入表',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )
   } catch {
@@ -370,6 +613,7 @@ async function removeImported(item: ImportedTableItem): Promise<void> {
     ElMessage.success('已删除')
     if (importResult.value?.table_name === item.table_name) importResult.value = null
     await loadImported()
+    void loadDataHealth()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '删除失败')
   }
@@ -490,6 +734,83 @@ function fillFeishuTemplate(): void {
   mcpArgsText.value = ['-y', '@larksuiteoapi/lark-mcp', 'mcp', '-a', '<App ID>', '-s', '<App Secret>'].join('\n')
   mcpEnvText.value = ''
   ElMessage.info('已填入飞书模板：请到飞书开放平台创建企业应用，替换 <App ID> 与 <App Secret>')
+}
+
+/** 粘贴官方 mcp.json 片段（mcpServers / 单个 server 都支持）自动填表 */
+const mcpJsonText = ref('')
+const mcpJsonOpen = ref(false)
+
+function pickMcpConfig(raw: unknown): { name: string; conf: Record<string, unknown> } | null {
+  if (!raw || typeof raw !== 'object') return null
+  const root = raw as Record<string, unknown>
+  const servers = (root.mcpServers ?? root.servers) as Record<string, unknown> | undefined
+  if (servers && typeof servers === 'object' && !Array.isArray(servers)) {
+    const first = Object.keys(servers)[0]
+    const conf = first ? (servers[first] as Record<string, unknown>) : undefined
+    if (conf && typeof conf === 'object') return { name: first, conf }
+  }
+  if (typeof root.command === 'string' || typeof root.url === 'string') {
+    return { name: '', conf: root }
+  }
+  const firstKey = Object.keys(root)[0]
+  const value = firstKey ? root[firstKey] : undefined
+  if (value && typeof value === 'object') {
+    const conf = value as Record<string, unknown>
+    if (typeof conf.command === 'string' || typeof conf.url === 'string') {
+      return { name: firstKey, conf }
+    }
+  }
+  return null
+}
+
+function applyMcpJson(): void {
+  const raw = mcpJsonText.value.trim()
+  if (!raw) return
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    ElMessage.error('JSON 解析失败，请检查是否多粘贴了注释或逗号')
+    return
+  }
+  const picked = pickMcpConfig(parsed)
+  if (!picked) {
+    ElMessage.error('没找到 command 或 url 字段，这段内容不是 MCP 服务配置')
+    return
+  }
+  const { name, conf } = picked
+  if (name) mcpDraft.name = name
+  const url =
+    typeof conf.url === 'string'
+      ? conf.url
+      : typeof conf.serverUrl === 'string'
+        ? conf.serverUrl
+        : ''
+  const args = Array.isArray(conf.args) ? conf.args.map((item) => String(item)) : []
+  const env =
+    conf.env && typeof conf.env === 'object' ? (conf.env as Record<string, unknown>) : {}
+  const headers =
+    conf.headers && typeof conf.headers === 'object'
+      ? (conf.headers as Record<string, unknown>)
+      : {}
+  if (url) {
+    mcpDraft.transport = 'http'
+    mcpDraft.url = url
+    mcpHeadersText.value = formatKeyValue(
+      Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, String(value)])),
+    )
+  } else {
+    mcpDraft.transport = 'stdio'
+    mcpDraft.command = typeof conf.command === 'string' ? conf.command : ''
+    mcpArgsText.value = args.join('\n')
+    mcpEnvText.value = formatKeyValue(
+      Object.fromEntries(Object.entries(env).map(([key, value]) => [key, String(value)])),
+    )
+  }
+  if (!mcpDraft.name.trim()) mcpDraft.name = 'mcp'
+  mcpJsonOpen.value = false
+  mcpJsonText.value = ''
+  ElMessage.success(`已按 JSON 填好${name ? `「${name}」` : '配置'}，核对后保存即可`)
 }
 
 function validateMcpDraft(): string | null {
@@ -686,7 +1007,13 @@ async function runAllTests(): Promise<void> {
           <p>保存后对新请求生效。</p>
         </div>
         <div class="page-actions">
-          <el-tag v-if="dirty" size="small" type="warning" effect="light">未保存</el-tag>
+          <el-tag
+            size="small"
+            type="warning"
+            effect="light"
+            class="dirty-tag"
+            :class="{ show: dirty }"
+          >未保存</el-tag>
           <el-button
             :loading="loading"
             :disabled="testingDb || batchTesting"
@@ -781,10 +1108,172 @@ async function runAllTests(): Promise<void> {
         </div>
       </el-form>
 
+      <section class="settings-card oceanengine-card">
+        <div class="settings-card-head">
+          <h2>巨量引擎 API</h2>
+          <el-tag
+            size="small"
+            :type="settings?.oceanengine_access_token_configured && settings?.oceanengine_advertiser_id ? 'success' : 'warning'"
+            effect="light"
+          >
+            {{
+              settings?.oceanengine_access_token_configured && settings?.oceanengine_advertiser_id
+                ? '已配置'
+                : '未配置完整'
+            }}
+          </el-tag>
+        </div>
+        <div class="settings-columns">
+          <div>
+            <el-form-item label="API 地址">
+              <el-input
+                v-model="form.oceanengine_base_url"
+                placeholder="https://ad.oceanengine.com"
+                autocomplete="off"
+              />
+            </el-form-item>
+            <el-form-item label="访问令牌（Access-Token）">
+              <el-input
+                v-model="form.oceanengine_access_token"
+                type="password"
+                show-password
+                name="oceanengine-access-token"
+                autocomplete="new-password"
+                :placeholder="
+                  settings?.oceanengine_access_token_configured
+                    ? `已保存：${settings.oceanengine_access_token_masked || '****'}（留空表示不修改）`
+                    : '填写巨量引擎开放平台 Access-Token'
+                "
+              />
+              <div v-if="oeTokenClear" class="field-hint">
+                <span>保存后将清除已保存的访问令牌。</span>
+              </div>
+            </el-form-item>
+            <div v-if="settings?.oceanengine_access_token_configured" class="field-hint">
+              <span>
+                令牌只回显掩码，留空保存不会覆盖。
+                <el-button link type="primary" size="small" @click="oeTokenClear = !oeTokenClear">
+                  {{ oeTokenClear ? '取消清除' : '清除已保存令牌' }}
+                </el-button>
+              </span>
+            </div>
+          </div>
+          <div>
+            <el-form-item label="广告主 ID（advertiser_id）">
+              <el-input
+                v-model="form.oceanengine_advertiser_id"
+                placeholder="巨量引擎广告账户 ID"
+                maxlength="64"
+                autocomplete="off"
+              />
+            </el-form-item>
+            <el-form-item label="请求超时（秒）">
+              <el-input-number
+                v-model="form.oceanengine_timeout_sec"
+                :min="5"
+                :max="120"
+                controls-position="right"
+                class="full-width"
+              />
+            </el-form-item>
+            <div class="field-hint">
+              <span>配置后在「定时任务」新建同步任务，数据源选择「巨量引擎（真实 API）」即可拉取投放数据。</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-card data-health-card">
+        <div class="settings-card-head">
+          <div class="data-health-title">
+            <h2>数据健康</h2>
+            <span
+              v-if="dataHealthBadgeText"
+              class="data-health-badge"
+              :class="dataHealthTone"
+              role="status"
+            >
+              {{ dataHealthBadgeText }}
+            </span>
+          </div>
+          <div class="data-health-actions">
+            <span v-if="dataHealth?.checked_at" class="muted data-health-time">
+              检查于 {{ healthTimeText(dataHealth.checked_at) }}
+            </span>
+            <el-button
+              size="small"
+              :loading="dataHealthLoading"
+              :disabled="dataHealthChecking"
+              @click="loadDataHealth"
+            >
+              <el-icon><Refresh /></el-icon>刷新
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :loading="dataHealthChecking"
+              :disabled="dataHealthLoading && !dataHealth"
+              @click="runDataHealthCheck"
+            >
+              立即检查
+            </el-button>
+          </div>
+        </div>
+
+        <div v-if="dataHealthLoading && !dataHealth" class="data-health-skeleton" aria-label="正在加载数据质量状态">
+          <el-skeleton :rows="2" animated />
+        </div>
+        <div v-else-if="dataHealthError" class="data-health-error" role="alert">
+          <span>{{ dataHealthError }}</span>
+          <el-button size="small" text type="primary" @click="loadDataHealth">重试</el-button>
+        </div>
+        <div v-else-if="!dataHealth" class="data-health-empty">
+          <span class="muted">尚未获取数据质量状态</span>
+          <el-button size="small" @click="loadDataHealth">刷新</el-button>
+        </div>
+        <template v-else>
+          <div v-if="!dataHealth.issues.length" class="data-health-ok">
+            <el-icon :size="16"><CircleCheck /></el-icon>
+            <span>当前未发现新鲜度、空表或行数突变问题；系统每天会自动检查一次并通知管理员。</span>
+          </div>
+          <div v-else class="data-health-issues">
+            <article
+              v-for="(issue, index) in dataHealth.issues"
+              :key="`${issue.code}-${issue.table}-${index}`"
+              class="data-health-issue"
+            >
+              <el-icon class="data-health-issue-icon" :size="16" aria-hidden="true">
+                <WarningFilled />
+              </el-icon>
+              <div class="data-health-issue-body">
+                <div class="data-health-issue-head">
+                  <strong class="data-health-issue-title">{{ issue.title }}</strong>
+                  <code v-if="issue.table" class="data-health-issue-table">{{ issue.table }}</code>
+                </div>
+                <p>{{ issue.detail }}</p>
+              </div>
+            </article>
+          </div>
+        </template>
+      </section>
+
       <section class="settings-card import-card">
         <div class="settings-card-head">
           <h2>导入真实数据</h2>
-          <span class="muted">同一平台每天导入一次，自动按日期合并到一张表</span>
+          <div class="import-head-actions">
+            <span class="muted">同一平台每天导入一次，自动按日期合并到一张表</span>
+            <el-button
+              v-if="attachmentTableCount"
+              size="small"
+              plain
+              :loading="cleaningAttachments"
+              title="仅清理原附件已过期或已删除的临时表，保留仍在有效期内的附件表"
+              @click="cleanupAttachments"
+            >
+              <el-icon><Delete /></el-icon>清理过期附件表
+            </el-button>
+          </div>
         </div>
 
         <div class="import-controls">
@@ -837,11 +1326,12 @@ async function runAllTests(): Promise<void> {
             :accept="IMPORT_ACCEPT"
             :show-file-list="false"
             :http-request="runImport"
-            :disabled="importing || !importReady"
+            :before-upload="onBeforeImport"
+            :disabled="importing"
             class="import-uploader"
           >
-            <el-button type="primary" plain :icon="Upload" :loading="importing" :disabled="!importReady">
-              {{ importing ? '导入中…' : '选择文件导入' }}
+            <el-button type="primary" plain :loading="importing">
+              <el-icon><Upload /></el-icon>{{ importing ? '导入中…' : '选择文件导入' }}
             </el-button>
           </el-upload>
         </div>
@@ -898,14 +1388,22 @@ async function runAllTests(): Promise<void> {
                 <el-tag v-if="item.platform" size="small" effect="plain" round>
                   {{ item.platform }}
                 </el-tag>
+                <el-tooltip
+                  v-if="item.is_attachment"
+                  content="由对话附件转出的临时表，原附件过期或删除后会自动清理"
+                  placement="top"
+                  :show-after="0"
+                >
+                  <el-tag size="small" type="warning" effect="plain" round>附件临时表</el-tag>
+                </el-tooltip>
               </div>
               <span class="muted">
                 {{ item.table_name }} · {{ item.row_count }} 行 ·
-                {{ item.source_file || '手工导入' }}
+                {{ item.is_attachment ? '随原附件过期自动清理' : item.source_file || '手工导入' }}
               </span>
             </div>
             <div class="import-row-actions">
-              <el-button size="small" @click="prepareImport(item)">追加数据</el-button>
+              <el-button v-if="!item.is_attachment" size="small" @click="prepareImport(item)">追加数据</el-button>
               <el-button
                 size="small"
                 :icon="View"
@@ -915,7 +1413,15 @@ async function runAllTests(): Promise<void> {
               >
                 预览
               </el-button>
-              <el-button size="small" :icon="Delete" type="danger" plain @click="removeImported(item)" />
+              <el-button
+                size="small"
+                :icon="Delete"
+                type="danger"
+                plain
+                :title="`删除 ${item.display_name || item.table_name}`"
+                :aria-label="`删除 ${item.display_name || item.table_name}`"
+                @click="removeImported(item)"
+              />
             </div>
           </div>
         </div>
@@ -951,6 +1457,45 @@ async function runAllTests(): Promise<void> {
           </p>
         </div>
       </el-dialog>
+
+      <section class="settings-card demo-card">
+        <div class="settings-card-head">
+          <h2>模拟数据</h2>
+          <span class="muted">一键重建 90 天演示数据（固定种子可复现，埋 5 类可验证异常）</span>
+        </div>
+        <div class="demo-controls">
+          <el-button type="primary" plain :loading="demoGenerating" @click="runDemoGenerate">
+            {{ demoGenerating ? '生成中…' : '立即生成' }}
+          </el-button>
+          <div class="demo-auto">
+            <el-switch
+              :model-value="demoAuto"
+              :loading="demoSwitching"
+              @change="toggleDemoAuto"
+            />
+            <span class="muted">每天 {{ demoTask?.time || '05:00' }} 自动生成</span>
+          </div>
+        </div>
+        <div v-if="demoTask" class="field-hint demo-task-note">
+          <span>
+            定时任务「{{ demoTask.name }}」{{ demoTask.enabled ? '已启用' : '已停用' }}
+            <template v-if="demoTask.enabled && demoTask.next_run_at">
+              ，下次运行 {{ demoTask.next_run_at.replace('T', ' ') }}
+            </template>
+            <template v-if="demoTask.last_run_at">
+              ，上次 {{ demoTask.last_run_at.replace('T', ' ') }}（{{ demoTask.last_status === 'success' ? '成功' : demoTask.last_status || '—' }}）
+            </template>
+            ，可在「定时任务」页管理
+          </span>
+        </div>
+        <div v-if="demoResult" class="callout demo-result">
+          <strong>
+            已生成：{{ demoResult.plans }} 计划 / {{ demoResult.creatives }} 创意 /
+            {{ demoResult.stats }} 行日统计（{{ demoResult.date_start }} ~ {{ demoResult.date_end }}）
+          </strong>
+          <p class="muted">已埋异常：{{ demoResult.anomalies }}；仅重建核心表，导入的 imp_* 表不受影响</p>
+        </div>
+      </section>
 
       <section class="settings-card mcp-card">
         <div class="settings-card-head">
@@ -1005,10 +1550,9 @@ async function runAllTests(): Promise<void> {
                 size="small"
                 :loading="mcpTestingName === server.name"
                 :disabled="batchTesting"
-                :icon="Connection"
                 @click="runMcpTest(index)"
               >
-                测试
+                <el-icon><Connection /></el-icon>测试
               </el-button>
               <el-button size="small" :disabled="batchTesting" @click="toggleMcp(index)">
                 {{ server.enabled ? '停用' : '启用' }}
@@ -1063,7 +1607,19 @@ async function runAllTests(): Promise<void> {
           <div class="mcp-templates">
             <span class="muted">快速模板：</span>
             <el-button size="small" @click="fillFeishuTemplate">飞书（官方 lark-mcp）</el-button>
-            <el-button size="small" @click="openAddMcp">通用</el-button>
+            <el-button size="small" @click="mcpJsonOpen = !mcpJsonOpen">粘贴 mcp.json</el-button>
+          </div>
+          <div v-if="mcpJsonOpen" class="mcp-json-import">
+            <el-input
+              v-model="mcpJsonText"
+              type="textarea"
+              :rows="5"
+              placeholder='{"mcpServers":{"feishu":{"command":"npx","args":["-y","@larksuiteoapi/lark-mcp"],"env":{"APP_ID":"..."}}}}'
+            />
+            <div class="mcp-json-actions">
+              <el-button size="small" type="primary" @click="applyMcpJson">解析填充</el-button>
+              <el-button size="small" @click="mcpJsonOpen = false">取消</el-button>
+            </div>
           </div>
         </el-form-item>
         <div class="form-grid">

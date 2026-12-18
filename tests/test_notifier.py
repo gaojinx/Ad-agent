@@ -8,8 +8,9 @@ from app.core import notices, notifier
 
 
 class _Settings:
-    def __init__(self, url: str = "") -> None:
+    def __init__(self, url: str = "", enabled: bool = True) -> None:
         self.notify_webhook_url = url
+        self.notify_webhook_enabled = enabled
 
 
 class _ImmediateThread:
@@ -85,6 +86,22 @@ def test_format_notice_has_kind_label_and_detail():
 def test_push_notice_skips_without_url(monkeypatch):
     monkeypatch.setattr(notifier, "get_settings", lambda: _Settings(""))
     assert notifier.push_notice("error", "标题", "细节") is False
+
+
+def test_push_notice_skips_when_disabled(monkeypatch):
+    url = "https://example.com/hook"
+    sent: list[tuple] = []
+    monkeypatch.setattr(notifier, "get_settings", lambda: _Settings(url, enabled=False))
+    monkeypatch.setattr(notifier, "_send_quiet", lambda target, payload: sent.append((target, payload)))
+    assert notifier.push_notice("error", "标题", "细节", "u1", "disabled-1") is False
+    assert sent == []
+
+
+def test_test_push_still_works_when_auto_push_disabled(monkeypatch):
+    monkeypatch.setattr(notifier, "get_settings", lambda: _Settings("https://example.com/hook", enabled=False))
+    monkeypatch.setattr(notifier, "send", lambda url, payload, timeout=8: (True, "ok"))
+    result = notifier.test_push()
+    assert result["ok"] is True
 
 
 def test_push_notice_sends_generic_payload(monkeypatch):

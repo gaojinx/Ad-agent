@@ -6,45 +6,40 @@ import {
   getAuthConfig,
   getCaptcha as apiGetCaptcha,
   getMe,
+  getMyCredits,
   login as apiLogin,
   logout as apiLogout,
   promoteSession,
+  register as apiRegister,
 } from '@/api/auth'
 import {
   AUTH_EXPIRED_EVENT,
   getAuthToken,
+  setAccountAuthEnabled,
   setAccountSession,
   setAuthToken,
 } from '@/api/http'
-import type { AuthUser, CaptchaResponse, LoginPayload } from '@/api/types'
-
-function readStoredUser(): AuthUser | null {
-  try {
-    const raw = window.localStorage.getItem('ad-agent:auth-user')
-    if (!raw) return null
-    return JSON.parse(raw) as AuthUser
-  } catch {
-    return null
-  }
-}
-
-function writeStoredUser(user: AuthUser | null): void {
-  try {
-    if (user) window.localStorage.setItem('ad-agent:auth-user', JSON.stringify(user))
-    else window.localStorage.removeItem('ad-agent:auth-user')
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
-}
+import type {
+  AuthUser,
+  CaptchaResponse,
+  CreditUsage,
+  LoginPayload,
+  RegisterPayload,
+} from '@/api/types'
+import { ROLE_LABELS, notifyCreditsUpdated } from '@/utils/credits'
+import { markOnboardingPending } from '@/utils/onboarding'
+import { usePreferencesStore } from '@/stores/preferences'
 
 /**
- * 清掉本机与该账号绑定的对话缓存。
+ * 清掉旧版本留在本机的账号缓存与用户级数据。
  *
- * 换账号后如果沿用同一份本地缓存，会把上一个账号的对话标题、消息带进新会话列表，
- * 属于跨账号串数据。服务端 chat_session / chat_turn 才是权威来源，登录后会重新同步，
- * 因此这里直接清空即可，不会真正丢数据。
+ * 账号资料改为只放内存，页面加载一律通过 HttpOnly Cookie 向 /auth/me 取；
+ * 会话/回收站/通知以数据库为准，首次进入后从服务端拉取，不再依赖本地缓存。
+ * 换账号时同时清空偏好 store，防止上一个账号的界面状态串到新账号。
  */
-const USER_SCOPED_KEYS = [
+const LEGACY_USER_SCOPED_KEYS = [
+  'ad-agent:auth-user',
+  'ad-agent:auth-token',
   'ad-agent:conversations',
   'ad-agent:trash-conversations',
   'ad-agent:active-conversation',
@@ -53,14 +48,28 @@ const USER_SCOPED_KEYS = [
   'ad-agent:deleted-sessions',
   'ad-agent:chat-history',
   'ad-agent:session-id',
+  // 偏好类旧键（thinking-mode/sider-collapsed/dashboard-view/known-auto-skills/
+  // notified-task-failures）不在这里清：登录后由偏好 store 迁入数据库并确认成功再删
+  'ad-agent:task-draft',
+  'ad-agent:pending-imported-table',
 ]
 
 function resetLocalUserData(): void {
   try {
-    for (const key of USER_SCOPED_KEYS) window.localStorage.removeItem(key)
+    for (const key of LEGACY_USER_SCOPED_KEYS) window.localStorage.removeItem(key)
+    // 当前标签页的临时会话状态也不能跨账号残留（上次会话 id / 任务草稿 / 待导入表）
+    for (const key of [
+      'ad-agent:active-conversation',
+      'ad-agent:task-draft',
+      'ad-agent:pending-imported-table',
+      'ad-agent:onboarding-pending',
+    ]) {
+      window.sessionStorage.removeItem(key)
+    }
   } catch {
-    /* localStorage 不可用时忽略 */
+    /* 存储不可用时忽略 */
   }
+  usePreferencesStore().reset('__switch__')
 }
 
 /**
@@ -69,30 +78,61 @@ function resetLocalUserData(): void {
  * authEnabled=false 时整套登录逻辑自动跳过，单机模式照旧可用。
  */
 export const useAuthStore = defineStore('auth', () => {
-  const user = ref<AuthUser | null>(readStoredUser())
+  // 账号资料只保存在内存：刷新后通过 HttpOnly Cookie 调 /auth/me 从数据库重新拉取
+  const user = ref<AuthUser | null>(null)
   const token = ref(getAuthToken())
   const sessionActive = ref(false)
+  /** 本次页面生命周期内是否已向服务端核对过当前账号身份（防止 localStorage 残留旧角色） */
+  const sessionValidated = ref(false)
   const authEnabled = ref(false)
   const configLoaded = ref(false)
   const checking = ref(false)
+  // 登录页注册开关与积分口径（来自 /auth/config）
+  const registerEnabled = ref(true)
+  const registerBonusCredits = ref(10)
+  const registerInviteRequired = ref(false)
+  const tokensPerCredit = ref(10_000)
 
   const loggedIn = computed(() => {
     if (!authEnabled.value) return true
     return Boolean(token.value) || sessionActive.value
   })
-  const isAdmin = computed(() => user.value?.role === 'admin')
+  // 管理员及以上：可进入设置、数据管理、团队管理
+  const isAdmin = computed(() => user.value?.role === 'admin' || user.value?.role === 'super_admin')
+  // 超级管理员：用户管理、分配积分与系统配置；AI 不限额度但用量照常记录
+  const isSuperAdmin = computed(() => user.value?.role === 'super_admin')
   const displayName = computed(() => user.value?.username ?? '')
+  const roleLabel = computed(() => (user.value ? ROLE_LABELS[user.value.role] : ''))
+  /** 当前可用积分（超级管理员 / 单机模式不受限） */
+  const credits = computed(() => Number(user.value?.credits ?? 0))
+  const creditsExempt = computed(() => Boolean(user.value?.credits_exempt) || isSuperAdmin.value)
+  /** 是否还有积分可用 AI（本地判断，最终以后端 402 拦截为准） */
+  const hasCredits = computed(() => {
+    if (!authEnabled.value || creditsExempt.value) return true
+    return credits.value > 0
+  })
+
+  function updateStoredUser(patch: Partial<AuthUser>): void {
+    if (!user.value) return
+    user.value = { ...user.value, ...patch }
+  }
 
   async function loadConfig(): Promise<void> {
     try {
       const config = await getAuthConfig()
       authEnabled.value = config.auth_enabled
+      setAccountAuthEnabled(config.auth_enabled)
+      registerEnabled.value = config.register_enabled !== false
+      registerBonusCredits.value = Number(config.register_bonus_credits ?? 10)
+      registerInviteRequired.value = Boolean(config.register_invite_required)
+      tokensPerCredit.value = Number(config.tokens_per_credit ?? 10_000)
       // 后端关掉账号体系时，把本地登录痕迹清掉，避免旧令牌造成 401 抖动
       if (!config.auth_enabled) {
         clearSession()
       }
     } catch {
       authEnabled.value = false
+      setAccountAuthEnabled(false)
     } finally {
       configLoaded.value = true
     }
@@ -102,12 +142,11 @@ export const useAuthStore = defineStore('auth', () => {
     return apiGetCaptcha()
   }
 
-  async function login(payload: LoginPayload): Promise<void> {
-    const result = await apiLogin(payload)
+  /** 登录 / 注册成功后的统一会话落地：优先 Cookie，Cookie 不可用时回退请求头令牌 */
+  async function establishSession(result: { token: string; user: AuthUser }): Promise<void> {
     // 换账号时先清掉上一账号留在本机的会话缓存，避免对话列表串号
     resetLocalUserData()
     user.value = result.user
-    writeStoredUser(result.user)
     // 登录接口已下发 HttpOnly Cookie：先按 Cookie 会话处理，令牌不进本地存储
     token.value = ''
     setAuthToken('')
@@ -116,13 +155,54 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const me = await getMe()
       user.value = me
-      writeStoredUser(me)
+      sessionValidated.value = true
     } catch {
       // Cookie 不可用时回退到请求头令牌，保证仍然能登录
-      sessionActive.value = false
-      setAccountSession(false)
       token.value = result.token
       setAuthToken(result.token)
+      sessionValidated.value = true
+    }
+  }
+
+  async function login(payload: LoginPayload): Promise<void> {
+    const result = await apiLogin(payload)
+    await establishSession(result)
+    // 只在该账号第一次成功登录时安排新手指引，后续登录不再展示
+    if (result.first_login) markOnboardingPending(user.value?.id || result.user.id)
+  }
+
+  /** 自助注册：默认普通用户并赠送注册积分，注册成功即登录 */
+  async function register(payload: RegisterPayload): Promise<AuthUser> {
+    const result = await apiRegister(payload)
+    await establishSession(result)
+    if (result.first_login !== false) markOnboardingPending(user.value?.id || result.user.id)
+    return user.value ?? result.user
+  }
+
+  /** 本轮对话结束后的扣费明细：即时刷新本地余额，不必再请求一次 /auth/me */
+  function applyCreditUsage(usage: CreditUsage | null | undefined): void {
+    if (!usage || usage.exempt) return
+    if (usage.credits === null || usage.credits === undefined) return
+    updateStoredUser({
+      credits: usage.credits,
+      credit_tokens: usage.balance_tokens ?? undefined,
+    })
+    notifyCreditsUpdated({ credits: usage.credits, balance_tokens: usage.balance_tokens ?? undefined })
+  }
+
+  /** 主动刷新积分余额（顶栏弹层打开、分配积分后等） */
+  async function refreshCredits(): Promise<void> {
+    if (!authEnabled.value || !loggedIn.value || !user.value) return
+    try {
+      const data = await getMyCredits()
+      updateStoredUser({
+        credits: data.balance.credits,
+        credit_tokens: data.balance.balance_tokens,
+        credits_exempt: data.balance.exempt,
+        total_used_credits: data.balance.total_used_credits,
+      })
+    } catch {
+      /* 静默失败：保持本地缓存余额 */
     }
   }
 
@@ -146,7 +226,7 @@ export const useAuthStore = defineStore('auth', () => {
       user.value = me
       sessionActive.value = true
       setAccountSession(true)
-      writeStoredUser(me)
+      sessionValidated.value = true
       return true
     } catch {
       clearSession()
@@ -168,10 +248,11 @@ export const useAuthStore = defineStore('auth', () => {
   function clearSession(): void {
     token.value = ''
     sessionActive.value = false
+    sessionValidated.value = false
     user.value = null
     setAuthToken('')
     setAccountSession(false)
-    writeStoredUser(null)
+    usePreferencesStore().reset('__logout__')
   }
 
   // 任意接口返回 401：登录态已失效，同步清理本地状态（路由守卫会跳登录页）
@@ -179,8 +260,8 @@ export const useAuthStore = defineStore('auth', () => {
     window.addEventListener(AUTH_EXPIRED_EVENT, () => {
       token.value = ''
       sessionActive.value = false
+      sessionValidated.value = false
       user.value = null
-      writeStoredUser(null)
     })
   }
 
@@ -188,17 +269,30 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     token,
     sessionActive,
+    sessionValidated,
     authEnabled,
     configLoaded,
     checking,
+    registerEnabled,
+    registerBonusCredits,
+    registerInviteRequired,
+    tokensPerCredit,
     loggedIn,
     isAdmin,
+    isSuperAdmin,
     displayName,
+    roleLabel,
+    credits,
+    creditsExempt,
+    hasCredits,
     loadConfig,
     fetchCaptcha,
     login,
+    register,
     refreshMe,
     logout,
     clearSession,
+    applyCreditUsage,
+    refreshCredits,
   }
 })

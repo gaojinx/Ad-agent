@@ -9,6 +9,8 @@ class AgentState(TypedDict, total=False):
 
     request_id: str
     session_id: str | None
+    # 发起本轮的用户 id（账号体系下为 app_user.id）；积分扣减按它记账
+    user_id: str
     question: str
     # 本轮用户原句；多轮补全只用于提示词，时间/维度/异常解析一律看原句
     original_question: str
@@ -28,6 +30,8 @@ class AgentState(TypedDict, total=False):
     # 用户显式引用的指标 / 数据表：[{type,label,value}]
     user_references: list[dict[str, Any]]
     started_at: float
+    # 本轮回复的硬截止时间戳（秒）；到时未完成由外层超时收口，节点边界据此提前止损
+    deadline: float
     attachment_context: str
     attachment_names: list[str]
     intent: str  # in_scope / out_of_scope / unsafe
@@ -79,6 +83,7 @@ class AgentState(TypedDict, total=False):
     inherited_date_range: list[str]
     truncated: bool  # 结果是否因 LIMIT/fetchmany 截断
     data_warning: str  # 数据新鲜度提醒（滞后或区间超出截止日）
+    data_latest: str  # 本次 SQL 引用事实表的最早数据截止日（ISO 日期）
     range_note: str  # 滚动窗口被对齐到最后可用日时的口径说明
     boundary_message: str  # 模板能力边界文案（对比类问题）
     # 多轮上下文：最近几轮 user/assistant 消息与旧轮次摘要，由 app/core/context.py 注入
@@ -88,8 +93,10 @@ class AgentState(TypedDict, total=False):
     report: str
     # 实际作答模型（主模型失败由兜底接管时记录真实配置），供前端如实标注
     answer_model: dict[str, Any]
-    # 联网检索结果 {ok, provider, count, urls, error}；未触发检索时为空
+    # 联网检索结果 {ok, provider, count, urls, query, reason, source, error}；未触发检索时为空
     web_lookup: dict[str, Any]
+    # AI 联网判定 {need_web, query, reason, source}：决定是否检索、检索词与提示词/模型选择
+    web_decision: dict[str, Any]
     # 本轮回答模式：fast（默认）/ deep（深度思考）/ auto（模型按难度自行判断）
     thinking_mode: str
     # auto 落地后的实际模式与判断依据（fast/deep 时分别固定为选中的模式）
@@ -97,6 +104,10 @@ class AgentState(TypedDict, total=False):
     thinking_reason: str
     # 思考过程 {mode, text, chars, tokens, seconds}：仅深度思考有 text，供前端折叠展示
     reasoning: dict[str, Any]
+    # 简单取数直答档：结果极少且无异常无环比，回答 1-3 句直出、不带建议与追问
+    direct_answer: bool
+    # 本轮作答形态（lookup/rank/compare/trend/diagnose/decide/summary/explain），决定骨架与建议栏
+    answer_shape: str
     # 回答末尾的上下文追问与下一步问题（由 followups.build 生成，随响应返回前端）
     follow_up: str
     suggestions: list[dict[str, str]]

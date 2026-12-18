@@ -178,3 +178,135 @@ def test_run_sync_uses_merge_import(monkeypatch):
     assert "plan_name" in captured["columns"]  # 语义列进了 CSV 头
     assert result.created and result.imported_rows == 1
     assert watermark == (dt.date.today() - dt.timedelta(days=1)).isoformat()
+
+def test_real_oceanengine_provider_uses_header_and_nested_rows(monkeypatch):
+    from datetime import date
+
+    seen: dict = {}
+
+    def handler(request):
+        seen["header"] = request.headers.get("Access-Token")
+        seen["advertiser_id"] = request.url.params.get("advertiser_id")
+        seen["has_query_token"] = "access_token" in request.url.params
+        return _ok_page(
+            [
+                {
+                    "dimensions": {
+                        "stat_time": "2026-12-10",
+                        "ad_id": "2002",
+                        "ad_name": "真实计划",
+                    },
+                    "metrics": {
+                        "show_cnt": 1000,
+                        "click_cnt": 50,
+                        "cost": 88.8,
+                        "leads_cnt": 3,
+                    },
+                }
+            ]
+        )
+
+    transport = httpx.MockTransport(handler)
+    _orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: _orig_client(**{**kw, "transport": transport})
+    )
+    provider = ds.OceanEngineProvider(
+        base_url="http://real", token="real-token", advertiser_id="123456"
+    )
+    batches = list(provider.fetch_window(date(2026, 12, 10), date(2026, 12, 10)))
+    assert seen == {"header": "real-token", "advertiser_id": "123456", "has_query_token": False}
+    row = batches[0][0]
+    assert row["plan_id"] == "2002" and row["plan_name"] == "真实计划"
+    assert row["cost"] == 88.8 and row["impression"] == 1000
+
+
+def test_real_oceanengine_provider_requires_credentials(monkeypatch):
+    monkeypatch.setattr(ds.get_settings(), "oceanengine_access_token", "")
+    with pytest.raises(ds.DataSourceError, match="访问令牌"):
+        ds.OceanEngineProvider(base_url="http://real", token="", advertiser_id="1")
+    monkeypatch.setattr(ds.get_settings(), "oceanengine_access_token", "tok")
+    monkeypatch.setattr(ds.get_settings(), "oceanengine_advertiser_id", "")
+    with pytest.raises(ds.DataSourceError, match="广告主"):
+        ds.OceanEngineProvider(base_url="http://real", token="tok", advertiser_id="")
+
+
+def test_manual_window_validation():
+    from datetime import date, timedelta
+
+    today = date.today()
+    # 合法区间（今天结束）
+    start, end = ds._manual_window(
+        (today - timedelta(days=6)).isoformat(), today.isoformat()
+    )
+    assert end == today and (end - start).days == 6
+    with pytest.raises(ds.DataSourceError, match="格式"):
+        ds._manual_window("2026/12/01", "2026-12-02")
+    with pytest.raises(ds.DataSourceError, match="不能晚于结束"):
+        ds._manual_window("2026-12-05", "2026-12-01")
+    with pytest.raises(ds.DataSourceError, match="不能晚于今天"):
+        ds._manual_window(today.isoformat(), (today + timedelta(days=1)).isoformat())
+    with pytest.raises(ds.DataSourceError, match="90"):
+        ds._manual_window((today - timedelta(days=95)).isoformat(), today.isoformat())
+    with pytest.raises(ds.DataSourceError, match="同时指定"):
+        ds.run_sync("mock_oceanengine", "imp_x", date_start="2026-12-01")
+
+
+def test_run_sync_empty_window_marks_result(monkeypatch):
+    monkeypatch.setattr(ds.MockOceanEngineProvider, "fetch_window", lambda self, start, end: iter(()))
+
+    def _should_not_import(*a, **k):
+        raise AssertionError("空窗口不应触发 import_table")
+
+    monkeypatch.setattr(ds, "data_import", type("DI", (), {"import_table": staticmethod(_should_not_import)}))
+    result, watermark = ds.run_sync("mock_oceanengine", "imp_oe_daily", last_synced="2026-12-10")
+    assert result.empty_window is True
+    assert result.manual is False
+    assert result.imported_rows == 0
+    report = result.as_markdown()
+    assert "窗口内无数据" in report and "水位保持不变" in report
+    assert watermark == result.date_end
+
+
+def test_run_sync_manual_range_passes_dates_and_marks_manual(monkeypatch):
+    seen: dict = {}
+
+    def fake_fetch(self, start, end):
+        seen["start"], seen["end"] = start, end
+        yield [
+            {
+                "stat_date": start.isoformat(),
+                "plan_id": "1001",
+                "plan_name": "计划A",
+                "impression": 100,
+                "click": 3,
+                "cost": 10.0,
+                "leads": 1,
+                "revenue": 20.0,
+            }
+        ]
+
+    def fake_import_table(filename, content, **kwargs):
+        return {
+            "table_name": kwargs.get("table_name") or "imp_x",
+            "row_count": 1,
+            "imported_rows": 1,
+            "replaced_rows": 0,
+            "created": False,
+        }
+
+    monkeypatch.setattr(ds.MockOceanEngineProvider, "fetch_window", fake_fetch)
+    monkeypatch.setattr(ds, "data_import", type("DI", (), {"import_table": staticmethod(fake_import_table)}))
+    result, watermark = ds.run_sync(
+        "mock_oceanengine",
+        "imp_oe_daily",
+        last_synced="2026-12-10",
+        date_start="2026-12-01",
+        date_end="2026-12-03",
+    )
+    assert (seen["start"].isoformat(), seen["end"].isoformat()) == ("2026-12-01", "2026-12-03")
+    assert result.manual is True and result.empty_window is False
+    assert result.date_start == "2026-12-01" and result.date_end == "2026-12-03"
+    assert watermark == "2026-12-03"
+    assert "手动补数完成" in result.as_markdown()
+    assert "不改变定时任务原有的同步水位" in result.as_markdown()

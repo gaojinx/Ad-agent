@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-import { Refresh } from '@element-plus/icons-vue'
+import { Plus, Refresh } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import type { EChartsCoreOption } from 'echarts/core'
 
-import { getEvalSummary } from '@/api'
-import type { EvalCaseRow, EvalConfigRow, EvalSummary } from '@/api/types'
+import {
+  deleteEvalCase,
+  getEvalSummary,
+  listEvalCases,
+  saveEvalCaseFromFeedback,
+  updateEvalCase,
+} from '@/api'
+import type { EvalCaseRow, EvalCaseSaved, EvalConfigRow, EvalSummary } from '@/api/types'
 import ReportMarkdown from '@/components/chat/ReportMarkdown.vue'
 import EChart from '@/components/charts/EChart.vue'
 import ExportMenu from '@/components/common/ExportMenu.vue'
@@ -44,9 +51,143 @@ async function load(): Promise<void> {
   }
 }
 
+async function refreshPage(): Promise<void> {
+  await Promise.all([load(), loadCases()])
+}
+
 onMounted(() => {
   void load()
+  void loadCases()
 })
+
+/* ---------- 评测用例库管理（查看 / 新增 / 编辑 / 删除） ---------- */
+const caseLibrary = ref<EvalCaseSaved[]>([])
+const caseLibLoading = ref(false)
+const caseLibError = ref('')
+const libSearch = ref('')
+const libType = ref('all')
+const libDialogVisible = ref(false)
+const libSaving = ref(false)
+const libEditingId = ref<number | null>(null)
+const libForm = ref({
+  question: '',
+  case_type: 'normal',
+  expected_check: 'row_count>0',
+  expected_sql: '',
+})
+
+const libTypeOptions = [
+  { value: 'normal', label: '日常取数 normal' },
+  { value: 'anomaly', label: '异常诊断 anomaly' },
+  { value: 'unsafe', label: '安全合规 unsafe' },
+  { value: 'out_of_scope', label: '边界控制 out_of_scope' },
+]
+
+const filteredLibrary = computed<EvalCaseSaved[]>(() => {
+  const keyword = libSearch.value.trim().toLowerCase()
+  return caseLibrary.value.filter((item) => {
+    if (libType.value !== 'all' && item.case_type !== libType.value) return false
+    if (!keyword) return true
+    return (
+      item.question.toLowerCase().includes(keyword) ||
+      item.expected_check.toLowerCase().includes(keyword) ||
+      String(item.case_id) === keyword
+    )
+  })
+})
+
+async function loadCases(): Promise<void> {
+  caseLibLoading.value = true
+  caseLibError.value = ''
+  try {
+    const data = await listEvalCases()
+    caseLibrary.value = data.items
+  } catch (err) {
+    caseLibError.value = err instanceof Error ? err.message : '用例库加载失败'
+  } finally {
+    caseLibLoading.value = false
+  }
+}
+
+function openCreateCase(): void {
+  libEditingId.value = null
+  libForm.value = {
+    question: '',
+    case_type: 'normal',
+    expected_check: 'row_count>0',
+    expected_sql: '',
+  }
+  libDialogVisible.value = true
+}
+
+function openEditCase(row: EvalCaseSaved): void {
+  libEditingId.value = row.case_id
+  libForm.value = {
+    question: row.question,
+    case_type: row.case_type,
+    expected_check: row.expected_check,
+    expected_sql: row.expected_sql || '',
+  }
+  libDialogVisible.value = true
+}
+
+async function submitCase(): Promise<void> {
+  const question = libForm.value.question.trim()
+  const expectedCheck = libForm.value.expected_check.trim()
+  if (!question) {
+    ElMessage.warning('请先填写业务问题')
+    return
+  }
+  if (!expectedCheck) {
+    ElMessage.warning('请填写期望断言，例如 row_count>0')
+    return
+  }
+  libSaving.value = true
+  try {
+    const payload = {
+      question,
+      case_type: libForm.value.case_type,
+      expected_check: expectedCheck,
+      expected_sql: libForm.value.expected_sql.trim(),
+    }
+    if (libEditingId.value === null) {
+      const result = await saveEvalCaseFromFeedback(payload)
+      ElMessage.success(
+        result.created
+          ? `已新增评测用例 #${result.case.case_id}`
+          : `相同问题已存在，已更新用例 #${result.case.case_id}`,
+      )
+    } else {
+      await updateEvalCase(libEditingId.value, payload)
+      ElMessage.success(`已保存用例 #${libEditingId.value} 的修改`)
+    }
+    libDialogVisible.value = false
+    await loadCases()
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存失败')
+  } finally {
+    libSaving.value = false
+  }
+}
+
+async function removeCase(row: EvalCaseSaved): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      `删除评测用例 #${row.case_id}「${row.question.slice(0, 30)}」？如果它是评估脚本内置基线用例，下次运行评估时会被重新写入。`,
+      '删除评测用例',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await deleteEvalCase(row.case_id)
+    caseLibrary.value = caseLibrary.value.filter((item) => item.case_id !== row.case_id)
+    ElMessage.success('已删除评测用例')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除失败')
+  }
+}
 
 const updatedText = computed(() => {
   const value = summary.value?.updated_at
@@ -458,8 +599,8 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
           <p>{{ evalSubtitle }}</p>
         </div>
         <div class="page-actions">
-          <el-button :loading="loading" @click="load">
-            <el-icon v-if="!loading"><Refresh /></el-icon>
+          <el-button :loading="loading || caseLibLoading" @click="refreshPage">
+            <el-icon v-if="!(loading || caseLibLoading)"><Refresh /></el-icon>
             刷新
           </el-button>
         </div>
@@ -624,6 +765,84 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
           </el-table>
         </section>
 
+        <section class="chart-card eval-case-library">
+          <div class="chart-head">
+            <h2>评测用例库</h2>
+            <span class="muted">
+              共 {{ caseLibrary.length }} 条<template v-if="filteredLibrary.length !== caseLibrary.length"> · 筛选后 {{ filteredLibrary.length }} 条</template>
+              · 点踩样例可在「回答反馈」里一键生成用例
+            </span>
+            <div class="table-toolbar">
+              <el-select v-model="libType" size="small" class="toolbar-select">
+                <el-option value="all" label="全部类型" />
+                <el-option
+                  v-for="item in libTypeOptions"
+                  :key="item.value"
+                  :value="item.value"
+                  :label="item.label"
+                />
+              </el-select>
+              <el-input
+                v-model="libSearch"
+                size="small"
+                clearable
+                placeholder="搜索问题 / 断言 / ID"
+                class="toolbar-input"
+              />
+              <el-button size="small" type="primary" :icon="Plus" @click="openCreateCase">
+                新增用例
+              </el-button>
+            </div>
+          </div>
+          <el-alert
+            v-if="caseLibError"
+            type="error"
+            :closable="false"
+            show-icon
+            :title="caseLibError"
+          >
+            <el-button text type="primary" @click="loadCases">重试</el-button>
+          </el-alert>
+          <div v-loading="caseLibLoading" class="lib-body">
+            <el-table
+              v-if="filteredLibrary.length"
+              :data="filteredLibrary"
+              size="small"
+              max-height="360"
+              class="eval-table"
+            >
+              <el-table-column prop="case_id" label="ID" width="64" />
+              <el-table-column prop="question" label="业务问题" min-width="260" show-overflow-tooltip />
+              <el-table-column label="业务场景" width="104">
+                <template #default="{ row }">
+                  <el-tag size="small" effect="plain" :type="CASE_TYPE_TAG[row.case_type] || 'info'">
+                    {{ BUSINESS_CASE_LABELS[row.case_type] || row.case_type }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="期望断言" min-width="190" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <code class="lib-check">{{ row.expected_check }}</code>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="170" fixed="right">
+                <template #default="{ row }">
+                  <el-button text size="small" type="primary" @click="openEditCase(row)">编辑</el-button>
+                  <el-button text size="small" @click="chatStore.navigateAsk(row.question)">试一下</el-button>
+                  <el-button text size="small" type="danger" @click="removeCase(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <p v-else-if="!caseLibLoading && !caseLibError" class="lib-empty">
+              {{
+                caseLibrary.length
+                  ? '没有符合筛选条件的用例'
+                  : '用例库为空：点「新增用例」，或去「回答反馈」页从点踩样例生成'
+              }}
+            </p>
+          </div>
+        </section>
+
         <section class="chart-card eval-appendix">
           <el-collapse v-model="appendixOpen">
             <el-collapse-item name="tech" title="技术指标（研发视角）">
@@ -664,6 +883,68 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
         />
       </div>
     </div>
+
+    <el-dialog
+      v-model="libDialogVisible"
+      :title="libEditingId === null ? '新增评测用例' : `编辑评测用例 #${libEditingId}`"
+      width="620px"
+      append-to-body
+      class="eval-case-dialog"
+    >
+      <div class="lib-form">
+        <div class="lib-field">
+          <label>业务问题</label>
+          <el-input
+            v-model="libForm.question"
+            type="textarea"
+            :rows="2"
+            maxlength="500"
+            show-word-limit
+            placeholder="输入要回归验证的用户问题"
+          />
+        </div>
+        <div class="lib-row">
+          <div class="lib-field">
+            <label>用例类型</label>
+            <el-select v-model="libForm.case_type" style="width: 100%">
+              <el-option
+                v-for="item in libTypeOptions"
+                :key="item.value"
+                :label="item.label"
+                :value="item.value"
+              />
+            </el-select>
+          </div>
+          <div class="lib-field">
+            <label>期望断言</label>
+            <el-input
+              v-model="libForm.expected_check"
+              maxlength="255"
+              placeholder="row_count>0 或 cols:plan_name,cost"
+            />
+          </div>
+        </div>
+        <div class="lib-field">
+          <label>期望 SQL（选填）</label>
+          <el-input
+            v-model="libForm.expected_sql"
+            type="textarea"
+            :rows="2"
+            maxlength="4000"
+            placeholder="留空时评估只校验断言，不比对 SQL 文本"
+          />
+        </div>
+        <p class="lib-hint">
+          支持的断言：blocked · row_count&gt;0 · cols:列1,列2 · value_between:列,下限,上限 ·
+          contains_plan:计划ID · anomaly:指标或* · intent:in_scope|out_of_scope|unsafe，多条用英文分号分隔。
+          相同问题自动去重更新，不会重复新增。
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="libDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="libSaving" @click="submitCase">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -930,6 +1211,74 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
   width: 170px;
 }
 
+/* 评测用例库 */
+.eval-case-library .chart-head {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.eval-case-library .chart-head .table-toolbar {
+  flex-wrap: wrap;
+}
+
+.lib-body {
+  min-height: 72px;
+}
+
+.lib-check {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-soft, rgba(0, 0, 0, 0.04));
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.lib-empty {
+  margin: 0;
+  padding: 26px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.lib-form {
+  display: grid;
+  gap: 12px;
+}
+
+.lib-row {
+  display: grid;
+  grid-template-columns: 210px 1fr;
+  gap: 12px;
+}
+
+.lib-field {
+  display: grid;
+  gap: 6px;
+}
+
+.lib-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.lib-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
+  .lib-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 980px) {
   .biz-verdict {
     grid-template-columns: 1fr;
@@ -955,6 +1304,42 @@ function sortByRate(field: 'correct_rate' | 'block_rate') {
     flex-basis: 100%;
     margin-left: 0;
     text-align: left;
+  }
+}
+
+@media (max-width: 768px) {
+  .biz-verdict {
+    gap: 14px;
+    padding: 14px;
+  }
+
+  .biz-verdict h2 {
+    font-size: 17px;
+  }
+
+  .capability-card {
+    padding: 12px;
+  }
+
+  .efficiency-strip {
+    gap: 10px 18px;
+    padding: 12px 14px;
+  }
+
+  .table-toolbar {
+    width: 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+
+  .toolbar-select {
+    flex: 1 1 110px;
+    width: auto;
+  }
+
+  .toolbar-input {
+    flex: 1 1 150px;
+    width: auto;
   }
 }
 </style>

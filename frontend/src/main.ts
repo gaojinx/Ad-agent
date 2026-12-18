@@ -1,20 +1,21 @@
 import { createApp } from 'vue'
 
-import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { createPinia } from 'pinia'
 
 import App from './App.vue'
+import { installElement } from './plugins/element'
 import router from './router'
 import { installHoverTip } from './utils/hoverTip'
+import { installPopperOrigin } from './utils/popperOrigin'
 
-import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
-import 'ag-grid-community/styles/ag-grid.css'
-import 'ag-grid-community/styles/ag-theme-quartz.css'
 import './styles/index.css'
 
-const app = createApp(App).use(createPinia()).use(router).use(ElementPlus, { locale: zhCn })
+const app = createApp(App).use(createPinia()).use(router)
+// Element Plus 按需注册（组件与样式清单见 plugins/element.ts）
+installElement(app)
 app.mount('#app')
 // 全局 hover 提示：原生 title 统一改为指针上方展示
 installHoverTip()
+// 详细气泡：出现时从鼠标落点由 70% 放大到 100%
+installPopperOrigin()

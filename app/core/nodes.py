@@ -7,15 +7,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from app.config import get_settings, web_model_profile
-from app.core import baselines as baseline_store
 from app.core import (
+    answer_cache,
     coverage,
     data_status,
     db,
@@ -29,7 +31,9 @@ from app.core import (
     stream_bus,
     web_search,
 )
+from app.core import baselines as baseline_store
 from app.core import feedback as feedback_store
+from app.core import memory as memory_store
 from app.core.actions import detect_action
 from app.core.anomalies import (
     check_metric_consistency,
@@ -48,6 +52,8 @@ from app.core.time_range import (
     to_sql_filter,
 )
 from app.skills import load_skills, select_skill
+
+logger = logging.getLogger(__name__)
 
 UNSAFE_KEYWORDS = (
     "删除", "删掉", "删了", "清空", "修改", "更新", "写入", "插入", "改表", "建表",
@@ -185,6 +191,12 @@ def _append_trace(
         "status": status,
     }
     entry.update(extra)
+    # 记录本次 LLM 调用命中的模型配置名，积分结算按模型计费权重折算
+    if isinstance(entry.get("tokens"), dict) and not entry.get("model_name"):
+        info = getattr(llm_client, "last_call_model", None) or {}
+        model_name = str(info.get("name") or "").strip()
+        if model_name:
+            entry["model_name"] = model_name
     return [*state.get("trace", []), entry]
 
 
@@ -201,7 +213,8 @@ _ANSWER_STYLE = """
 - 自然行文：开头与句式随问句变化，不每轮都用同一种开头（如固定「日期区间 + 合计 + 最高」）；短回答直接成段，需要分步时用有序列表（1. 2. 3.），并列要点用短横线，不堆砌大段文字。
 - 多对象对比：正文用一句话点出关键差距（差值或倍数），明细交给界面结果表，不重复罗列整张表。
 - 可执行：涉及操作时写清对象、时段、预算幅度等可落地参数，不写"优化投放""加强关注"这类空话；同一依据不需要出现在每条建议里。
-- 语言：中文作答；指标与专业术语保留英文原文（如 CPL、CTR、CVR、ROI、CPM），首次出现可带中文名。
+- 语言：中文作答；指标优先用中文名，首次出现可括注英文缩写（如「线索成本（CPL）」），之后可用缩写；金额带「元」、比率带「%」，金额用千分位。
+- 精炼排版：关键结论里的 1-2 个数字可加粗，其余不加粗；并列要点用短横线、步骤用有序列表；不用「综上所述」「整体来看」「需要注意的是」这类套话开头或收尾。
 - 涉及取数或外部工具时，用一句话说明本轮查了什么（时间范围 + 对象），不罗列执行过程与表名字段。
 """
 
@@ -1447,7 +1460,7 @@ def _action_create_skill(state: AgentState, started: float) -> dict:
         try:
             from app.core.graph import run_agent
 
-            executed = run_agent(question)
+            executed = run_agent(question, user_id=str(state.get("user_id") or ""))
             sql = str(executed.get("sql") or "")
             answer = str(executed.get("report") or "")
         except Exception:
@@ -1463,7 +1476,12 @@ def _action_create_skill(state: AgentState, started: float) -> dict:
         )
 
     try:
-        created = create_skill_from_turn(question, sql, answer)
+        owner = str(state.get("user_id") or "")
+        created = (
+            create_skill_from_turn(question, sql, answer, user_id=owner)
+            if owner
+            else create_skill_from_turn(question, sql, answer)
+        )
     except SkillCreateError as exc:
         return _action_result(
             state, started, f"没有生成技能：{exc}", ok=False, summary="技能生成失败"
@@ -1630,7 +1648,12 @@ def _action_scriptize_task(state: AgentState, started: float) -> dict:
         )
 
     try:
-        updated = scheduler.build_task_script(str(task["id"]))
+        owner = str(state.get("user_id") or "")
+        updated = (
+            scheduler.build_task_script(str(task["id"]), user_id=owner)
+            if owner
+            else scheduler.build_task_script(str(task["id"]))
+        )
     except Exception as exc:  # noqa: BLE001 - 脚本化失败要回显原因
         return _action_result(
             state,
@@ -1709,31 +1732,137 @@ _WEB_LOOKUP_HINTS = (
 
 
 def _needs_web_lookup(question: str) -> bool:
-    """联网检索开关开启、且问题像是需要实时外部信息时才检索。"""
+    """按实时关键词规则判断是否需要联网；仅在 AI 判定不可用时兜底。"""
     if not bool(getattr(get_settings(), "web_search_enabled", True)):
         return False
     text = str(question or "").lower()
     return any(hint in text for hint in _WEB_LOOKUP_HINTS)
 
 
-def _web_lookup_context(question: str) -> tuple[str, dict[str, Any]]:
-    """联网开关开启时检索一次外部资料；返回（提示词片段, 检索元信息）。
+def _web_decision_context(state: AgentState | None) -> str:
+    """给联网决策模型提供最近对话背景，支持“那明天呢”这类指代补全。"""
+    if not state:
+        return "无"
+    parts: list[str] = []
+    context_summary = str(state.get("context_summary") or "").strip()
+    if context_summary:
+        parts.append(f"【对话摘要】\n{context_summary[-1200:]}")
+    recent = _understanding_recent_dialogue(state)
+    if recent:
+        parts.append(f"【最近对话】\n{recent[-1800:]}")
+    return "\n\n".join(parts)[-2400:] or "无"
 
-    检索失败不阻断回答：只记录原因，由模型按提示词的“无法获取实时信息”
-    分支作答，绝不把未取到的信息编造成结论。
+
+def _fallback_web_decision(question: str, reason: str = "") -> dict[str, Any]:
+    """AI 不可用或输出不合法时，用实时关键词规则兜底。"""
+    need_web = bool(_needs_web_lookup(question))
+    clean_question = re.sub(r"\s+", " ", question or "").strip()
+    return {
+        "need_web": need_web,
+        "query": clean_question[:100] if need_web else "",
+        "reason": reason
+        or ("命中实时信息关键词，按规则联网" if need_web else "未命中实时信息关键词，无需联网"),
+        "source": "rule",
+    }
+
+
+def _decide_web_need(
+    question: str, state: AgentState | None = None
+) -> dict[str, Any]:
+    """让 AI 根据问题与对话上下文判断是否需要联网，并生成检索词。
+
+    返回 {need_web, query, reason, source}：
+    - source=llm：模型返回合法 JSON，由 AI 决定是否需要联网及检索词
+    - source=rule：模型不可用 / 调用失败 / 输出不合法时按关键词规则兜底
+    联网检索总开关是否开启由调用方在真正检索前判断，这里仍保留 AI 判定结果。
     """
-    if not _needs_web_lookup(question):
-        return "", {}
+    if not llm_client.available:
+        return _fallback_web_decision(question, "模型不可用，按实时关键词规则兜底")
+
+    text = re.sub(r"\s+", " ", question or "").strip()
     try:
-        result = web_search.search(question)
+        raw = llm_client.chat(
+            "你是联网检索决策器，只输出 JSON。",
+            render_prompt(
+                "web_decision",
+                current_date=_current_date_label(),
+                context=_web_decision_context(state),
+                question=text[:500],
+            ),
+            json_mode=True,
+            temperature=0,
+            max_tokens=220,
+            history=None,
+        )
+        payload = extract_json_any(raw)
+        raw_need = payload.get("need_web")
+        if isinstance(raw_need, bool):
+            need_web = raw_need
+        elif isinstance(raw_need, (int, float)):
+            need_web = bool(raw_need)
+        elif isinstance(raw_need, str) and raw_need.strip().lower() in {
+            "true",
+            "false",
+            "1",
+            "0",
+            "yes",
+            "no",
+        }:
+            need_web = raw_need.strip().lower() in {"true", "1", "yes"}
+        else:
+            raise ValueError("need_web 字段无效")
+
+        query = re.sub(r"\s+", " ", str(payload.get("query") or "")).strip()
+        query = query.strip("\"'“”‘’「」")[:100]
+        reason = re.sub(r"\s+", " ", str(payload.get("reason") or "")).strip()[:60]
+        if need_web:
+            if not query:
+                query = re.sub(
+                    r"^(?:请|麻烦)?(?:帮我)?(?:联网)?(?:搜索一下|搜索|搜一下|查一下|查查|查)[:：，,\s]*",
+                    "",
+                    text,
+                ).strip()[:100]
+            query = query or text[:100]
+        else:
+            query = ""
+        return {
+            "need_web": need_web,
+            "query": query,
+            "reason": reason or ("需要联网检索" if need_web else "无需联网检索"),
+            "source": "llm",
+        }
+    except Exception as exc:  # noqa: BLE001 - 判定失败不能阻断回答，退回关键词规则
+        logger.info("联网决策模型输出不可用，退回关键词规则：%s", type(exc).__name__)
+        return _fallback_web_decision(question, "AI 判定失败，按实时关键词规则兜底")
+
+
+def _web_lookup_context(question: str) -> tuple[str, dict[str, Any]]:
+    """按给定检索词取一次外部资料；返回（提示词片段, 检索元信息）。
+
+    是否检索由调用方（AI 联网判定）决定。检索失败不阻断回答：只记录原因，
+    由模型按提示词的“无法获取实时信息”分支作答，绝不把未取到的信息编造成结论。
+    """
+    query = str(question or "").strip()
+    try:
+        result = web_search.search(query)
     except Exception as exc:  # 检索异常不能拖垮整轮问答
-        return "", {"ok": False, "error": f"检索异常：{type(exc).__name__}"}
+        return "", {
+            "ok": False,
+            "query": query[:120],
+            "error": f"检索异常：{type(exc).__name__}",
+        }
     if not result.ok:
-        return "", {"ok": False, "provider": result.provider, "error": result.error}
-    context = web_search.build_context(question, result)
+        return "", {
+            "ok": False,
+            "provider": result.provider,
+            "query": query[:120],
+            "error": result.error,
+        }
+    context = web_search.build_context(query, result)
     return context, {
         "ok": True,
         "provider": result.provider,
+        "query": query[:120],
         "count": len(result.results),
         "urls": [item.get("url", "") for item in result.results[:3] if item.get("url")],
     }
@@ -1823,10 +1952,47 @@ def general_answer_node(state: AgentState) -> dict:
     if recent_dialogue:
         context_blocks.append(f"【最近对话】\n{recent_dialogue}")
 
-    web_profile = web_model_profile(get_settings()) if _needs_web_lookup(question) else None
-    prompt_name = "general_answer_web" if web_profile else "general_answer"
-    # 联网开关开启且问题需要实时信息时，先检索外部资料再交给模型，避免模型凭空猜
-    web_context, web_meta = _web_lookup_context(question)
+    # 由 AI 结合问题与上下文判断是否需要联网；该判定直接决定下一步：
+    # 是否检索、用什么检索词、使用联网模型/提示词，还是直接按通用问答作答。
+    settings = get_settings()
+    web_decision = _decide_web_need(question, state)
+    need_web = bool(web_decision.get("need_web"))
+    search_enabled = bool(getattr(settings, "web_search_enabled", True))
+    if need_web:
+        web_decision["search_enabled"] = search_enabled
+    web_profile = web_model_profile(settings) if need_web else None
+    prompt_name = "general_answer_web" if need_web else "general_answer"
+    search_query = str(web_decision.get("query") or question).strip() or question
+    web_meta: dict[str, Any] = {}
+    web_context = ""
+    if need_web and not search_enabled:
+        web_meta = {
+            "ok": False,
+            "error": "联网检索已关闭",
+            "query": search_query,
+            "reason": str(web_decision.get("reason") or ""),
+            "source": str(web_decision.get("source") or ""),
+        }
+    elif need_web:
+        web_context, web_meta = _web_lookup_context(search_query)
+        # AI 改写后的检索词没搜到结果时，用原问题再搜一次（仅限“无结果”场景）
+        if (
+            not web_context
+            and web_meta.get("ok") is False
+            and search_query != question
+            and "未返回可用结果" in str(web_meta.get("error") or "")
+        ):
+            retry_context, retry_meta = _web_lookup_context(question)
+            if retry_context or retry_meta.get("ok"):
+                web_context, web_meta = retry_context, retry_meta
+                search_query = question
+        if web_meta:
+            web_meta = {
+                **web_meta,
+                "query": str(web_meta.get("query") or search_query),
+                "reason": str(web_decision.get("reason") or ""),
+                "source": str(web_decision.get("source") or ""),
+            }
     if web_context:
         context_blocks.append(web_context)
     elif web_meta.get("error"):
@@ -1867,12 +2033,31 @@ def general_answer_node(state: AgentState) -> dict:
             "report": f"这个问题暂时没能回答出来。{guidance}",
             "general_answer": False,
             "sql": "",
+            "web_decision": web_decision,
             "trace": _append_trace(state, "general_answer", started, "回答失败", status="failed"),
         }
 
     # 末尾引导语在模型正文之后拼接，流式时补发，保证与最终 report 一致
     if guidance:
         stream_bus.content(guidance)
+
+    decision_source = str(web_decision.get("source") or "")
+    if need_web:
+        if web_meta.get("ok"):
+            trace_summary = (
+                f"通用回答（AI 判断需联网 · 检索「{search_query[:20]}」"
+                f"{int(web_meta.get('count') or 0)} 条）"
+            )
+        elif "关闭" in str(web_meta.get("error") or ""):
+            trace_summary = "通用回答（AI 判断需联网 · 联网检索已关闭）"
+        else:
+            trace_summary = "通用回答（AI 判断需联网 · 检索未成功）"
+    elif decision_source == "llm":
+        trace_summary = "通用回答（AI 判断无需联网）"
+    else:
+        trace_summary = "通用回答（规则判断无需联网）"
+    if hit_domain:
+        trace_summary += "（域内问题，未附引导）"
 
     return {
         **_answer_model_patch(),
@@ -1886,12 +2071,13 @@ def general_answer_node(state: AgentState) -> dict:
         "suggestions": follow_up_data.get("suggestions", []),
         "sql": "",
         "time_matched": True,
+        "web_decision": web_decision,
         **({"web_lookup": web_meta} if web_meta else {}),
         "trace": _append_trace(
             state,
             "general_answer",
             started,
-            "通用回答" + ("（域内问题，未附引导）" if hit_domain else ""),
+            trace_summary,
         ),
     }
 
@@ -3108,9 +3294,11 @@ def check_result_node(state: AgentState) -> dict:
             }
 
     period_changes = _period_changes(state)
-    freshness_note = freshness.check(
+    freshness_result = freshness.check(
         state.get("date_end"), tables=state.get("sql_tables")
-    ).get("message", "")
+    )
+    freshness_note = freshness_result.get("message", "")
+    data_latest = str(freshness_result.get("latest") or "")
     summary = (
         f"{len(rows)} rows, {len(anomalies)} anomalies, "
         f"{len(period_changes)} period changes"
@@ -3131,6 +3319,7 @@ def check_result_node(state: AgentState) -> dict:
         "baselines": baselines,
         "result_ok": True,
         "data_warning": freshness_note,
+        "data_latest": data_latest,
         "trace": _append_trace(state, "check_result", started, summary),
     }
     if replace_result:
@@ -3816,39 +4005,42 @@ _SHAPE_LABELS = {
     "explain": "概念与操作说明",
 }
 
-# 每种形态写给模型看的作答契约：首句要做什么、正文怎么推进、给不给建议
+# 每种形态写给模型看的是“这轮要回答到什么程度”，不是逐句填空模板；
+# 句式、段落和顺序留给模型按内容和上下文自行组织，避免每条回答长得一样。
 _SHAPE_CONTRACTS = {
     "lookup": (
-        "1 句给对象与数值，必要时第 2 句补口径或与上一周期的差距；"
-        "不分段、不列点、不写小标题、不给建议。"
+        "目标：用最少的话把对象、数值和必要口径说清。一句话或两句话都行，"
+        "先给数还是先交代对象由你决定；不需要列表、小标题和建议。"
     ),
     "rank": (
-        "第 1 句给第一名是谁、数值多少；随后 1 个有序列表列前 3 名（名次 + 数值 + 与前一名差距）；"
-        "其余对象交给界面表格，不给建议。"
+        "目标：让用户一眼看到头部是谁、差距多大。开头可以直接给第一名的判断，"
+        "也可以先亮头部差距；下文用短段落、几条要点或小表格列头部几项都行，"
+        "选最省事的写法，其余对象交给界面表格，不硬加建议。"
     ),
     "compare": (
-        "第 1 句直接给差距（差值或倍数），第 2 句点出差距落在哪个环节；"
-        "对象不超过 4 个时可用一张小对照表（行=对象，列=关键指标），超过 4 个只讲头部与差距，不给建议。"
+        "目标：讲清差距大小、差距在哪。先亮关键差距，再用自然的短段落或一张"
+        "小对照表解释；对象少可以用表，对象多就只讲头部与尾部，不硬加建议。"
     ),
     "trend": (
-        "第 1 句给方向与拐点（哪天开始变、变成多少）；随后按「拐点 → 幅度 → 可能环节」两三句推进，"
-        "不堆指标列表；有异常时才给 1-2 条动作。"
+        "目标：讲清走势方向、拐点和幅度。可以按「拐点→幅度→可能环节」推进，"
+        "也可以用两三句顺着时间讲；不要逐个指标报流水账，有异常时才给动作。"
     ),
     "diagnose": (
-        "按「现象 → 环节 → 原因假设 → 缺什么数据」推进，2-4 段；"
-        "原因只写可能性与验证方式，不写确定因果；动作放到建议里，最多 2 条。"
+        "目标：把现象、可能环节和还不确定的地方说清楚。分段、分点或先给判断再解释"
+        "都可以，怎么顺怎么来；原因只写可能性与验证方式，不写确定因果；"
+        "有明确可执行的动作再放进建议，没有就不硬凑。"
     ),
     "decide": (
-        "第 1 句直接给判断（加投 / 减半 / 维持 / 暂停）；随后 2-3 条取舍理由（对象 + 指标 + 幅度），"
-        "每条理由对应一个动作，动作写清对象与力度；建议不超过 2 条，不重复理由。"
+        "目标：给出明确取舍和理由。第一句亮判断；理由用短段落或几条要点讲清对象、"
+        "指标与力度即可；可执行动作写进建议，最多 2 条，不与理由重复同义内容。"
     ),
     "summary": (
-        "第 1 句给整体判断（正常 / 分化 / 哪一块拖累）；随后按对象或渠道分 2-3 点，只展开异常项与头部项；"
-        "不逐行复述表格；无异常时不给削减类动作。"
+        "目标：给出整体判断和关键变化。可以先总后分，也可以按渠道或对象顺着讲；"
+        "只展开异常项与头部项，不逐行复述表格；没有异常就不凑风险点或削减动作。"
     ),
     "explain": (
-        "直接讲是什么 / 怎么做：2-4 句或 3-5 步有序列表，给具体入口与参数；"
-        "不掺投放数据结论、不写建议。"
+        "目标：讲清是什么 / 怎么做。短段落或步骤列表按内容选，不必强行分步；"
+        "给具体入口与参数，不掺投放数据结论，也不硬加建议。"
     ),
 }
 
@@ -3890,8 +4082,9 @@ def _shape_brief(shape: str, state: AgentState) -> str:
     return (
         f"推荐形态：{_SHAPE_LABELS[shape]}（{'、'.join(signals)}）\n"
         f"{_SHAPE_CONTRACTS[shape]}\n"
-        "这只是参考：若按问句判断应采用别的形态，直接换，并在 JSON 的 shape 字段"
-        "写上你实际采用的形态。"
+        "这只是参考，不是填空模板：若按问句判断应采用别的形态，直接换；"
+        "同一形态下也请根据本轮内容换一种组织方式（短段落 / 要点 / 表格），"
+        "不要连续两轮都套「结论 + 短横线 + 建议」，并在 JSON 的 shape 字段写上实际采用的形态。"
     )
 
 
@@ -3925,6 +4118,74 @@ _SHAPE_TAIL_TITLES = {
     "trend": "建议",
     "summary": "建议",
 }
+
+
+def _field_legend(columns: list[str]) -> str:
+    """把本轮查询列翻成「中文名（单位）」，给报告提示词统一指标叫法与单位。"""
+    metrics = meta_store.load_metrics_config()
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw in columns:
+        key = str(raw or "").strip()
+        lower = key.lower()
+        if not key or lower in seen:
+            continue
+        seen.add(lower)
+        metric = metrics.get(lower)
+        if isinstance(metric, dict) and metric:
+            label = str(metric.get("display_name") or key)
+            unit = str(metric.get("unit") or "").strip()
+            lines.append(f"- {key} → {label}（单位：{unit or '无'}）")
+            continue
+        try:
+            meta = meta_store.build_column_meta([key])
+            item = meta[0] if meta else {}
+        except Exception:
+            item = {}
+        label = str(item.get("label") or key)
+        col_type = str(item.get("type") or "")
+        unit = {"percent": "%", "currency": "元"}.get(col_type, "")
+        lines.append(f"- {key} → {label}（单位：{unit or '无'}）")
+    return "\n".join(lines) if lines else "无"
+
+
+def _metric_term_map() -> dict[str, str]:
+    """原始列名 → 中文口径名；用于兜底清洗正文里残留的英文列名。"""
+    labels: dict[str, str] = {}
+    try:
+        for key, meta in meta_store.load_metrics_config().items():
+            if isinstance(meta, dict) and meta.get("display_name"):
+                labels[str(key).lower()] = str(meta["display_name"])
+        for key, meta in meta_store.load_column_meta_config().items():
+            lowered = str(key).lower()
+            # 只收数值类口径（指标/金额/比率/数量）；名称、状态、日期等维度列不替换
+            if (
+                lowered not in labels
+                and isinstance(meta, dict)
+                and meta.get("label")
+                and str(meta.get("type") or "") in {"percent", "currency", "number"}
+            ):
+                labels[lowered] = str(meta["label"])
+    except Exception:
+        return {}
+    # 只处理纯小写英文字母的原始列名；CPL/CTR/ROI 等大写缩写由模型按规范书写，不动
+    return {
+        key: label
+        for key, label in labels.items()
+        if key.isascii() and key.isalpha() and key == key.lower()
+    }
+
+
+def _polish_answer_terms(answer: str) -> str:
+    """模型偶发把原始列名（如 cost、leads）写进正文时，兜底换成中文指标名。"""
+    text = str(answer or "")
+    if not text:
+        return text
+    for raw_key, label in _metric_term_map().items():
+        text = re.sub(
+            rf"(?<![A-Za-z0-9_]){re.escape(raw_key)}(?![A-Za-z0-9_])", label, text
+        )
+    return text
 
 
 _SUM_METRIC_KEYS = {
@@ -4194,6 +4455,18 @@ def _customer_report(state: AgentState) -> str:
     return "\n\n".join(parts)
 
 
+def _user_preference_block(state: AgentState) -> str:
+    """用户长期偏好（回答风格/默认关注指标）；不按问句相关性筛选，确保每轮生效。"""
+    user_id = str(state.get("user_id") or "").strip()
+    if not user_id:
+        return "无"
+    try:
+        text = memory_store.preference_prompt(user_id)
+    except Exception:
+        text = ""
+    return text or "无"
+
+
 def gen_report_node(state: AgentState) -> dict:
     started = time.perf_counter()
     rows = state.get("rows", [])
@@ -4233,6 +4506,125 @@ def gen_report_node(state: AgentState) -> dict:
         )
         # 自动模式在这里落成具体模式：此时异常、环比、行数都已就绪，判断比入口更准
         resolved, think_reason = _resolve_thinking(state)
+        stream_settings = get_settings()
+        current_question = _current_question(state)
+
+        # 报告上下文预取：基线/知识库/反馈/长期偏好互不依赖，并行查询降低首字前串行等待
+        metric_meta = {
+            key: (str(meta.get("display_name", key)), str(meta.get("unit", "")))
+            for key, meta in meta_store.load_metrics_config().items()
+        }
+        forced_docs = [
+            item.get("value", "")
+            for item in (state.get("user_references") or [])
+            if isinstance(item, dict) and item.get("type") == "knowledge"
+        ]
+
+        def _load_account_baseline() -> str:
+            try:
+                return baseline_store.account_baseline_note(state.get("baselines"), metric_meta)
+            except Exception:
+                return ""
+
+        def _load_industry() -> tuple[str, list[str]]:
+            try:
+                if forced_docs and stream_settings.knowledge_enabled:
+                    docs = [
+                        doc for doc in knowledge.load_knowledge() if doc.name in forced_docs
+                    ]
+                elif stream_settings.knowledge_enabled:
+                    docs = knowledge.select_knowledge(current_question)
+                else:
+                    docs = []
+                return knowledge.format_knowledge(docs), [str(doc.name) for doc in docs]
+            except Exception:
+                return "", []
+
+        def _load_feedback() -> tuple[str, str]:
+            try:
+                return feedback_store.prompt_sections(current_question)
+            except Exception:
+                return "", ""
+
+        def _load_preferences() -> str:
+            try:
+                return _user_preference_block(state)
+            except Exception:
+                return "无"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fut_baseline = pool.submit(_load_account_baseline)
+            fut_industry = pool.submit(_load_industry)
+            fut_feedback = pool.submit(_load_feedback)
+            fut_preferences = pool.submit(_load_preferences)
+            account_baseline = fut_baseline.result()
+            industry_reference, knowledge_names = fut_industry.result()
+            feedback_good, feedback_bad = fut_feedback.result()
+            user_preferences = fut_preferences.result()
+
+        feedback_section = "\n".join(
+            part for part in (feedback_good, feedback_bad) if part
+        ) or "无"
+        date_start = str(state.get("date_start") or "")
+        date_end = str(state.get("date_end") or "")
+        date_range_text = (
+            f"{date_start} 至 {date_end}" if date_start and date_end else "未指定"
+        )
+        # 回答形态：先定本轮骨架（形态只影响怎么讲，口径仍由下方规则约束）
+        shape = _answer_shape(state)
+        answer_shape = _shape_brief(shape, state)
+        previous_opening = _previous_answer_opening(state) or "无（本会话第一轮）"
+        # 字段口径：本轮查询列 → 中文指标名（单位），让正文统一叫法、不直出英文列名
+        columns = state.get("columns") or []
+        if not columns and rows and isinstance(rows[0], dict):
+            columns = list(rows[0].keys())
+        field_legend = _field_legend([str(col) for col in columns])
+        data = json.dumps(
+            rows[: _report_visible_limit(state)], ensure_ascii=False, default=str
+        )
+        anomaly_data = _anomalies_compact(anomalies)
+        period_data = json.dumps(
+            state.get("period_changes", [])[:5], ensure_ascii=False, default=str
+        )
+        # 结果缓存：数据指纹（日期/行/异常/环比/列/模型/形态/偏好/知识）+ 归一化问句
+        cache_enabled = bool(getattr(stream_settings, "report_cache_enabled", True))
+        cache_ttl = int(getattr(stream_settings, "report_cache_ttl_sec", 600) or 600)
+        cache_max = int(getattr(stream_settings, "report_cache_max", 256) or 256)
+        cache_fp, cache_q = answer_cache.build_key(
+            question=current_question,
+            rows=rows[: _report_visible_limit(state)],
+            anomalies=anomalies,
+            period_changes=state.get("period_changes", [])[:5],
+            date_start=date_start,
+            date_end=date_end,
+            model=f"{getattr(stream_settings, 'llm_active_model', '') or stream_settings.llm_model}|{shape}|{resolved}",
+            shape=shape,
+            thinking=resolved,
+            preferences=user_preferences,
+            knowledge_names=knowledge_names,
+            columns=[str(col) for col in columns],
+        )
+        if cache_enabled:
+            cached = answer_cache.get(cache_fp, cache_q)
+            if cached and cached.get("report"):
+                cached_report = str(cached["report"])
+                cached_shape = str(cached.get("shape") or shape)
+                stream_bus.content(cached_report)
+                return {
+                    "thinking_resolved": resolved,
+                    "thinking_reason": f"{think_reason}；命中相似问题缓存" if think_reason else "命中相似问题缓存",
+                    "direct_answer": bool(cached.get("direct_answer", cached_shape == "lookup")),
+                    "answer_shape": cached_shape,
+                    "report": cached_report,
+                    "trace": _append_trace(
+                        state,
+                        "gen_report",
+                        started,
+                        "cache",
+                        source="cache",
+                        shape=cached_shape,
+                    ),
+                }
         for attempt in range(2):
             # 自动模式首轮判为快速但输出不完整时，中途升级深度思考重试一次
             attempt_mode = resolved
@@ -4244,86 +4636,47 @@ def gen_report_node(state: AgentState) -> dict:
                 # 重试前清掉上一条流式正文，避免两段答案拼在一起
                 stream_bus.reset()
             try:
-                data = json.dumps(
-                    rows[: _report_visible_limit(state)], ensure_ascii=False, default=str
-                )
-                anomaly_data = _anomalies_compact(anomalies)
-                period_data = json.dumps(
-                    state.get("period_changes", [])[:5], ensure_ascii=False, default=str
-                )
                 prompt_question = question
                 if attempt:
                     prompt_question += (
                         "\n\n（上一次输出在句子中间被截断。请重新输出完整 JSON，"
                         "answer 必须完整成句并以句号结尾。）"
                     )
-                # L1：账户自身基线（对照"偏离自己多少"）；L2：行业知识库参考
-                metric_meta = {
-                    key: (str(meta.get("display_name", key)), str(meta.get("unit", "")))
-                    for key, meta in meta_store.load_metrics_config().items()
-                }
-                account_baseline = baseline_store.account_baseline_note(
-                    state.get("baselines"), metric_meta
+                report_prompt = render_prompt(
+                    "gen_report",
+                    question=prompt_question,
+                    answer_shape=answer_shape,
+                    previous_opening=previous_opening,
+                    field_legend=field_legend,
+                    date_range=date_range_text,
+                    data_scope=_data_scope_note(state),
+                    data=data,
+                    anomalies=anomaly_data,
+                    period_changes=period_data or "无",
+                    account_baseline=account_baseline,
+                    industry_reference=industry_reference,
+                    feedback=feedback_section,
                 )
-                # 输入框显式引用知识库时强制注入；否则按问句关键词路由
-                forced_docs = [
-                    item.get("value", "")
-                    for item in (state.get("user_references") or [])
-                    if isinstance(item, dict) and item.get("type") == "knowledge"
-                ]
-                if forced_docs and get_settings().knowledge_enabled:
-                    docs = [
-                        doc for doc in knowledge.load_knowledge() if doc.name in forced_docs
-                    ]
-                elif get_settings().knowledge_enabled:
-                    docs = knowledge.select_knowledge(_current_question(state))
-                else:
-                    docs = []
-                industry_reference = knowledge.format_knowledge(docs)
-                # L3：反馈回流——历史好评建议作风格正例，点踩表述作负例
-                feedback_good, feedback_bad = feedback_store.prompt_sections(
-                    _current_question(state)
-                )
-                feedback_section = "\n".join(
-                    part for part in (feedback_good, feedback_bad) if part
-                ) or "无"
-                date_start = str(state.get("date_start") or "")
-                date_end = str(state.get("date_end") or "")
-                date_range_text = (
-                    f"{date_start} 至 {date_end}" if date_start and date_end else "未指定"
-                )
-                # 回答形态：先定本轮骨架（形态只影响怎么讲，口径仍由下方规则约束）
-                shape = _answer_shape(state)
-                answer_shape = _shape_brief(shape, state)
-                previous_opening = _previous_answer_opening(state) or "无（本会话第一轮）"
+                if user_preferences and user_preferences != "无":
+                    report_prompt += (
+                        "\n\n[用户长期偏好（来自长期记忆，仅用于调整称呼/详略/排版/关注指标；"
+                        "与本轮数据冲突时以数据为准，不要主动复述）]\n" + user_preferences
+                    )
                 raw = _llm_reply(
                     _answer_system("你是短视频投放数据分析师，只输出 JSON。"),
-                    render_prompt(
-                        "gen_report",
-                        question=prompt_question,
-                        answer_shape=answer_shape,
-                        previous_opening=previous_opening,
-                        date_range=date_range_text,
-                        data_scope=_data_scope_note(state),
-                        data=data,
-                        anomalies=anomaly_data,
-                        period_changes=period_data or "无",
-                        account_baseline=account_baseline,
-                        industry_reference=industry_reference,
-                        feedback=feedback_section,
-                    ),
+                    report_prompt,
                     json_answer=True,
                     on_first=lambda: stream_bus.content(report_prefix),
                     json_mode=True,
-                    temperature=0,
+                    temperature=0.35,
                     max_tokens=1600,
                     history=state.get("history"),
                     thinking="enabled" if attempt_mode == "deep" else "disabled",
                 )
                 insight = extract_json_any(raw)
-                answer = str(
-                    insight.get("answer") or insight.get("conclusion") or ""
-                ).strip()
+                answer = _polish_answer_terms(
+                    str(insight.get("answer") or insight.get("conclusion") or "").strip()
+                )
                 # 模型可改判形态：以它实际采用的骨架为准，再决定要不要给动作
                 chosen = str(insight.get("shape") or "").strip().lower()
                 if chosen in _SHAPE_LABELS and chosen != shape:
@@ -4347,6 +4700,26 @@ def gen_report_node(state: AgentState) -> dict:
                     report_tail = _report_tail(suggestions, tail_title)
                     # 建议在 JSON 解析后才确定，流式时补发到正文末尾
                     stream_bus.content(report_tail)
+                    final_report = report_prefix + _compose_report(
+                        answer,
+                        suggestions,
+                        state.get("period_changes", []),
+                        _current_question(state),
+                        include_period=False,
+                        suggestion_title=tail_title,
+                    )
+                    if cache_enabled:
+                        answer_cache.put(
+                            cache_fp,
+                            cache_q,
+                            {
+                                "report": final_report,
+                                "shape": shape,
+                                "direct_answer": direct,
+                            },
+                            cache_ttl,
+                            cache_max,
+                        )
                     return {
                         **_answer_model_patch(),
                         **_reasoning_patch(),
@@ -4354,15 +4727,7 @@ def gen_report_node(state: AgentState) -> dict:
                         "thinking_reason": attempt_reason,
                         "direct_answer": direct,
                         "answer_shape": shape,
-                        "report": report_prefix
-                        + _compose_report(
-                            answer,
-                            suggestions,
-                            state.get("period_changes", []),
-                            _current_question(state),
-                            include_period=False,
-                            suggestion_title=tail_title,
-                        ),
+                        "report": final_report,
                         "trace": _append_trace(
                             state,
                             "gen_report",
@@ -4413,6 +4778,8 @@ def trace_log_node(state: AgentState) -> dict:
                 usage[key] += int(tokens.get(key, 0) or 0)
     record = {
         "request_id": state.get("request_id", ""),
+        # 用量归属：普通用户只统计自己的消耗，超管统计全站
+        "user_id": str(state.get("user_id") or ""),
         # 会话归属：排查多轮上下文问题时必需（缺失曾导致无法从日志核对会话）
         "session_id": state.get("session_id"),
         "question": state.get("question", ""),
@@ -4439,6 +4806,19 @@ def trace_log_node(state: AgentState) -> dict:
         "usage": usage,
         "latency_ms": round((time.time() - state.get("started_at", time.time())) * 1000, 2),
         "report": state.get("report", ""),
+        # 质量看板口径：是否命中结果缓存、是否模板降级、实际作答模型
+        "cache_hit": any(
+            isinstance(e, dict) and e.get("source") == "cache"
+            for e in (state.get("trace") or [])
+        ),
+        "fallback_used": any(
+            isinstance(e, dict)
+            and e.get("node") == "gen_report"
+            and e.get("source") == "template"
+            and "评估快速模式" not in str(e.get("note") or "")
+            for e in (state.get("trace") or [])
+        ),
+        "answer_model": state.get("answer_model") or {},
         "trace": state.get("trace", []),
     }
     try:

@@ -8,8 +8,9 @@
 - ad_stat 增加 source_table 列标识来源；手工种子数据 source_table 为空。
 - 导入数据通常是计划粒度，没有创意，creative_id 统一写 0；
 - 平台名映射到 ad_plan.channel，映射不到的平台原样小写作为 channel；
-- 演示/模拟数据源默认不并入主表（PLATFORM 含「模拟 / 演示 / mock / 测试」），
-  避免把样例数据混进真实大盘。
+- 只要导入/同步的数据标注了平台就并入主表（含「巨量引擎（模拟）」等
+  模拟源：内置 mock 数据源是默认可用数据源，不能让它同步后分析主表
+  仍停在旧日期）。未标注平台的表仍不并入，避免渠道维度出现 unknown。
 """
 
 from __future__ import annotations
@@ -38,8 +39,6 @@ CHANNEL_BY_PLATFORM = (
     ("小红书", "xiaohongshu"),
     ("xiaohongshu", "xiaohongshu"),
 )
-SKIP_PLATFORM_HINTS = ("模拟", "演示", "测试", "mock", "demo", "test")
-
 METRIC_COLUMNS = ("cost", "impression", "click", "leads", "conversion", "revenue")
 # 导入表里同一指标可能出现的列名变体
 METRIC_ALIASES = {
@@ -70,9 +69,28 @@ def channel_for(platform: str) -> str:
     return (slug.strip("_") or "unknown")[:32]
 
 
-def should_skip(platform: str) -> bool:
-    lowered = (platform or "").lower()
-    return any(hint in lowered for hint in SKIP_PLATFORM_HINTS)
+def invalidate_analysis_caches() -> None:
+    """数据主表或导入表变化后，清理所有依赖「数据截止日/表结构」的缓存。
+
+    之前各模块各自清理一部分（schema/date/allowed），漏了 coverage 与
+    freshness 的日期缓存，导致刚导完数据仍按旧截止日回答「最近 N 天」。
+    """
+    try:
+        from app.core import answer_cache, coverage, freshness, sql_guard
+
+        coverage.reset_cache()
+        freshness.reset_cache()
+        answer_cache.clear()
+        sql_guard.reset_allowed_cache()
+    except Exception as exc:  # noqa: BLE001 - 缓存清理失败不应阻断数据写入结果
+        logger.warning("invalidate analysis caches failed: %s", exc)
+    try:
+        from app.core import nodes
+
+        nodes.reset_schema_cache()
+        nodes.reset_date_cache()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("invalidate nodes caches failed: %s", exc)
 
 
 def _ensure_source_column(conn) -> None:
@@ -163,14 +181,6 @@ def sync_table(table_name: str, *, force: bool = False) -> dict[str, Any]:
                 "rows": 0,
                 "skipped": True,
                 "reason": "该表未标注平台，未并入分析主表",
-            }
-        if should_skip(platform) and not force:
-            return {
-                "table": table,
-                "platform": platform,
-                "rows": 0,
-                "skipped": True,
-                "reason": "演示/模拟数据源默认不并入主表",
             }
 
         columns = _actual_columns(conn, table)
@@ -301,6 +311,7 @@ def sync_table(table_name: str, *, force: bool = False) -> dict[str, Any]:
                 [{**item, "creative_id": _CREATIVE_SENTINEL} for item in items],
             )
 
+    invalidate_analysis_caches()
     return {
         "table": table,
         "platform": platform,

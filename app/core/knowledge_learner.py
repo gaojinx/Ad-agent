@@ -125,7 +125,12 @@ def _write_knowledge(item: LearnedKnowledge, root: Path | None = None) -> Path:
     return path
 
 
-def _learn(question: str, report: str, rows: list[dict[str, Any]]) -> None:
+def _learn(
+    question: str,
+    report: str,
+    rows: list[dict[str, Any]],
+    user_id: str = "",
+) -> None:
     global _last_run
     if _auto_knowledge_count() >= MAX_AUTO_KNOWLEDGE:
         return
@@ -135,6 +140,16 @@ def _learn(question: str, report: str, rows: list[dict[str, Any]]) -> None:
         if now - _last_run < MIN_INTERVAL_SEC:
             return
         _last_run = now
+
+    owner = (user_id or "").strip()
+    if owner:
+        try:
+            from app.core import credits
+
+            credits.ensure_can_use(owner)
+        except Exception as exc:  # noqa: BLE001 - 余额不足/记账不可用时跳过后台学习，不调用模型
+            logger.info("跳过自动学习行业知识：用户 %s 当前不可用 AI 额度（%s）", owner, exc)
+            return
 
     try:
         existing = "\n".join(
@@ -154,6 +169,18 @@ def _learn(question: str, report: str, rows: list[dict[str, Any]]) -> None:
             temperature=0,
             max_tokens=1200,
         )
+        if owner:
+            try:
+                from app.core import credits
+
+                credits.bill_ai_usage(
+                    owner,
+                    getattr(llm_client, "last_usage", None),
+                    model_info=getattr(llm_client, "last_call_model", None),
+                    note="后台自动沉淀行业知识",
+                )
+            except Exception as exc:  # noqa: BLE001 - 计费失败不打断知识沉淀
+                logger.warning("后台自动沉淀行业知识计费失败 user=%s：%s", owner, exc)
         item = _build_knowledge(extract_json_any(raw), question)
         if item is None:
             return
@@ -169,6 +196,7 @@ def schedule_learn(
     sql: str,
     report: str,
     rows: list[dict[str, Any]],
+    user_id: str = "",
 ) -> None:
     """按条件异步学习，调用方不需要等待结果。"""
     settings = get_settings()
@@ -196,7 +224,7 @@ def schedule_learn(
 
     thread = threading.Thread(
         target=_learn,
-        args=(text, report, rows),
+        args=(text, report, rows, (user_id or "").strip()),
         name="knowledge-learn",
         daemon=True,
     )

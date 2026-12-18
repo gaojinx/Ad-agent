@@ -16,13 +16,21 @@ import {
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 
-import type { ScheduledTask, ScheduledTaskPayload } from '@/api/types'
+import type { ImportedTableItem, ScheduledTask, ScheduledTaskPayload } from '@/api/types'
+import { getImportedTables } from '@/api'
+import AsyncState from '@/components/common/AsyncState.vue'
+import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useTasksStore } from '@/stores/tasks'
 
 const store = useTasksStore()
 const chatStore = useChatStore()
+const authStore = useAuthStore()
+const preferences = usePreferencesStore()
 const router = useRouter()
+/** 任务脚本通道会在服务端执行 Python，仅超级管理员可用（与后端 403 校验保持一致） */
+const canUseScript = computed(() => authStore.isSuperAdmin || !authStore.authEnabled)
 
 /** 常用执行问题预设，点击填入输入框 */
 const QUESTION_PRESETS = [
@@ -32,7 +40,6 @@ const QUESTION_PRESETS = [
 ]
 
 const TASK_DRAFT_KEY = 'ad-agent:task-draft'
-const FAILED_NOTICE_KEY = 'ad-agent:notified-task-failures'
 
 const keyword = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
@@ -52,6 +59,12 @@ const filteredTasks = computed(() => {
   })
 })
 
+const headerSummary = computed(() => {
+  if (store.loaded) return `共 ${store.activeCount} 个启用中。`
+  if (store.loadError) return '任务列表加载失败'
+  return '正在加载任务…'
+})
+
 const editorVisible = ref(false)
 const editingId = ref('')
 const saving = ref(false)
@@ -69,6 +82,10 @@ function openScript(task: ScheduledTask): void {
 
 /** 没有脚本：跳到任务对话，让 AI 按任务问题生成；已有草稿：打开预览。 */
 function scriptizeTask(task: ScheduledTask): void {
+  if (!canUseScript.value) {
+    ElMessage.warning('任务脚本通道仅超级管理员可用')
+    return
+  }
   if (task.script) {
     openScript(task)
     return
@@ -103,7 +120,30 @@ const draft = reactive<ScheduledTaskPayload>({
 })
 
 /** 数据源同步配置（创建后需在任务卡切到「数据同步」通道才会按 sync 执行） */
-const SYNC_SOURCES = [{ value: 'mock_oceanengine', label: '巨量引擎（模拟契约）' }]
+const SYNC_SOURCES = [
+  { value: 'mock_oceanengine', label: '巨量引擎（模拟契约）' },
+  { value: 'oceanengine', label: '巨量引擎（真实 API）' },
+]
+
+/** 已导入的表，作为同步任务目标表的候选 */
+const syncTables = ref<ImportedTableItem[]>([])
+
+async function loadSyncTables(): Promise<void> {
+  try {
+    syncTables.value = (await getImportedTables()).items
+  } catch {
+    syncTables.value = []
+  }
+}
+
+/** 选表时把展示名、回看天数一起带出来，表名仍可手输 */
+function onSyncTableChange(tableName: string): void {
+  if (!draft.sync) return
+  const target = syncTables.value.find((item) => item.table_name === tableName)
+  if (target && !(draft.sync.display_name ?? '').trim()) {
+    draft.sync.display_name = target.display_name || target.table_name
+  }
+}
 
 const WEEKDAY_OPTIONS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
@@ -135,9 +175,48 @@ function resetDraft(): void {
   draft.enabled = true
 }
 
+/** 从问题里去掉客套动词，作为任务名默认值。 */
+function autoNameFromQuestion(question: string): string {
+  const text = question
+    .trim()
+    .replace(/^(帮我|请|麻烦|给我|看看|看下|看一下|生成|做一份|出一份|输出)+/g, '')
+    .replace(/[。！？，、,.!?；;]+$/g, '')
+    .replace(/\s+/g, ' ')
+  return text.length > 20 ? text.slice(0, 20) : text
+}
+
+/** 问题描述里带了节奏（日报/周报/工作日），就顺手把频率与时间改对。 */
+function autoScheduleFromQuestion(question: string): void {
+  if (editingId.value) return
+  if (draft.frequency !== 'daily' || draft.time !== '09:00') return
+  if (/周报|每周|按周/.test(question)) {
+    draft.frequency = 'weekly'
+    draft.weekday = 0
+  } else if (/工作日/.test(question)) {
+    draft.frequency = 'weekdays'
+  }
+}
+
+/** 只在用户还没手填名称时补默认名，不覆盖已有输入。 */
+function onQuestionBlur(): void {
+  const question = draft.question.trim()
+  if (!question) return
+  if (!draft.name.trim() || draft.name === '定时分析任务') {
+    draft.name = autoNameFromQuestion(question)
+  }
+  autoScheduleFromQuestion(question)
+}
+
+function applyPreset(preset: { label: string; question: string }): void {
+  draft.question = preset.question
+  if (!draft.name.trim()) draft.name = preset.label
+  autoScheduleFromQuestion(preset.question)
+}
+
 function openCreate(): void {
   editingId.value = ''
   resetDraft()
+  void loadSyncTables()
   editorVisible.value = true
 }
 
@@ -150,6 +229,7 @@ function openEdit(task: ScheduledTask): void {
   draft.weekday = task.weekday ?? 0
   draft.time = task.time
   draft.enabled = task.enabled
+  if (draft.sync) void loadSyncTables()
   editorVisible.value = true
 }
 
@@ -157,6 +237,7 @@ function onSyncToggle(checked: boolean | string | number): void {
   draft.sync = checked
     ? { source: SYNC_SOURCES[0].value, table_name: '', display_name: '', lookback_days: 7 }
     : null
+  if (draft.sync && !syncTables.value.length) void loadSyncTables()
 }
 
 function validateDraft(): string | null {
@@ -219,19 +300,102 @@ function viewTaskConversation(task: ScheduledTask): void {
 }
 
 /** 运行：先进入任务对话显示运行中，执行结束后原地刷新报告。 */
-async function runTaskNow(task: ScheduledTask): Promise<void> {
+async function runTaskNow(
+  task: ScheduledTask,
+  options?: { date_start: string; date_end: string },
+): Promise<void> {
   chatStore.openTaskRun(task)
   void router.push('/chat')
-  const result = await store.run(task)
+  const result = await store.run(task, options)
   chatStore.completeTaskRun(result.task, result)
+}
+
+/** 本地日期字符串（YYYY-MM-DD），用于补数默认区间 */
+function localDateText(daysAgo: number): string {
+  const d = new Date()
+  d.setHours(12, 0, 0, 0)
+  d.setDate(d.getDate() - daysAgo)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function disableFutureDate(value: Date): boolean {
+  const today = new Date()
+  today.setHours(23, 59, 59, 999)
+  return value.getTime() > today.getTime()
+}
+
+const backfillVisible = ref(false)
+const backfillTaskId = ref('')
+const backfillStart = ref('')
+const backfillEnd = ref('')
+const backfillTask = computed(
+  () => store.tasks.find((item) => item.id === backfillTaskId.value) ?? null,
+)
+
+const BACKFILL_PRESETS = [
+  { days: 3, label: '最近 3 天' },
+  { days: 7, label: '最近 7 天' },
+  { days: 30, label: '最近 30 天' },
+]
+
+/** 补数区间按自然日计算（含起止两天）；报表通常 T+1，默认补到昨天 */
+const backfillDays = computed(() => {
+  if (!backfillStart.value || !backfillEnd.value || backfillStart.value > backfillEnd.value) return 0
+  const start = new Date(`${backfillStart.value}T00:00:00`).getTime()
+  const end = new Date(`${backfillEnd.value}T00:00:00`).getTime()
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return 0
+  return Math.round((end - start) / 86400000) + 1
+})
+
+const backfillError = computed(() => {
+  if (!backfillStart.value || !backfillEnd.value) return '请选择补数的开始日期和结束日期'
+  if (backfillStart.value > backfillEnd.value) return '开始日期不能晚于结束日期'
+  if (backfillDays.value > 90) return '单次补数最多 90 天，请分段补数'
+  return ''
+})
+
+const activeBackfillPreset = computed(() => {
+  if (!backfillStart.value || !backfillEnd.value) return 0
+  return (
+    BACKFILL_PRESETS.find(
+      (preset) =>
+        backfillStart.value === localDateText(preset.days) &&
+        backfillEnd.value === localDateText(1),
+    )?.days ?? 0
+  )
+})
+
+function setBackfillPreset(days: number): void {
+  backfillStart.value = localDateText(days)
+  backfillEnd.value = localDateText(1)
+}
+
+function openBackfill(task: ScheduledTask): void {
+  backfillTaskId.value = task.id
+  setBackfillPreset(7)
+  backfillVisible.value = true
+}
+
+async function submitBackfill(): Promise<void> {
+  if (!backfillTask.value || backfillError.value) {
+    if (backfillError.value) ElMessage.warning(backfillError.value)
+    return
+  }
+  const task = backfillTask.value
+  const options = { date_start: backfillStart.value, date_end: backfillEnd.value }
+  backfillVisible.value = false
+  await runTaskNow(task, options)
 }
 
 /** 读取问数页「设为定时任务」带入的草稿，打开即预填 */
 function consumeTaskDraft(): boolean {
   try {
-    const raw = window.localStorage.getItem(TASK_DRAFT_KEY)
+    const raw = window.sessionStorage.getItem(TASK_DRAFT_KEY)
     if (!raw) return false
-    window.localStorage.removeItem(TASK_DRAFT_KEY)
+    window.sessionStorage.removeItem(TASK_DRAFT_KEY)
     const draftData = JSON.parse(raw) as { name?: string; question?: string }
     if (draftData.question?.trim()) {
       resetDraft()
@@ -249,12 +413,9 @@ function consumeTaskDraft(): boolean {
 function notifyFailedTasks(): void {
   const failed = store.tasks.filter((task) => task.last_status === 'failed')
   if (!failed.length) return
-  let seen: string[] = []
-  try {
-    seen = JSON.parse(window.localStorage.getItem(FAILED_NOTICE_KEY) ?? '[]') as string[]
-  } catch {
-    seen = []
-  }
+  const seen = Array.isArray(preferences.prefs.notified_task_failures)
+    ? preferences.prefs.notified_task_failures
+    : []
   const fresh = failed.filter((task) => !seen.includes(task.id))
   for (const task of fresh) {
     chatStore.pushNotice(
@@ -266,10 +427,8 @@ function notifyFailedTasks(): void {
   // 仍失败的保留已提醒标记，已恢复成功的不保留（下次再失败会重新提醒）
   const stillFailed = failed.map((task) => task.id)
   const next = [...new Set([...seen.filter((id) => stillFailed.includes(id)), ...stillFailed])]
-  try {
-    window.localStorage.setItem(FAILED_NOTICE_KEY, JSON.stringify(next))
-  } catch {
-    /* localStorage 不可用时忽略 */
+  if (JSON.stringify(next) !== JSON.stringify(seen)) {
+    preferences.set({ notified_task_failures: next })
   }
 }
 
@@ -289,18 +448,30 @@ onActivated(() => {
 </script>
 
 <template>
-  <div class="tasks-view" v-loading="store.loading">
+  <div class="tasks-view" v-loading="store.loading && store.loaded">
     <div class="tasks-inner">
       <header class="page-head">
         <div class="page-title">
           <h1>定时任务</h1>
-          <p>共 {{ store.activeCount }} 个启用中。</p>
+          <p>{{ headerSummary }}</p>
         </div>
         <div class="page-actions">
           <el-button type="primary" :icon="Plus" @click="openCreate">新建任务</el-button>
         </div>
       </header>
 
+      <div v-if="store.loading && !store.loaded" class="list-panel">
+        <AsyncState variant="loading" title="正在加载定时任务…" />
+      </div>
+      <div v-else-if="store.loadError && !store.loaded" class="list-panel">
+        <AsyncState
+          variant="error"
+          title="定时任务加载失败"
+          :description="store.loadError"
+          @retry="store.load()"
+        />
+      </div>
+      <template v-else>
       <div class="list-toolbar">
         <el-input
           v-model="keyword"
@@ -321,10 +492,19 @@ onActivated(() => {
           <el-option label="工作日" value="weekdays" />
           <el-option label="每周" value="weekly" />
         </el-select>
-        <el-button class="toolbar-end" :icon="Refresh" :loading="store.loading" @click="store.load()">
-          刷新
+        <el-button class="toolbar-end" :loading="store.loading" @click="store.load()">
+          <el-icon><Refresh /></el-icon>刷新
         </el-button>
       </div>
+
+      <AsyncState
+        v-if="store.loadError"
+        inline
+        variant="error"
+        title="刷新失败，显示的是上次加载的任务"
+        :description="store.loadError"
+        @retry="store.load()"
+      />
 
       <div class="list-panel">
         <div class="list-panel-scroll">
@@ -343,7 +523,7 @@ onActivated(() => {
                 <el-tooltip
                   content="复制任务标识，可在对话里直接引用"
                   placement="top"
-                  :show-after="150"
+                  :show-after="0"
                 >
                   <button
                     class="task-code"
@@ -380,25 +560,25 @@ onActivated(() => {
               <p class="task-question" :title="task.question">{{ task.question }}</p>
             </div>
 
-            <div class="list-cell">
+            <div class="list-cell" data-label="频率">
               <div class="list-cell-strong">{{ frequencyLabel(task.frequency, task.weekday) }}</div>
               <div class="list-cell-sub">{{ task.time }}</div>
             </div>
 
-            <div class="list-cell">
+            <div class="list-cell" data-label="状态">
               <span class="state-badge" :class="{ off: !task.enabled }">
                 {{ task.enabled ? '启用' : '停用' }}
               </span>
             </div>
 
-            <div class="list-cell">
+            <div class="list-cell" data-label="上次运行">
               <div class="list-cell-strong">{{ splitTime(task.last_run_at).date }}</div>
               <div class="list-cell-sub">{{ splitTime(task.last_run_at).clock }}</div>
               <el-tooltip
                 v-if="task.last_status === 'failed' && task.last_error"
                 :content="task.last_error"
                 placement="top"
-                :show-after="150"
+                :show-after="0"
               >
                 <el-tag size="small" effect="light" type="danger" class="task-status-tag">
                   失败
@@ -415,13 +595,14 @@ onActivated(() => {
               </el-tag>
             </div>
 
-            <div class="list-cell">
+            <div class="list-cell" data-label="下次运行">
               <div class="list-cell-strong">{{ splitTime(task.next_run_at).date }}</div>
               <div class="list-cell-sub">{{ splitTime(task.next_run_at).clock }}</div>
             </div>
 
             <div class="list-cell list-actions">
               <button
+                v-if="canUseScript"
                 class="row-action script"
                 type="button"
                 :title="task.script ? '查看并确认 Python 脚本' : '在对话里把任务固化成 Python 脚本'"
@@ -447,6 +628,16 @@ onActivated(() => {
               >
                 <el-icon :size="14"><Refresh /></el-icon>
                 {{ task.execution_mode === 'sync' ? `同步·${task.sync_last_date?.slice(5) || '待跑'}` : '启用同步' }}
+              </button>
+              <button
+                v-if="task.sync"
+                class="row-action"
+                type="button"
+                title="指定日期区间重新拉取并写回（不改变同步水位）"
+                :disabled="!!store.runningId || store.modeBusy === task.id"
+                @click="openBackfill(task)"
+              >
+                <el-icon :size="14"><Refresh /></el-icon>补数
               </button>
               <button
                 class="row-action"
@@ -502,11 +693,19 @@ onActivated(() => {
             </div>
           </div>
 
-          <p v-if="!filteredTasks.length" class="list-empty">
-            {{ store.tasks.length ? '没有匹配的任务' : '暂无定时任务。' }}
-          </p>
+          <AsyncState
+            v-if="!filteredTasks.length"
+            variant="empty"
+            :title="store.tasks.length ? '没有匹配的任务' : '暂无定时任务'"
+            :description="
+              store.tasks.length
+                ? '换个关键词，或调整状态与频率筛选试试。'
+                : '点击右上角「新建任务」，让常用分析每天自动生成报告。'
+            "
+          />
         </div>
       </div>
+      </template>
     </div>
 
     <el-dialog
@@ -527,7 +726,7 @@ onActivated(() => {
               size="small"
               effect="plain"
               class="preset-tag"
-              @click="draft.question = preset.question"
+              @click="applyPreset(preset)"
             >
               {{ preset.label }}
             </el-tag>
@@ -538,6 +737,7 @@ onActivated(() => {
             :rows="3"
             maxlength="500"
             placeholder="例如：生成昨日投放日报"
+            @blur="onQuestionBlur"
           />
         </el-form-item>
         <el-form-item>
@@ -558,7 +758,23 @@ onActivated(() => {
               </el-select>
             </el-form-item>
             <el-form-item label="目标表名（imp_ 前缀）">
-              <el-input v-model="draft.sync.table_name" placeholder="例如 oe_daily" maxlength="60" />
+              <el-select
+                v-model="draft.sync.table_name"
+                class="full-width"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                placeholder="选择已导入的表，或直接输入表名"
+                @change="onSyncTableChange"
+              >
+                <el-option
+                  v-for="item in syncTables"
+                  :key="item.table_name"
+                  :label="`${item.display_name || item.table_name} · ${item.table_name}（${item.row_count} 行）`"
+                  :value="item.table_name"
+                />
+              </el-select>
             </el-form-item>
           </div>
           <div class="form-grid">
@@ -708,6 +924,7 @@ onActivated(() => {
       <template #footer>
         <el-button @click="scriptVisible = false">关闭</el-button>
         <el-button
+          v-if="canUseScript"
           :loading="store.scriptingId === scriptTask?.id"
           :disabled="!!store.scriptingId"
           @click="regenerateScript"
@@ -715,7 +932,7 @@ onActivated(() => {
           重新生成脚本
         </el-button>
         <el-button
-          v-if="scriptTask?.execution_mode !== 'script'"
+          v-if="canUseScript && scriptTask?.execution_mode !== 'script'"
           type="primary"
           :loading="store.modeBusy === scriptTask?.id"
           :disabled="scriptTask?.script_status !== 'ready'"
@@ -732,5 +949,245 @@ onActivated(() => {
         </el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="backfillVisible"
+      title="手动补数"
+      width="min(460px, 94vw)"
+      append-to-body
+    >
+      <div v-if="backfillTask" class="backfill-form">
+        <div class="backfill-head">
+          <p class="backfill-task-name">{{ backfillTask.name }}</p>
+          <span class="backfill-watermark">
+            当前水位 {{ backfillTask.sync_last_date || '尚未同步' }} · 补数后保持不变
+          </span>
+        </div>
+        <p class="backfill-hint">
+          按指定日期区间重新从数据源拉取并幂等写回目标表；只覆盖所选日期的数据，数据源报表通常为 T+1，建议补到昨天。
+        </p>
+
+        <div class="backfill-presets" role="group" aria-label="快捷区间">
+          <button
+            v-for="preset in BACKFILL_PRESETS"
+            :key="preset.days"
+            type="button"
+            class="backfill-preset"
+            :class="{ active: activeBackfillPreset === preset.days }"
+            @click="setBackfillPreset(preset.days)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+
+        <div class="backfill-range">
+          <el-date-picker
+            v-model="backfillStart"
+            type="date"
+            value-format="YYYY-MM-DD"
+            format="YYYY-MM-DD"
+            placeholder="开始日期"
+            :disabled-date="disableFutureDate"
+            aria-label="开始日期"
+            class="backfill-date"
+          />
+          <span class="backfill-sep">至</span>
+          <el-date-picker
+            v-model="backfillEnd"
+            type="date"
+            value-format="YYYY-MM-DD"
+            format="YYYY-MM-DD"
+            placeholder="结束日期"
+            :disabled-date="disableFutureDate"
+            aria-label="结束日期"
+            class="backfill-date"
+          />
+        </div>
+
+        <p v-if="backfillError" class="backfill-error" role="alert">{{ backfillError }}</p>
+        <p v-else class="backfill-summary">
+          将补数 <strong>{{ backfillDays }} 天</strong>：{{ backfillStart }} ~ {{ backfillEnd }}
+          <span class="backfill-summary-sub">（最多 90 天；空窗口不会推进水位）</span>
+        </p>
+        <p class="backfill-note">开始后会跳到任务对话并显示本次补数报告。</p>
+      </div>
+      <template #footer>
+        <el-button @click="backfillVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="store.runningId === backfillTaskId"
+          :disabled="!!backfillError || !!store.runningId"
+          @click="submitBackfill"
+        >
+          开始补数
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
+
+<style scoped>
+/* 窄屏把任务表改成卡片：状态、时间和操作不再藏在横向滚动里 */
+.backfill-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.backfill-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.backfill-task-name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.backfill-watermark {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--app-bg);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.backfill-hint,
+.backfill-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.backfill-note {
+  font-size: 12px;
+}
+.backfill-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.backfill-preset {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.backfill-preset:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--brand) 36%, var(--border));
+}
+.backfill-preset.active {
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 40%, var(--border));
+  background: var(--brand-soft);
+  font-weight: 600;
+}
+.backfill-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.backfill-date {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+.backfill-sep {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+.backfill-summary,
+.backfill-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.backfill-summary {
+  color: var(--text);
+}
+.backfill-summary strong {
+  color: var(--brand);
+}
+.backfill-summary-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.backfill-error {
+  color: #b91c1c;
+}
+
+@media (max-width: 480px) {
+  .backfill-range {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .backfill-date {
+    width: 100%;
+  }
+  .backfill-sep {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .task-head {
+    display: none;
+  }
+
+  .task-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px 14px;
+    align-items: start;
+    min-width: 0;
+    padding: 14px;
+  }
+
+  .task-row .task-main {
+    grid-column: 1 / -1;
+  }
+
+  .task-row .list-cell[data-label]::before {
+    display: block;
+    margin-bottom: 3px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    content: attr(data-label);
+  }
+
+  .task-row .task-name {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .task-row .list-actions {
+    grid-column: 1 / -1;
+    margin-top: 2px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-muted);
+    gap: 4px;
+  }
+
+  .task-row .row-action {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .task-row .task-status-tag {
+    margin-top: 4px;
+  }
+}
+</style>

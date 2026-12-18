@@ -33,7 +33,8 @@ def test_rate_limit_returns_429(monkeypatch):
     assert first.status_code != 429
     assert second.status_code != 429
     assert third.status_code == 429
-    assert third.json()["code"] == "rate_limited"
+    assert "请求过于频繁" in third.json()["code"]
+    assert third.json()["code"] == third.json()["detail"]
     assert third.headers.get("access-control-allow-origin") in (None, "http://127.0.0.1:5173")
 
 

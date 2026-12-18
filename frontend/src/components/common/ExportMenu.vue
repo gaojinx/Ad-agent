@@ -23,9 +23,10 @@ const props = withDefaults(
     report?: string
     dateStart?: string
     dateEnd?: string
+    sourceNote?: string
     size?: 'small' | 'default' | 'large'
   }>(),
-  { title: '投放数据', question: '', report: '', dateStart: '', dateEnd: '', size: 'small' },
+  { title: '投放数据', question: '', report: '', dateStart: '', dateEnd: '', sourceNote: '', size: 'small' },
 )
 
 const exporting = ref(false)
@@ -48,6 +49,7 @@ async function onCommand(command: string | number | object): Promise<void> {
       report: props.report,
       dateStart: props.dateStart,
       dateEnd: props.dateEnd,
+      sourceNote: props.sourceNote,
       columns: props.columns,
       rows,
     })

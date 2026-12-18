@@ -41,7 +41,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install \
             "langgraph>=0.2.60" "langchain-core>=0.3.15" "openai>=1.50.0" "prometheus-client>=0.20" \
-            "mcp>=1.9" \
+            "mcp>=1.9" "redis>=5.0" \
             "pydantic>=2.8" "pydantic-settings>=2.5" "sqlalchemy>=2.0" \
             "pymysql>=1.1" "sqlglot>=25.0" "pandas>=2.2" "numpy>=1.26" \
             "openpyxl>=3.1" "xlrd>=2.0" "pypdf>=5.0" "python-docx>=1.1" "reportlab>=4.0" "python-multipart>=0.0.9" \
@@ -91,3 +91,16 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        run: docker build -f deploy/Dockerfile -t ad-agent:ci .
+
+      - name: Build frontend image
+        run: docker build -t ad-agent-frontend:ci frontend

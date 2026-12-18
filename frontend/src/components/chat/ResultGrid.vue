@@ -9,6 +9,8 @@ import type {
   ValueFormatterParams,
 } from 'ag-grid-community'
 import { AgGridVue } from 'ag-grid-vue3'
+import 'ag-grid-community/styles/ag-grid.css'
+import 'ag-grid-community/styles/ag-theme-quartz.css'
 import type { EChartsCoreOption } from 'echarts/core'
 
 import type { ColumnMeta } from '@/api/types'
@@ -38,6 +40,7 @@ const props = defineProps<{
   report?: string
   dateStart?: string
   dateEnd?: string
+  sourceNote?: string
 }>()
 const emit = defineEmits<{ (event: 'drill', question: string): void }>()
 
@@ -174,16 +177,32 @@ const DRILL_LABELS: Record<string, string> = {
   title: '创意',
 }
 const METRIC_TYPES = ['currency', 'percent', 'number']
+const DATE_KEYS = ['date', 'stat_date', 'day', 'dt']
+
+function hasValue(value: unknown): boolean {
+  return value !== null && value !== undefined && String(value).trim() !== ''
+}
+
+function isMetricKey(key: string): boolean {
+  const meta = metaMap.value.get(key)
+  return Boolean(meta && METRIC_TYPES.includes(meta.type))
+}
+
+function isDateKey(key: string, value: unknown): boolean {
+  if (DATE_KEYS.includes(key.toLowerCase())) return true
+  if (metaMap.value.get(key)?.type === 'date') return true
+  return /^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(String(value ?? '').trim())
+}
 
 /** 把该行的指标列拼成「消耗 ¥xxx、线索数 xxx」形式，供追问携带上下文 */
-function rowMetrics(row: Record<string, unknown>): string {
+function rowMetrics(row: Record<string, unknown>, excludeKey = ''): string {
   const parts: string[] = []
   for (const key of props.columns) {
-    if (DRILL_KEYS.includes(key)) continue
+    if (key === excludeKey || DRILL_KEYS.includes(key) || isDateKey(key, row[key])) continue
     const meta = metaMap.value.get(key)
     if (!meta || !METRIC_TYPES.includes(meta.type)) continue
     const value = row[key]
-    if (value === null || value === undefined || value === '') continue
+    if (!hasValue(value)) continue
     parts.push(`${displayLabel(key, meta.label)} ${formatCell(value, meta)}`)
     if (parts.length >= 6) break
   }
@@ -191,25 +210,55 @@ function rowMetrics(row: Record<string, unknown>): string {
 }
 
 function drillQuestion(row: Record<string, unknown>, columnId?: string): string | null {
-  // 双击的是哪一列就以哪一列为对象；点在指标列上则退回该行的主体对象
-  const key = DRILL_KEYS.find((item) => item === columnId) ?? DRILL_KEYS.find((item) => {
-    const value = row[item]
-    return value !== null && value !== undefined && value !== ''
-  })
-  if (!key) return null
-  const raw = row[key]
-  if (raw === null || raw === undefined || raw === '') return null
-  const name = key === 'channel' ? cellLabel(String(raw)) : String(raw)
-  const label = DRILL_LABELS[key] ?? '对象'
   const range = props.period?.trim()
-  const metrics = rowMetrics(row)
-  // 点在渠道 / 创意上时，把所属计划一并带上，避免指标被误读成渠道汇总
-  const planName = row.plan_name ? String(row.plan_name) : ''
-  const extra = key !== 'plan_name' && key !== 'plan_id' && planName ? `、计划「${planName}」` : ''
-  const subject = `${label}「${name}」${extra}${metrics ? `（${metrics}）` : ''}`
-  return range
-    ? `基于 ${range} 的数据，${subject}的每日消耗和线索成本趋势，并分析原因`
-    : `近 7 天${subject}的每日消耗和线索成本趋势，并分析原因`
+  // 1. 计划 / 渠道 / 创意行：双击哪一列就以哪一列为对象，点在指标列上则退回该行的主体对象
+  const drillKey =
+    (columnId && DRILL_KEYS.includes(columnId) && hasValue(row[columnId]) ? columnId : '') ||
+    DRILL_KEYS.find((key) => hasValue(row[key])) ||
+    ''
+  if (drillKey) {
+    const name = drillKey === 'channel' ? cellLabel(String(row[drillKey])) : String(row[drillKey])
+    const label = DRILL_LABELS[drillKey] ?? '对象'
+    const metrics = rowMetrics(row)
+    // 点在渠道 / 创意上时，把所属计划一并带上，避免指标被误读成渠道汇总
+    const planName = row.plan_name ? String(row.plan_name) : ''
+    const extra = drillKey !== 'plan_name' && drillKey !== 'plan_id' && planName ? `、计划「${planName}」` : ''
+    const subject = `${label}「${name}」${extra}${metrics ? `（${metrics}）` : ''}`
+    return range
+      ? `基于 ${range} 的数据，${subject}的每日消耗和线索成本趋势，并分析原因`
+      : `近 7 天${subject}的每日消耗和线索成本趋势，并分析原因`
+  }
+
+  // 2. 无计划 / 渠道 / 创意的结果表（如按日趋势）：以双击的维度单元格或该行首个文本维度为准
+  const clickedDim = columnId && !isMetricKey(columnId) && hasValue(row[columnId]) ? columnId : ''
+  const dimensionKey =
+    clickedDim || props.columns.find((key) => !isMetricKey(key) && hasValue(row[key])) || ''
+  if (dimensionKey) {
+    const metrics = rowMetrics(row)
+    const metricNote = metrics ? `（${metrics}）` : ''
+    if (isDateKey(dimensionKey, row[dimensionKey])) {
+      const day = String(row[dimensionKey]).trim()
+      return `基于 ${day} 的数据${metricNote}，按计划、渠道、创意拆解消耗和线索成本，找出主要贡献和异常并分析原因`
+    }
+    const name = dimensionKey === 'channel' ? cellLabel(String(row[dimensionKey])) : String(row[dimensionKey])
+    const label = displayLabel(dimensionKey, metaMap.value.get(dimensionKey)?.label)
+    const subject = `${label}「${name}」${metricNote}`
+    return range
+      ? `基于 ${range} 的数据，${subject}的每日消耗和线索成本趋势，并分析原因`
+      : `近 7 天${subject}的每日消耗和线索成本趋势，并分析原因`
+  }
+
+  // 3. 纯汇总指标行（整行没有维度）：围绕双击的指标提问
+  const metricKey =
+    (columnId && isMetricKey(columnId) && hasValue(row[columnId]) ? columnId : '') ||
+    props.columns.find((key) => isMetricKey(key) && hasValue(row[key])) ||
+    ''
+  if (!metricKey) return null
+  const label = displayLabel(metricKey, metaMap.value.get(metricKey)?.label)
+  const value = formatCell(row[metricKey], metaMap.value.get(metricKey))
+  const others = rowMetrics(row, metricKey)
+  const scope = range ? `${range} 的数据` : '当前结果'
+  return `基于 ${scope}，${label}为 ${value}${others ? `（${others}）` : ''}，按计划、渠道、创意拆解并分析原因`
 }
 
 function onCellDoubleClicked(event: CellDoubleClickedEvent): void {
@@ -321,6 +370,35 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
     ],
   }
 })
+
+/** 回答可追溯：定位到指定结果行（自动切回表格、翻到所在页并闪烁高亮） */
+function focusRow(index: number): void {
+  const api = gridApi.value
+  if (!api || index < 0 || index >= props.rows.length) return
+  if (viewMode.value !== 'table') viewMode.value = 'table'
+  const target = Math.floor(index)
+  const pageSize = Number(api.paginationGetPageSize?.() || 50)
+  if (pagination.value && pageSize > 0) {
+    api.paginationGoToPage?.(Math.floor(target / pageSize))
+  }
+  window.setTimeout(() => {
+    try {
+      api.ensureIndexVisible(target, 'middle')
+      let node = api.getDisplayedRowAtIndex?.(target)
+      if (!node) {
+        api.forEachNode((item) => {
+          if (item.rowIndex === target) node = item
+        })
+      }
+      if (node) api.flashCells({ rowNodes: [node] })
+    } catch {
+      // 定位失败不影响查看，只忽略高亮
+    }
+    gridEl.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, 80)
+}
+
+defineExpose({ focusRow })
 </script>
 
 <template>
@@ -354,6 +432,7 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
             :report="report"
             :date-start="dateStart"
             :date-end="dateEnd"
+            :source-note="sourceNote"
           />
         </span>
         <el-radio-group v-if="chartable" v-model="viewMode" size="small" @mouseenter="prefetchChart">
@@ -404,7 +483,7 @@ const chartOption = computed<EChartsCoreOption | null>(() => {
       </Transition>
     </div>
     <p
-      v-if="rows.length && dimensionColumn"
+      v-if="rows.length"
       class="drill-hint"
       :class="{ 'is-placeholder': viewMode !== 'table' }"
     >

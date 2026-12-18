@@ -25,6 +25,10 @@ config/scheduler.lock
 config/skill_trash/
 config/skill_trash_index.json
 config/attachments/
+# 运行时状态/分享记录/知识巩固备份：应用自建，不入库
+config/data_alert_state.json
+config/shares.json
+config/knowledge/_backup/
 config/import_drop/
 config/import_drop_state.json
 

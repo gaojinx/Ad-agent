@@ -17,17 +17,25 @@ import { ElMessage } from 'element-plus'
 import AnswerCard from '@/components/chat/AnswerCard.vue'
 import ContextCarryCard from '@/components/chat/ContextCarryCard.vue'
 import QuestionComposer from '@/components/chat/QuestionComposer.vue'
+import BrandMark from '@/components/common/BrandMark.vue'
 import { WELCOME_GROUPS } from '@/constants/examples'
 import type { AttachmentMeta, ChatReference, QuoteRef, ThinkingMode } from '@/api/types'
 import type { ChatMessage, QueuedItem } from '@/stores/chat'
+import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useHealthStore } from '@/stores/health'
 import { useTasksStore } from '@/stores/tasks'
 
 const store = useChatStore()
+const authStore = useAuthStore()
 const tasksStore = useTasksStore()
 const router = useRouter()
 const healthStore = useHealthStore()
+
+/** 积分用完（超级管理员 / 单机模式不受限）：输入框上方给出明确提示，并阻止发送 */
+const creditsBlocked = computed(
+  () => authStore.authEnabled && authStore.loggedIn && !authStore.hasCredits,
+)
 
 /** 当前模型窗口占用，用于任务上下文条上的轻量提示 */
 const contextWindowLabel = computed(() => {
@@ -140,6 +148,10 @@ function onSubmit(
   references?: ChatReference[],
   thinkingMode?: ThinkingMode,
 ): void {
+  if (creditsBlocked.value) {
+    ElMessage.warning('积分不足，请联系超级管理员分配积分')
+    return
+  }
   const refs = [...(references ?? [])]
   const task = store.activeTask
   if (task && !refs.some((item) => item.type === 'task') && refs.length < 6) {
@@ -217,13 +229,13 @@ function removeQuestion(message: ChatMessage): void {
   if (store.removePair(message.id)) ElMessage.success('已删除该组问答')
 }
 
-/** 把这个问题变成定时任务：草稿写入 localStorage，任务页打开编辑器 */
+/** 把这个问题变成定时任务：草稿写入 sessionStorage（仅当前标签页），任务页打开编辑器 */
 function scheduleFromQuestion(message: ChatMessage): void {
   const name = message.text.trim().slice(0, 30) || '定时分析任务'
   try {
-    window.localStorage.setItem('ad-agent:task-draft', JSON.stringify({ name, question: message.text }))
+    window.sessionStorage.setItem('ad-agent:task-draft', JSON.stringify({ name, question: message.text }))
   } catch {
-    /* localStorage 不可用时忽略，仅跳转 */
+    /* sessionStorage 不可用时忽略，仅跳转 */
   }
   void router.push('/tasks')
 }
@@ -269,11 +281,26 @@ function scrollToLatest(): void {
   if (element) element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' })
 }
 
+/** 空会话显示欢迎卡：矮屏下欢迎卡高于可视区，保持在顶部，避免自动贴底裁掉标题和首组示例 */
+function scrollToWelcomeTop(): void {
+  if (bottomFrame) {
+    window.cancelAnimationFrame(bottomFrame)
+    bottomFrame = 0
+  }
+  const element = scroller.value
+  if (element) element.scrollTop = 0
+}
+
+function alignConversationScroll(): void {
+  if (store.hasMessages) scrollToBottom()
+  else scrollToWelcomeTop()
+}
+
 watch(
   () => store.messages.length,
   () => {
     atBottom.value = true
-    void nextTick(scrollToBottom)
+    void nextTick(alignConversationScroll)
   },
 )
 
@@ -292,12 +319,12 @@ watch(
   },
 )
 
-// 切换对话后回到最新消息
+// 切换对话后：有消息回到最新消息，空会话回到欢迎卡顶部
 watch(
   () => store.activeConversationId,
   () => {
     atBottom.value = true
-    void nextTick(scrollToBottom)
+    void nextTick(alignConversationScroll)
   },
 )
 
@@ -314,11 +341,13 @@ onMounted(() => {
       const height = Math.round(entries[0]?.borderBoxSize?.[0]?.blockSize ?? composerWrap.value?.offsetHeight ?? 0)
       if (height > 0) composerH.value = height
       // 留白随 CSS 变量更新后，再贴底，避免输入框长高时遮住最后一屏内容
-      if (atBottom.value) void nextTick(scrollToBottom)
+      if (atBottom.value && store.hasMessages) void nextTick(scrollToBottom)
     })
     composerObserver.observe(composerWrap.value)
     composerH.value = composerWrap.value.offsetHeight
   }
+  // 首次挂载时输入框高度变化会触发上面的观察回调；空会话保持欢迎卡在顶部
+  if (!store.hasMessages) void nextTick(scrollToWelcomeTop)
 })
 
 onBeforeUnmount(() => {
@@ -335,7 +364,7 @@ onActivated(() => {
   const pending = store.takePendingPrefill()
   if (pending) fillComposer(pending)
   atBottom.value = true
-  void nextTick(scrollToBottom)
+  void nextTick(alignConversationScroll)
 })
 
 // 右侧面板搜索结果点击后，滚动到对应消息并闪烁提示
@@ -382,7 +411,7 @@ watch(
     <div ref="scroller" class="chat-scroll" @scroll="onScroll">
       <div class="chat-inner">
         <div v-if="store.activeTask" class="chat-task-context">
-          <el-tooltip content="复制任务标识" placement="top" :show-after="150">
+          <el-tooltip content="复制任务标识" placement="top" :show-after="0">
             <button type="button" class="chat-task-code" @click="copyTaskCode">
               {{ store.activeTask.code }}
             </button>
@@ -421,12 +450,21 @@ watch(
           show-icon
           title="当前为模板模式：未配置模型 API Key，只能回答有限的固定问法"
         >
-          <el-button text type="primary" @click="router.push('/settings/model')">
+          <el-button
+            v-if="authStore.isSuperAdmin || !authStore.authEnabled"
+            text
+            type="primary"
+            @click="router.push('/settings/ai-data?tab=model')"
+          >
             去配置模型
           </el-button>
+          <span v-else class="muted">请联系超级管理员配置模型</span>
         </el-alert>
 
-        <section v-if="!store.hasMessages && !store.activeContextCarry" class="welcome">
+        <section
+          v-if="!store.hasMessages && !store.activeContextCarry && !store.activeHydrating"
+          class="welcome"
+        >
           <div class="welcome-card">
             <div class="welcome-badge">NL2SQL · 安全执行</div>
             <h1>问一句话，拿到投放日报</h1>
@@ -458,6 +496,15 @@ watch(
               <span>链路追踪</span>
             </div>
           </div>
+        </section>
+
+        <section
+          v-else-if="store.activeHydrating && !store.hasMessages"
+          class="history-loading"
+          aria-live="polite"
+        >
+          <span class="history-loading-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>正在加载历史消息…</span>
         </section>
 
         <div
@@ -497,22 +544,22 @@ watch(
               </div>
             </div>
             <div v-if="!message.taskPrompt" class="bubble-actions">
-              <el-tooltip content="复制问题" placement="top" :show-after="200" :hide-after="0">
+              <el-tooltip content="复制问题" placement="top" :show-after="0" :hide-after="0">
                 <button type="button" aria-label="复制问题" @click="copyQuestion(message)">
                   <el-icon :size="13"><CopyDocument /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="编辑后重发" placement="top" :show-after="200" :hide-after="0">
+              <el-tooltip content="编辑后重发" placement="top" :show-after="0" :hide-after="0">
                 <button type="button" aria-label="编辑后重发" @click="editQuestion(message)">
                   <el-icon :size="13"><EditPen /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="设为定时任务" placement="top" :show-after="200" :hide-after="0">
+              <el-tooltip content="设为定时任务" placement="top" :show-after="0" :hide-after="0">
                 <button type="button" aria-label="设为定时任务" @click="scheduleFromQuestion(message)">
                   <el-icon :size="13"><AlarmClock /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="删除这组问答" placement="top" :show-after="200" :hide-after="0">
+              <el-tooltip content="删除这组问答" placement="top" :show-after="0" :hide-after="0">
                 <button type="button" class="danger" aria-label="删除这组问答" @click="removeQuestion(message)">
                   <el-icon :size="13"><Delete /></el-icon>
                 </button>
@@ -524,12 +571,7 @@ watch(
           </div>
           <template v-else>
             <div class="ai-avatar" aria-hidden="true">
-              <svg viewBox="0 0 32 32" width="32" height="32" role="img">
-                <rect width="32" height="32" rx="8" fill="#21262d" stroke="#30363d" />
-                <rect x="7" y="17" width="4" height="8" rx="1.5" fill="#e6edf3" />
-                <rect x="14" y="12" width="4" height="13" rx="1.5" fill="#e6edf3" />
-                <rect x="21" y="7" width="4" height="18" rx="1.5" fill="#4493f8" />
-              </svg>
+              <BrandMark :size="32" decorative />
             </div>
             <AnswerCard
               :message="message"
@@ -544,7 +586,7 @@ watch(
       </div>
     </div>
 
-    <div ref="composerWrap" class="composer-wrap">
+    <div ref="composerWrap" class="composer-wrap" data-tour="chat-composer">
       <!-- 回到最新：跟随输入框顶部，不遮挡正文 -->
       <Transition name="fade-up">
         <el-button v-if="!atBottom" class="back-latest" round @click="scrollToLatest">
@@ -571,17 +613,17 @@ watch(
             <span class="queue-tag">排队中</span>
             <span class="queue-text" title="点击编辑" @click="startEdit(item)">{{ item.text }}</span>
             <div class="queue-actions">
-              <el-tooltip content="编辑" placement="top" :show-after="150" :hide-after="0">
+              <el-tooltip content="编辑" placement="top" :show-after="0" :hide-after="0">
                 <button class="queue-btn" aria-label="编辑" @click="startEdit(item)">
                   <el-icon :size="14"><EditPen /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="直接发送" placement="top" :show-after="150" :hide-after="0">
+              <el-tooltip content="直接发送" placement="top" :show-after="0" :hide-after="0">
                 <button class="queue-btn primary" aria-label="直接发送" @click="store.sendQueuedNow(item.id)">
                   <el-icon :size="14"><Promotion /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="删除" placement="top" :show-after="150" :hide-after="0">
+              <el-tooltip content="删除" placement="top" :show-after="0" :hide-after="0">
                 <button class="queue-btn danger" aria-label="删除" @click="store.removeQueued(item.id)">
                   <el-icon :size="14"><Delete /></el-icon>
                 </button>
@@ -590,6 +632,15 @@ watch(
           </template>
         </div>
       </TransitionGroup>
+
+      <!-- 积分用完：提示且拦截发送（最终以后端 402 为准） -->
+      <div v-if="creditsBlocked" class="credits-blocked-banner" role="alert">
+        <span class="credits-blocked-icon">!</span>
+        <div class="credits-blocked-text">
+          <strong>积分已用完，暂时无法使用 AI</strong>
+          <span>当前账号的可用积分为 0，请联系超级管理员在「用户与积分」中分配积分后再继续。</span>
+        </div>
+      </div>
 
       <QuestionComposer
         ref="composerRef"

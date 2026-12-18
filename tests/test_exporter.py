@@ -68,6 +68,35 @@ def test_csv_has_bom_header_and_escapes_formulas():
     assert ext == "csv" and media.startswith("text/csv")
 
 
+def test_export_includes_source_note():
+    content, _media, _ext = exporter.build_export(
+        "csv",
+        title="渠道消耗与线索成本",
+        question="上周各渠道消耗和线索成本",
+        report="抖音消耗最高",
+        date_start="2026-12-01",
+        date_end="2026-12-07",
+        columns=COLUMNS,
+        rows=ROWS,
+        source_note="数据截至 2026-12-16；数据来源 投放主表 ad_stat",
+    )
+    text = content.decode("utf-8-sig")
+    assert "数据说明：数据截至 2026-12-16；数据来源 投放主表 ad_stat" in text
+
+    report_csv, _media, _ext = exporter.build_export(
+        "csv",
+        title="报告",
+        question="q",
+        report="结论",
+        date_start="",
+        date_end="",
+        columns=[],
+        rows=[],
+        source_note="数据截至 2026-12-16",
+    )
+    assert "数据说明：数据截至 2026-12-16" in report_csv.decode("utf-8-sig")
+
+
 def test_xlsx_has_data_and_report_sheets():
     content, _media, ext = _build("xlsx")
     assert content[:2] == b"PK"

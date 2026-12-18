@@ -14,9 +14,39 @@ def test_low_ctr_detected():
 
 
 def test_zero_leads_with_cost_detected():
-    rows = [{"plan_name": "测试计划", "cost": 200.0, "leads": 0, "click": 0, "impression": 100}]
+    rows = [{"plan_name": "测试计划", "cost": 800.0, "leads": 0, "click": 80, "impression": 20000}]
     anomalies = detect_anomalies(rows)
     assert any(item["metric"] == "leads" for item in anomalies)
+
+
+def test_small_sample_is_not_judged():
+    """曝光不足 1000 时 CTR 抖动属于噪声，不判异常；线索不足 3 条不判 CPL。"""
+    tiny = [{"plan_name": "冷启计划", "cost": 60, "leads": 1, "click": 5, "impression": 300}]
+    anomalies = detect_anomalies(tiny)
+    assert not any(item["metric"] in {"ctr", "cpl"} for item in anomalies)
+
+
+def test_anomaly_carries_funnel_stage():
+    rows = [{"plan_name": "快手-01", "cost": 100, "leads": 5, "click": 100, "impression": 50000}]
+    ctr = next(item for item in detect_anomalies(rows) if item["metric"] == "ctr")
+    assert ctr["stage"] == "曝光→点击"
+
+
+def test_min_sample_can_be_overridden_by_config():
+    """metrics.yaml 里把 min_sample 调成 0 后，小样本也会参与判定。"""
+    tiny = [{"plan_name": "冷启计划", "cost": 60, "leads": 1, "click": 2, "impression": 300}]
+    metrics = {
+        "ctr": {
+            "display_name": "点击率",
+            "threshold": 0.015,
+            "threshold_op": "lt",
+            "unit": "%",
+            "min_sample_field": "impression",
+            "min_sample": 0,
+        }
+    }
+    anomalies = detect_anomalies(tiny, metrics)
+    assert any(item["metric"] == "ctr" for item in anomalies)
 
 
 def test_healthy_rows_have_no_anomalies():

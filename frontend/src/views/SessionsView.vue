@@ -1,29 +1,42 @@
 ﻿<script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-import { Refresh, Search } from '@element-plus/icons-vue'
+import { Refresh, Search, Share } from '@element-plus/icons-vue'
 
 import { getSessionTurns, getSessions } from '@/api/chat'
 import { ApiError } from '@/api/http'
 import type { SessionSummary, SessionTurn } from '@/api/types'
 import ReportMarkdown from '@/components/chat/ReportMarkdown.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 import RoleAvatar from '@/components/common/RoleAvatar.vue'
+import ShareManagerDialog from '@/components/ShareManagerDialog.vue'
 
 const PAGE_SIZE = 20
 const page = ref(1)
 
 const items = ref<SessionSummary[]>([])
 const loading = ref(false)
-const errorText = ref('')
+const loadingMore = ref(false)
+const hasMore = ref(false)
+const loaded = ref(false)
+const loadError = ref('')
+const loadMoreError = ref('')
 const keyword = ref('')
 const ownerFilter = ref('')
+let loadSeq = 0
 
 const drawerVisible = ref(false)
 const drawerLoading = ref(false)
 const drawerError = ref('')
 const detailTitle = ref('')
 const detailOwner = ref('')
+const detailRow = ref<SessionSummary | null>(null)
+const currentSessionId = ref('')
 const turns = ref<SessionTurn[]>([])
+let turnSeq = 0
+const shareDialogVisible = ref(false)
+const shareDialogSessionId = ref('')
+const shareDialogTitle = ref('')
 
 const owners = computed(() => {
   const names = new Set<string>()
@@ -62,33 +75,78 @@ function fmtTime(value: string): string {
 }
 
 async function load(): Promise<void> {
+  const seq = ++loadSeq
   loading.value = true
-  errorText.value = ''
+  loadError.value = ''
   try {
-    const result = await getSessions(200, 'all')
+    const result = await getSessions(200, 'all', 0)
+    if (seq !== loadSeq) return
     items.value = result.items
+    hasMore.value = Boolean(result.has_more)
+    loaded.value = true
+    loadMoreError.value = ''
+    const maxPage = Math.max(1, Math.ceil(filtered.value.length / PAGE_SIZE))
+    if (page.value > maxPage) page.value = maxPage
   } catch (error) {
-    errorText.value = messageOf(error)
+    if (seq !== loadSeq) return
+    loadError.value = messageOf(error)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+/** 分页加载更早的会话：每页 200 条，按会话 ID 去重追加 */
+async function loadMore(): Promise<void> {
+  if (loadingMore.value || !hasMore.value) return
+  loadingMore.value = true
+  loadMoreError.value = ''
+  try {
+    const result = await getSessions(200, 'all', items.value.length)
+    const seen = new Set(items.value.map((item) => item.session_id))
+    const appended = result.items.filter((item) => !seen.has(item.session_id))
+    items.value = [...items.value, ...appended]
+    hasMore.value = Boolean(result.has_more) && appended.length > 0
+  } catch (error) {
+    loadMoreError.value = messageOf(error)
+  } finally {
+    loadingMore.value = false
+  }
+}
+
+async function fetchTurns(row: SessionSummary): Promise<void> {
+  const seq = ++turnSeq
+  drawerLoading.value = true
+  drawerError.value = ''
+  turns.value = []
+  try {
+    const result = await getSessionTurns(row.session_id, 100, 'all')
+    if (seq !== turnSeq) return
+    turns.value = result.turns
+  } catch (error) {
+    if (seq !== turnSeq) return
+    drawerError.value = messageOf(error)
+  } finally {
+    if (seq === turnSeq) drawerLoading.value = false
   }
 }
 
 async function openTurns(row: SessionSummary): Promise<void> {
+  detailRow.value = row
   detailTitle.value = row.title || '未命名会话'
   detailOwner.value = row.owner_name || '未知账号'
-  turns.value = []
-  drawerError.value = ''
+  currentSessionId.value = row.session_id
   drawerVisible.value = true
-  drawerLoading.value = true
-  try {
-    const result = await getSessionTurns(row.session_id, 100, 'all')
-    turns.value = result.turns
-  } catch (error) {
-    drawerError.value = messageOf(error)
-  } finally {
-    drawerLoading.value = false
-  }
+  await fetchTurns(row)
+}
+
+function retryTurns(): void {
+  if (detailRow.value) void fetchTurns(detailRow.value)
+}
+
+function openShareManager(fromSession = false): void {
+  shareDialogSessionId.value = fromSession ? currentSessionId.value : ''
+  shareDialogTitle.value = fromSession ? detailTitle.value : ''
+  shareDialogVisible.value = true
 }
 
 function onFilterChange(): void {
@@ -99,7 +157,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="settings-view" v-loading="loading">
+  <div class="settings-view" v-loading="loading && loaded">
     <div class="settings-inner wide">
       <header class="page-head">
         <div class="page-title">
@@ -107,10 +165,23 @@ onMounted(load)
           <p>全部账号的会话记录，只读。</p>
         </div>
         <div class="page-actions">
-          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+          <el-button :icon="Share" @click="openShareManager(false)">分享管理</el-button>
+          <el-button :loading="loading" @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
         </div>
       </header>
 
+      <div v-if="loading && !loaded" class="list-panel">
+        <AsyncState variant="loading" title="正在加载全部会话…" />
+      </div>
+      <div v-else-if="loadError && !loaded" class="list-panel">
+        <AsyncState
+          variant="error"
+          title="会话列表加载失败"
+          :description="loadError"
+          @retry="load"
+        />
+      </div>
+      <template v-else>
       <div class="list-toolbar">
         <el-input
           v-model="keyword"
@@ -133,7 +204,56 @@ onMounted(load)
         </el-select>
       </div>
 
-      <p v-if="errorText" class="sessions-error">{{ errorText }}</p>
+      <AsyncState
+        v-if="loadError"
+        inline
+        variant="error"
+        title="刷新失败，显示的是上次加载的会话"
+        :description="loadError"
+        @retry="load"
+      />
+
+      <div v-if="loaded && !filtered.length" class="list-panel">
+        <AsyncState
+          variant="empty"
+          :title="items.length ? '没有匹配的会话' : '暂无会话'"
+          :description="
+            items.length
+              ? '换个关键词或账号筛选试试。'
+              : '用户在智能问数里发起对话后，这里会自动汇总全部账号的会话记录。'
+          "
+        />
+      </div>
+
+      <template v-else>
+      <div class="sessions-cards">
+        <article v-for="row in paged" :key="row.session_id" class="session-card">
+          <div class="session-card-head">
+            <div class="owner-cell">
+              <RoleAvatar
+                :name="row.owner_name || '未知账号'"
+                :role="
+                  row.owner_role === 'super_admin'
+                    ? 'super_admin'
+                    : row.owner_role === 'admin'
+                      ? 'admin'
+                      : 'user'
+                "
+                :size="26"
+              />
+              <span>{{ row.owner_name || '未知账号' }}</span>
+            </div>
+            <time class="session-card-time">{{ fmtTime(row.updated_at) }}</time>
+          </div>
+          <p class="session-card-title">{{ row.title || '未命名会话' }}</p>
+          <div class="session-card-foot">
+            <span class="session-card-turns">{{ row.turn_count }} 轮对话</span>
+            <button class="row-action pill session-card-open" type="button" @click="openTurns(row)">
+              查看对话
+            </button>
+          </div>
+        </article>
+      </div>
 
       <el-table :data="paged" class="sessions-table" row-key="session_id" size="default">
         <el-table-column label="账号" width="170">
@@ -141,7 +261,13 @@ onMounted(load)
             <div class="owner-cell">
               <RoleAvatar
                 :name="row.owner_name || '未知账号'"
-                :role="row.owner_role === 'admin' ? 'admin' : 'user'"
+                :role="
+                  row.owner_role === 'super_admin'
+                    ? 'super_admin'
+                    : row.owner_role === 'admin'
+                      ? 'admin'
+                      : 'user'
+                "
                 :size="26"
               />
               <span>{{ row.owner_name || '未知账号' }}</span>
@@ -169,50 +295,156 @@ onMounted(load)
       <div class="sessions-foot">
         <span class="sessions-tip">
           共 {{ filtered.length }} 个会话 · 来自 {{ userCount }} 个账号
+          <span v-if="hasMore">（还有更早的会话未加载）</span>
         </span>
+        <el-button
+          v-if="hasMore"
+          size="small"
+          :loading="loadingMore"
+          @click="loadMore"
+        >
+          加载更早的会话
+        </el-button>
         <el-pagination
           v-model:current-page="page"
           :page-size="PAGE_SIZE"
           :total="filtered.length"
           layout="prev, pager, next"
           background
-          small
+          size="small"
           hide-on-single-page
         />
       </div>
+
+      <AsyncState
+        v-if="loadMoreError"
+        inline
+        variant="error"
+        title="更早的会话加载失败"
+        :description="loadMoreError"
+        @retry="loadMore"
+      />
+      </template>
+      </template>
     </div>
 
-    <el-drawer v-model="drawerVisible" size="560px" append-to-body destroy-on-close>
+    <el-drawer v-model="drawerVisible" size="min(560px, 100vw)" append-to-body destroy-on-close>
       <template #header>
         <div class="drawer-head">
-          <p class="drawer-title">{{ detailTitle }}</p>
-          <p class="drawer-sub">{{ detailOwner }}</p>
+          <div class="drawer-head-row">
+            <div>
+              <p class="drawer-title">{{ detailTitle }}</p>
+              <p class="drawer-sub">{{ detailOwner }}</p>
+            </div>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="!turns.length"
+              @click="openShareManager(true)"
+            >
+              分享与管理
+            </el-button>
+          </div>
         </div>
       </template>
       <div v-loading="drawerLoading" class="turn-list">
-        <p v-if="drawerError" class="sessions-error">{{ drawerError }}</p>
-        <div v-for="turn in turns" :key="turn.seq" class="turn-item">
-          <p class="turn-q">{{ turn.question || '（空问题）' }}</p>
-          <p class="turn-time">{{ fmtTime(turn.created_at) }}</p>
-          <ReportMarkdown v-if="turn.answer" class="turn-a" :markdown="turn.answer" />
-          <p v-else class="turn-a">（无回答记录）</p>
-        </div>
-        <p v-if="!drawerLoading && !turns.length" class="turn-empty">这个会话没有留下轮次记录。</p>
+        <AsyncState
+          v-if="drawerError"
+          variant="error"
+          compact
+          title="对话记录加载失败"
+          :description="drawerError"
+          @retry="retryTurns"
+        />
+        <template v-else>
+          <div v-for="turn in turns" :key="turn.seq" class="turn-item">
+            <p class="turn-q">{{ turn.question || '（空问题）' }}</p>
+            <p class="turn-time">{{ fmtTime(turn.created_at) }}</p>
+            <ReportMarkdown v-if="turn.answer" class="turn-a" :markdown="turn.answer" />
+            <p v-else class="turn-a">（无回答记录）</p>
+          </div>
+          <AsyncState
+            v-if="!drawerLoading && !turns.length"
+            variant="empty"
+            compact
+            title="这个会话没有留下轮次记录"
+            description="可能只创建了会话但尚未发送问题。"
+          />
+        </template>
       </div>
     </el-drawer>
+
+    <ShareManagerDialog
+      v-model="shareDialogVisible"
+      :session-id="shareDialogSessionId"
+      :session-title="shareDialogTitle"
+      allow-all
+    />
   </div>
 </template>
 
 <style scoped>
-.sessions-error {
-  margin: 0 0 10px;
-  font-size: 12px;
-  color: #c2410c;
-}
-
 .sessions-table {
   border-radius: 12px;
   overflow: hidden;
+}
+
+.sessions-cards {
+  display: none;
+}
+
+.session-card {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
+}
+
+.session-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.session-card-time {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.session-card-title {
+  margin: 10px 0 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.session-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.session-card-turns {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.session-card-open {
+  min-height: 34px;
+  padding: 6px 12px;
+  color: var(--brand);
+  font-size: 13px;
 }
 
 .owner-cell {
@@ -248,7 +480,13 @@ onMounted(load)
 .drawer-head {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 8px;
+}
+.drawer-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .drawer-title {
@@ -310,9 +548,15 @@ onMounted(load)
   padding-left: 18px;
 }
 
-.turn-empty {
-  margin: 0;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+@media (max-width: 768px) {
+  .sessions-table {
+    display: none;
+  }
+
+  .sessions-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
 }
 </style>

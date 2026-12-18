@@ -72,7 +72,7 @@ def upgrade() -> None:
           password_hash VARCHAR(255) NOT NULL,
           role          VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT 'admin/user',
           status        VARCHAR(16) NOT NULL DEFAULT 'active',
-          token_version INT NOT NULL DEFAULT 0,
+          token_version INT NOT NULL DEFAULT 1,
           created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
           updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
           last_login_at DATETIME NULL

@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -22,7 +23,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.config import BASE_DIR, get_settings
-from app.core import db, notifier
+from app.core import data_alerts, db, notifier
 from app.core.notifier import build_payload
 
 logger = logging.getLogger("ad_agent.scheduler")
@@ -38,7 +39,7 @@ TRASH_RETENTION_DAYS = 30
 MAX_ATTEMPTS = 3
 MAX_RUNS = 200
 SCRIPT_VERSION = 2
-EXECUTION_MODES = {"smart", "script", "sync"}
+EXECUTION_MODES = {"smart", "script", "sync", "demo"}
 MAX_SCRIPT_CHARS = 40000
 _FORBIDDEN_SCRIPT_NAMES = {
     "__import__",
@@ -334,7 +335,7 @@ def normalize_task(
         # 数据同步配置（execution_mode=sync 时使用）
         "sync": sync_config,
         # 单任务 webhook 优先于全局 TASK_WEBHOOK_URL
-        "webhook": str(payload.get("webhook") or base.get("webhook") or "").strip()[:500],
+        "webhook": _clean_webhook(payload.get("webhook") or base.get("webhook") or ""),
         # 任务归属：登录后按账号隔离，管理员可见全部
         "owner_id": str(payload.get("owner_id") or base.get("owner_id") or "").strip()[:64],
     }
@@ -767,13 +768,22 @@ def _parse_generated_script(raw: str) -> dict[str, Any]:
 
 
 def _generate_python_script(
-    task: dict[str, Any], source: dict[str, Any]
+    task: dict[str, Any], source: dict[str, Any], user_id: str = ""
 ) -> dict[str, Any]:
     """让模型根据任务问题和最近 SQL 生成 run(ctx) Python 脚本。"""
     from app.core.llm import llm_client
 
     if not llm_client.available:
         raise ValueError("模型未配置，无法生成 Python 脚本")
+
+    owner = (user_id or "").strip()
+    if owner:
+        try:
+            from app.core import credits
+
+            credits.ensure_can_use(owner)
+        except Exception as exc:  # noqa: BLE001 - 余额不足/存储异常统一转成中文业务错误
+            raise ValueError(str(exc) or "积分不足，请联系超级管理员分配积分") from exc
 
     start, end = _script_range(task, {"date_rule": "question"})
     sample_rows, columns = _sample_source(task, source)
@@ -828,6 +838,18 @@ ctx 可用字段：
         temperature=0.1,
         max_tokens=4500,
     )
+    if owner:
+        try:
+            from app.core import credits
+
+            credits.bill_ai_usage(
+                owner,
+                getattr(llm_client, "last_usage", None),
+                model_info=getattr(llm_client, "last_call_model", None),
+                note="定时任务脚本生成",
+            )
+        except Exception as exc:  # noqa: BLE001 - 计费失败不打断脚本草稿生成
+            logger.warning("定时任务脚本生成计费失败 user=%s task=%s：%s", owner, task.get("id", ""), exc)
     data = _parse_generated_script(raw)
     code = str(data.get("code") or "").strip()
     if not code:
@@ -857,6 +879,50 @@ ctx 可用字段：
     }
 
 
+def _clean_webhook(raw: Any) -> str:
+    """任务级 webhook：保存前做 SSRF 校验，拒绝本机/内网/云元数据地址。"""
+    value = str(raw or "").strip()[:500]
+    if not value:
+        return ""
+    from app.core import security
+
+    return security.validate_webhook_url(value, field="任务 Webhook 地址")
+
+
+def _script_child_env(settings: Any) -> dict[str, str]:
+    """脚本子进程的最小环境变量：只带只读数据库连接与 SQL 约束。
+
+    LLM Key、写库密码、AUTH_SECRET、SETTINGS_TOKEN 等一律不传入，配合 AST 校验与
+    审计钩子形成多层隔离——即便脚本逃逸也拿不到核心密钥。
+    """
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "TZ": os.environ.get("TZ", "Asia/Shanghai"),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+        "AD_AGENT_SCRIPT_CHILD": "1",
+        "MYSQL_HOST": str(settings.mysql_host),
+        "MYSQL_PORT": str(settings.mysql_port),
+        "MYSQL_DB": str(settings.mysql_db),
+        "MYSQL_USER_RO": str(settings.mysql_user_ro),
+        "MYSQL_PASSWORD_RO": str(settings.mysql_password_ro),
+        "MYSQL_USER_RW": "",
+        "MYSQL_PASSWORD_RW": "",
+        "SQL_TIMEOUT_SEC": str(settings.sql_timeout_sec),
+        "SQL_MAX_ROWS": str(settings.sql_max_rows),
+        "SQL_MAX_RETRY": str(settings.sql_max_retry),
+        "EMBEDDING_ENABLED": "false",
+        "LOG_DIR": "/tmp",
+    }
+    # Windows 下 Winsock / 临时目录依赖这些系统变量，缺失会导致连接数据库报 WinError 10106
+    for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+        value = os.environ.get(key)
+        if value and key.upper() not in {k.upper() for k in env}:
+            env[key] = value
+    return env
+
+
 def _execute_script(
     task: dict[str, Any], script: dict[str, Any]
 ) -> tuple[str, list[str], list[dict[str, Any]], bool, date, date]:
@@ -879,19 +945,23 @@ def _execute_script(
         },
     }
     timeout = max(10, int(settings.sql_timeout_sec or 30) + 10)
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-X", "utf8", "-I", str(runner)],
-            input=json.dumps(payload, ensure_ascii=False),
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            cwd=str(BASE_DIR),
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"脚本执行超时（>{timeout}s）") from exc
+    child_env = _script_child_env(settings)
+    with tempfile.TemporaryDirectory(prefix="task-script-") as workdir:
+        # 工作目录指向临时目录：即便脚本尝试写相对路径文件，也落不到 /app/config 卷
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8", "-I", str(runner)],
+                input=json.dumps(payload, ensure_ascii=False),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                cwd=workdir,
+                env=child_env,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"脚本执行超时（>{timeout}s）") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:500]
         raise ValueError(f"脚本进程异常退出：{detail}")
@@ -922,11 +992,20 @@ def _execute_script(
     )
 
 
-def build_task_script(task_id: str) -> dict[str, Any]:
+def build_task_script(task_id: str, user_id: str = "") -> dict[str, Any]:
     """让模型把任务固化成 Python 脚本草稿，不自动切换执行通道。"""
     task = get_task(task_id)
     if task is None:
         raise ValueError("定时任务不存在")
+
+    owner = (user_id or task_owner(task) or "").strip()
+    if owner:
+        try:
+            from app.core import credits
+
+            credits.ensure_can_use(owner)
+        except Exception as exc:  # noqa: BLE001 - 余额不足/存储异常统一转成中文业务错误
+            raise ValueError(str(exc) or "积分不足，请联系超级管理员分配积分") from exc
 
     last_sql = str(task.get("last_sql") or "").strip()
     if last_sql and task.get("last_status") == "success":
@@ -940,9 +1019,11 @@ def build_task_script(task_id: str) -> dict[str, Any]:
     else:
         from app.core.graph import run_agent
 
-        source = run_agent(str(task.get("question") or DEFAULT_QUESTION))
+        source = run_agent(
+            str(task.get("question") or DEFAULT_QUESTION), user_id=owner
+        )
 
-    script = _generate_python_script(task, source)
+    script = _generate_python_script(task, source, user_id=owner)
     # 先按当前周期实跑一次，确认脚本、SQL 和报告都能生成；失败则不落草稿
     report, columns, rows, _truncated, start, end = _execute_script(task, script)
     script.update(
@@ -997,7 +1078,11 @@ def set_task_mode(task_id: str, mode: str) -> dict[str, Any]:
     return updated
 
 
-def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | None:
+def _execute_locked(
+    task_id: str,
+    trigger: str = "manual",
+    sync_range: tuple[str, str] | None = None,
+) -> dict[str, Any] | None:
     from app.core.graph import run_agent  # 延迟导入，避免循环依赖
 
     task = get_task(task_id)
@@ -1017,20 +1102,79 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
     run_sync_now = bool(sync_config) and (
         mode == "sync" or (mode == "smart" and looks_like_sync_question(task.get("question", "")))
     )
+    if mode == "demo":
+        # 模拟数据生成：重建演示数据集并失效查询缓存，失败走任务级重试
+        from app.core import demo_data
+
+        try:
+            result = demo_data.generate_demo_data()
+            demo_data.reset_query_caches()
+            report = (
+                f"# 模拟数据已生成\n\n"
+                f"- 计划 {result['plans']} 个 / 创意 {result['creatives']} 条 / "
+                f"日统计 {result['stats']} 行\n"
+                f"- 覆盖 {result['date_start']} ~ {result['date_end']}\n"
+                f"- 已埋异常：{result['anomalies']}\n"
+                f"- 仅重建 ad_* 核心表，导入的 imp_* 表不受影响"
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = _update_task(
+                task_id,
+                last_status="success",
+                last_report=report[:8000],
+                last_error="",
+                last_request_id=request_id,
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+                last_execution="demo",
+            )
+            _record_run(
+                task, trigger, "success", latency_ms, 1, report, "",
+                execution="demo", request_id=request_id,
+            )
+            _notify(updated or task, "success", report, "")
+            return updated
+        except Exception as exc:  # noqa: BLE001 - 生成失败走任务级重试链路
+            last_error = f"模拟数据生成失败：{str(exc)[:260]}"
+            logger.warning("task %s demo-gen failed: %s", task_id, exc)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = _update_task(
+                task_id,
+                last_status="failed",
+                last_report="",
+                last_error=last_error,
+                last_request_id=request_id,
+                last_latency_ms=latency_ms,
+                last_run_at=_now().isoformat(timespec="seconds"),
+                last_execution="demo",
+            )
+            _record_run(
+                task, trigger, "failed", latency_ms, 1, "", last_error,
+                execution="demo", request_id=request_id,
+            )
+            _notify(updated or task, "failed", "", last_error)
+            return updated
     if run_sync_now:
         # 数据同步：拉一个水位窗口并幂等写回，失败照常走任务级重试与告警
         from app.core import data_sources
 
         sync_cfg = sync_config
+        previous_watermark = str(task.get("sync_last_date") or "")[:10]
         try:
             result, watermark = data_sources.run_sync(
                 sync_cfg["source"],
                 sync_cfg.get("table_name") or "",
                 display_name=sync_cfg.get("display_name", ""),
                 lookback_days=int(sync_cfg.get("lookback_days", 7)),
-                last_synced=str(task.get("sync_last_date") or "")[:10] or None,
+                last_synced=previous_watermark or None,
+                date_start=sync_range[0] if sync_range else None,
+                date_end=sync_range[1] if sync_range else None,
             )
             latency_ms = int((time.perf_counter() - started) * 1000)
+            # 空窗口不推进水位，避免一次异常空响应跳过中间日期；手动补数也不改变原水位
+            next_watermark = previous_watermark
+            if not result.empty_window and not result.manual:
+                next_watermark = watermark or previous_watermark
             updated = _update_task(
                 task_id,
                 last_status="success",
@@ -1040,7 +1184,7 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
                 last_latency_ms=latency_ms,
                 last_run_at=_now().isoformat(timespec="seconds"),
                 last_execution="sync",
-                sync_last_date=watermark,
+                sync_last_date=next_watermark,
             )
             _record_run(
                 task,
@@ -1158,6 +1302,11 @@ def _execute_locked(task_id: str, trigger: str = "manual") -> dict[str, Any] | N
             return updated
         except Exception as exc:  # noqa: BLE001 - 执行失败需要落历史并通知
             last_error = str(exc)[:300]
+            from app.core.credits import InsufficientCreditsError
+
+            if isinstance(exc, InsufficientCreditsError):
+                # 积分不足重试也不会成功，直接收口为失败
+                attempt = MAX_ATTEMPTS
             if attempt < MAX_ATTEMPTS:
                 time.sleep(min(2**attempt, 8))
                 continue
@@ -1272,13 +1421,17 @@ def _notify(task: dict[str, Any], status: str, report: str, error: str) -> None:
         logger.warning("task webhook failed: %s", reason)
 
 
-def execute_task(task_id: str, trigger: str = "manual") -> dict[str, Any] | None:
+def execute_task(
+    task_id: str,
+    trigger: str = "manual",
+    sync_range: tuple[str, str] | None = None,
+) -> dict[str, Any] | None:
     """同步执行一次任务，供 API 立即执行与调度线程复用。"""
     if task_id in _RUNNING:
         return get_task(task_id)
     _RUNNING.add(task_id)
     try:
-        return _execute_locked(task_id, trigger)
+        return _execute_locked(task_id, trigger, sync_range=sync_range)
     finally:
         _RUNNING.discard(task_id)
 
@@ -1297,6 +1450,11 @@ async def _loop() -> None:
                 if due and task["id"] not in _RUNNING:
                     asyncio.create_task(asyncio.to_thread(execute_task, task["id"], "schedule"))
         except Exception:  # pragma: no cover - 调度循环不应中断
+            pass
+        try:
+            # 数据质量告警：每天首轮检查一次，结果写入管理员站内通知并外发 webhook
+            await asyncio.to_thread(data_alerts.maybe_run_daily)
+        except Exception:  # pragma: no cover - 告警失败不影响任务调度
             pass
         await asyncio.sleep(20)
 

@@ -1,24 +1,44 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 
 import { ChatLineSquare, CopyDocument, RefreshRight, Search, SwitchButton } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 
-import { submitFeedback } from '@/api/chat'
+import { submitFeedback, trackFollowupClick } from '@/api/chat'
+import ExportMenu from '@/components/common/ExportMenu.vue'
 import { useChatStore } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import type { ChatMessage } from '@/stores/chat'
-import { suggestFilename } from '@/utils/exportFile'
+import { columnsFromMeta, suggestFilename } from '@/utils/exportFile'
 
 import AnomalyList from './AnomalyList.vue'
 import PeriodChanges from './PeriodChanges.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
-import ResultGrid from './ResultGrid.vue'
-import StreamMarkdown from './StreamMarkdown.vue'
 import ThinkingProcess from './ThinkingProcess.vue'
 import ToolCallList from './ToolCallList.vue'
 
+// AG Grid / ECharts / 代码高亮体积较大：按需加载，首屏不再预下载 900KB+ 表格依赖
+const ResultGrid = defineAsyncComponent(() => import('./ResultGrid.vue'))
+const StreamMarkdown = defineAsyncComponent(() => import('./StreamMarkdown.vue'))
+
+let heavyPrefetched = false
+function prefetchHeavyChunks(): void {
+  if (heavyPrefetched) return
+  heavyPrefetched = true
+  void import('./ResultGrid.vue')
+  void import('./StreamMarkdown.vue')
+}
+
 const props = defineProps<{ message: ChatMessage }>()
+
+// 用户一发出问题（pending）就提前拉取表格与 Markdown 渲染 chunk，回答到达时无需等待
+watch(
+  () => props.message.status,
+  (status) => {
+    if (status === 'pending') prefetchHeavyChunks()
+  },
+  { immediate: true },
+)
 const emit = defineEmits<{
   (event: 'retry'): void
   (event: 'ask', question: string): void
@@ -91,6 +111,18 @@ const shortRequestId = computed(() =>
     ? `${requestId.value.slice(0, 16)}…${requestId.value.slice(-4)}`
     : requestId.value,
 )
+
+/** 点击推荐追问：先上报点击事件（用于按点击率优化推荐排序），再把上下文问题填入输入框供编辑后发送 */
+function onSuggestionClick(item: { label: string; question: string }, index: number): void {
+  void trackFollowupClick({
+    request_id: requestId.value,
+    question: item.question,
+    label: item.label,
+    index,
+    total: suggestions.value.length,
+  })
+  emit('drill', item.question)
+}
 
 async function copyRequestId(): Promise<void> {
   if (!requestId.value) return
@@ -273,6 +305,134 @@ const execMeta = computed(() => {
   return items
 })
 
+/* ---------- 数据来源与口径：让结论可复核、可追溯 ---------- */
+const TABLE_LABELS: Record<string, string> = {
+  ad_stat: '投放主表',
+  ad_plan: '计划表',
+  ad_creative: '创意表',
+  ad_metric_meta: '指标元数据',
+}
+
+function tableLabel(name: string): string {
+  const clean = String(name || '').trim()
+  if (!clean) return ''
+  if (TABLE_LABELS[clean]) return `${TABLE_LABELS[clean]} ${clean}`
+  if (clean.startsWith('imp_att_')) return `附件临时表 ${clean}`
+  if (clean.startsWith('imp_')) return `导入表 ${clean}`
+  return clean
+}
+
+const sqlText = computed(() => String(view.value?.sql ?? '').trim())
+const tablesUsed = computed(() =>
+  (view.value?.tables_used ?? []).map(tableLabel).filter(Boolean),
+)
+const dataLatest = computed(() => String(view.value?.data_latest ?? '').trim())
+const rangeNote = computed(() => String(view.value?.range_note ?? '').trim())
+const fullDateRange = computed(() => {
+  const start = view.value?.date_start ?? ''
+  const end = view.value?.date_end ?? ''
+  if (!start || !end) return ''
+  return start === end ? start : `${start} ~ ${end}`
+})
+const attachmentSource = computed(() => {
+  if (sqlText.value || !attachmentNames.value.length) return ''
+  return `附件：${attachmentNames.value.join('、')}`
+})
+/** 导出的数据说明：与页面上展示的脚注完全同源 */
+const sourceNote = computed(() => {
+  const parts: string[] = []
+  if (dataLatest.value) parts.push(`数据截至 ${dataLatest.value}`)
+  if (fullDateRange.value) parts.push(`统计区间 ${fullDateRange.value}`)
+  if (tablesUsed.value.length) parts.push(`数据来源 ${tablesUsed.value.join('、')}`)
+  if (attachmentSource.value) parts.push(`数据来源 ${attachmentSource.value}`)
+  if (rangeNote.value) parts.push(`口径：${rangeNote.value}`)
+  if (scopeChip.value) parts.push(`结果范围：${scopeChip.value}`)
+  return parts.join('；')
+})
+
+/** 结果口径：全量行数还是截断展示，回答底部与导出说明共用 */
+const rowCount = computed(() => Number(view.value?.row_count ?? rows.value.length))
+const scopeChip = computed(() => {
+  if (!columns.value.length && !rows.value.length) return ''
+  if (truncated.value) return `截断展示前 ${rows.value.length} 行 / 共 ${rowCount.value} 行`
+  return `全量 ${rowCount.value} 行`
+})
+
+/** 回答可追溯：列出回答所依据的头部明细行，点击定位到结果表对应行 */
+const TRACE_NAME_KEYS = [
+  'plan_name', 'creative_title', 'account_name', 'advertiser_name', 'customer_name',
+  'title', 'channel', 'plan_id', 'creative_id',
+]
+const resultGridRef = ref<{ focusRow: (index: number) => void } | null>(null)
+const traceEntries = computed(() => {
+  if (!rows.value.length || !columns.value.length) return []
+  const nameKey = TRACE_NAME_KEYS.find((key) => columns.value.includes(key)) || columns.value[0]
+  const metricKeys = columnMeta.value
+    .filter((meta) => ['currency', 'percent', 'number'].includes(meta.type) && meta.key !== nameKey)
+    .slice(0, 2)
+    .map((meta) => meta.key)
+  return rows.value.slice(0, 5).map((row, index) => {
+    const rawName = row[nameKey]
+    const label = rawName === null || rawName === undefined || rawName === ''
+      ? `第 ${index + 1} 行`
+      : String(rawName)
+    const metrics = metricKeys.map((key) => {
+      const meta = columnMeta.value.find((item) => item.key === key)
+      const value = row[key]
+      let text = '-'
+      if (value !== null && value !== undefined && value !== '') {
+        const num = Number(value)
+        if (!Number.isNaN(num)) {
+          if (meta?.type === 'currency') {
+            text = `¥${num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+          } else if (meta?.type === 'percent') {
+            text = `${(num * 100).toFixed(meta.precision ?? 2)}%`
+          } else {
+            text = num.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+          }
+        } else {
+          text = String(value)
+        }
+      }
+      return `${meta?.label || key} ${text}`
+    })
+    return { index, label, metrics }
+  })
+})
+
+function locateRow(index: number): void {
+  resultGridRef.value?.focusRow(index)
+}
+const hasProvenance = computed(() => Boolean(sourceNote.value))
+
+const exportColumns = computed(() => columnsFromMeta(columns.value, columnMeta.value))
+const exportRows = computed(() => rows.value.slice(0, 2000))
+
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 非安全上下文或权限被拒时走下面的兜底
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.top = '-9999px'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
 const chatStore = useChatStore()
 
 /** 工作中已用秒数：pending 期间每秒刷新 */
@@ -299,12 +459,12 @@ watch(() => props.message.status, syncElapsed, { immediate: true })
 async function copyReport(): Promise<void> {
   const text = report.value || intentReason.value
   if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
-    ElMessage.success('报告已复制')
-  } catch {
-    ElMessage.error('复制失败，请手动复制')
-  }
+  const withNote = sourceNote.value
+    ? `${text}\n\n——\n数据说明：${sourceNote.value}`
+    : text
+  const ok = await writeClipboard(withNote)
+  if (ok) ElMessage.success(sourceNote.value ? '报告已复制（含数据说明）' : '报告已复制')
+  else ElMessage.error('复制失败，请手动复制')
 }
 
 function quoteAnswer(): void {
@@ -320,48 +480,107 @@ function quoteAnswer(): void {
   ElMessage.success('已引用，输入下一句继续追问')
 }
 
-/** 反馈随消息持久化；点踩时可选填原因，便于后续优化问题模板 */
-async function setFeedback(value: 'up' | 'down'): Promise<void> {
+/** 反馈随消息持久化；点踩弹出原因分类面板，便于质量看板按原因聚合 */
+const feedbackSubmitting = ref(false)
+const downDialogVisible = ref(false)
+const downPreset = ref('')
+const downDetail = ref('')
+const DOWN_REASONS = [
+  '数字/结论不对',
+  '答非所问',
+  '太长/太啰嗦',
+  '建议太空泛',
+  '排版像模板',
+  '响应太慢',
+  '其他',
+]
+
+function openDownDialog(): void {
+  if (feedbackSubmitting.value) return
   const current = props.message.feedback ?? null
-  if (current === value) {
+  if (current === 'down') {
     chatStore.setMessageFeedback(props.message.id, null)
     return
   }
-  if (value === 'down') {
-    let reason = ''
-    try {
-      const { value: input } = await ElMessageBox.prompt(
-        '哪里不满意？补充一句，方便我们下次答得更准（选填）',
-        '反馈原因',
-        {
-          confirmButtonText: '提交',
-          cancelButtonText: '取消',
-          inputPlaceholder: '选填，直接提交也可以',
-        },
-      )
-      reason = input?.trim() ?? ''
-    } catch {
-      return // 取消弹窗视为放弃本次反馈
+  downPreset.value = ''
+  downDetail.value = ''
+  downDialogVisible.value = true
+}
+
+function closeDownDialog(): void {
+  if (feedbackSubmitting.value) return
+  downDialogVisible.value = false
+}
+
+async function submitDown(useReason: boolean): Promise<void> {
+  if (feedbackSubmitting.value) return
+  const current = props.message.feedback ?? null
+  const oldReason = props.message.feedbackReason
+  let reason = ''
+  if (useReason) {
+    const detail = downDetail.value.trim()
+    const preset = downPreset.value
+    if (preset && preset !== '其他') {
+      reason = detail ? `${preset}：${detail}` : preset
+    } else if (detail) {
+      reason = preset === '其他' ? `其他：${detail}` : detail
+    } else if (preset) {
+      reason = preset
     }
+    reason = reason.slice(0, 200)
+  }
+  feedbackSubmitting.value = true
+  try {
     chatStore.setMessageFeedback(props.message.id, 'down', reason || undefined)
-    submitFeedback({
+    const ok = await submitFeedback({
       request_id: requestId.value,
       question: props.message.question || props.message.text,
       report: report.value,
       rating: 'bad',
       reason,
     })
+    if (!ok) {
+      chatStore.setMessageFeedback(props.message.id, current, oldReason)
+      ElMessage.error('反馈提交失败，请稍后重试')
+      return
+    }
+    downDialogVisible.value = false
     ElMessage.success('感谢反馈，会用来改进回答')
+  } finally {
+    feedbackSubmitting.value = false
+  }
+}
+
+async function setFeedback(value: 'up' | 'down'): Promise<void> {
+  if (feedbackSubmitting.value) return
+  const current = props.message.feedback ?? null
+  const oldReason = props.message.feedbackReason
+  if (value === 'down') {
+    openDownDialog()
     return
   }
-  chatStore.setMessageFeedback(props.message.id, 'up')
-  submitFeedback({
-    request_id: requestId.value,
-    question: props.message.question || props.message.text,
-    report: report.value,
-    rating: 'good',
-  })
-  ElMessage.success('感谢反馈')
+  if (current === value) {
+    chatStore.setMessageFeedback(props.message.id, null)
+    return
+  }
+  feedbackSubmitting.value = true
+  try {
+    chatStore.setMessageFeedback(props.message.id, 'up')
+    const ok = await submitFeedback({
+      request_id: requestId.value,
+      question: props.message.question || props.message.text,
+      report: report.value,
+      rating: 'good',
+    })
+    if (!ok) {
+      chatStore.setMessageFeedback(props.message.id, current, oldReason)
+      ElMessage.error('反馈提交失败，请稍后重试')
+      return
+    }
+    ElMessage.success('感谢反馈')
+  } finally {
+    feedbackSubmitting.value = false
+  }
 }
 
 onBeforeUnmount(() => {
@@ -441,6 +660,7 @@ const showFollowUp = computed(
 
 const intentLabel = computed(() => {
   if (props.message.task) return '定时任务'
+  if (view.value?.timed_out) return '处理超时'
   if (intent.value === 'unsafe') return '安全拦截'
   if (view.value?.action_type === 'create_skill') return '技能已保存'
   if (view.value?.action_type === 'create_task') return '定时任务已创建'
@@ -665,8 +885,9 @@ const replyTime = computed(() => {
 
         <PeriodChanges v-if="periodChanges.length" :items="periodChanges" />
 
+        <!-- 零异常不再渲染占位区块：正文已如实说明，避免每条回答都挂一个空的「异常提醒」 -->
         <AnomalyList
-          v-if="anomalies.length || (sqlValid && view?.sql)"
+          v-if="anomalies.length"
           :anomalies="anomalies"
           @drill="emit('drill', $event)"
         />
@@ -675,7 +896,28 @@ const replyTime = computed(() => {
           结果已截断，仅展示前 {{ rows.length }} 行。
         </p>
 
+        <div v-if="traceEntries.length" class="trace-rows">
+          <div class="trace-rows-head">
+            <span class="trace-rows-title">数据核对</span>
+            <span class="trace-rows-hint">回答依据的明细行，点击定位到表格</span>
+          </div>
+          <div class="trace-rows-list">
+            <button
+              v-for="item in traceEntries"
+              :key="item.index"
+              type="button"
+              class="trace-row-chip"
+              :title="`定位到第 ${item.index + 1} 行`"
+              @click="locateRow(item.index)"
+            >
+              <span class="trace-row-name">{{ item.label }}</span>
+              <span v-if="item.metrics.length" class="trace-row-metrics">{{ item.metrics.join(' · ') }}</span>
+            </button>
+          </div>
+        </div>
+
         <ResultGrid
+          ref="resultGridRef"
           v-if="columns.length || rows.length"
           :columns="columns"
           :column-meta="columnMeta"
@@ -687,11 +929,34 @@ const replyTime = computed(() => {
           :report="report"
           :date-start="view?.date_start"
           :date-end="view?.date_end"
+          :source-note="sourceNote"
           @drill="emit('drill', $event)"
         />
 
         <div v-if="execMeta.length" class="exec-meta">
           <span v-for="item in execMeta" :key="item.label">{{ item.label }} {{ item.value }}</span>
+        </div>
+
+        <div v-if="hasProvenance" class="answer-provenance">
+          <div class="provenance-head">
+            <span class="provenance-title">数据说明</span>
+            <span v-if="dataLatest" class="provenance-chip" :class="{ warn: Boolean(dataWarning) }">
+              数据截至 {{ dataLatest }}
+            </span>
+            <span v-if="fullDateRange" class="provenance-chip">
+              统计区间 {{ fullDateRange }}
+            </span>
+            <span v-if="tablesUsed.length" class="provenance-chip" :title="tablesUsed.join('、')">
+              数据来源 {{ tablesUsed.join('、') }}
+            </span>
+            <span v-if="attachmentSource" class="provenance-chip" :title="attachmentSource">
+              {{ attachmentSource }}
+            </span>
+            <span v-if="scopeChip" class="provenance-chip" :class="{ warn: truncated }">
+              {{ scopeChip }}
+            </span>
+          </div>
+          <p v-if="rangeNote" class="provenance-note">口径说明：{{ rangeNote }}</p>
         </div>
         </div>
       </template>
@@ -701,12 +966,13 @@ const replyTime = computed(() => {
         <div v-if="suggestions.length" class="suggest">
           <span class="muted">试试这样问：</span>
           <el-tag
-            v-for="item in suggestions"
+            v-for="(item, index) in suggestions"
             :key="item.question"
             size="small"
             effect="plain"
             class="suggest-tag"
-            @click="emit('ask', item.question)"
+            :title="`点击填入输入框：${item.question}`"
+            @click="onSuggestionClick(item, index)"
           >
             {{ item.label }}
           </el-tag>
@@ -714,22 +980,35 @@ const replyTime = computed(() => {
       </div>
 
       <div class="answer-toolbar">
-        <el-tooltip content="复制报告" placement="top" :show-after="150" :hide-after="0">
+        <el-tooltip content="复制报告（含数据说明）" placement="top" :show-after="0" :hide-after="0">
           <el-button text class="tool-btn" aria-label="复制报告" @click="copyReport">
             <el-icon :size="15"><CopyDocument /></el-icon>
           </el-button>
         </el-tooltip>
-        <el-tooltip content="重新生成" placement="top" :show-after="150" :hide-after="0">
+        <ExportMenu
+          v-if="!columns.length && !rows.length && report"
+          class="toolbar-export"
+          :columns="exportColumns"
+          :rows="exportRows"
+          :filename="filename"
+          :title="exportTitle"
+          :question="message.question || message.text"
+          :report="report"
+          :date-start="view?.date_start"
+          :date-end="view?.date_end"
+          :source-note="sourceNote"
+        />
+        <el-tooltip content="重新生成" placement="top" :show-after="0" :hide-after="0">
           <el-button text class="tool-btn" aria-label="重新生成" @click="emit('retry')">
             <el-icon :size="15"><RefreshRight /></el-icon>
           </el-button>
         </el-tooltip>
-        <el-tooltip content="引用这条问答继续追问" placement="top" :show-after="150" :hide-after="0">
+        <el-tooltip content="引用这条问答继续追问" placement="top" :show-after="0" :hide-after="0">
           <el-button text class="tool-btn" aria-label="引用这条问答" @click="quoteAnswer">
             <el-icon :size="15"><ChatLineSquare /></el-icon>
           </el-button>
         </el-tooltip>
-        <el-tooltip content="有用" placement="top" :show-after="150" :hide-after="0">
+        <el-tooltip content="有用" placement="top" :show-after="0" :hide-after="0">
           <el-button text class="tool-btn" :class="{ active: message.feedback === 'up' }" aria-label="回答有用" @click="setFeedback('up')">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
               <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
@@ -739,7 +1018,7 @@ const replyTime = computed(() => {
         <el-tooltip
           :content="message.feedback === 'down' && message.feedbackReason ? `已记录：${message.feedbackReason}` : '没用'"
           placement="top"
-          :show-after="150"
+          :show-after="0"
           :hide-after="0"
         >
           <el-button text class="tool-btn" :class="{ active: message.feedback === 'down' }" aria-label="回答没用" @click="setFeedback('down')">
@@ -754,7 +1033,7 @@ const replyTime = computed(() => {
         <el-tooltip
           :content="`追踪码 ${requestId}（点击复制，用于定位问题）`"
           placement="top"
-          :show-after="150"
+          :show-after="0"
           :hide-after="0"
         >
           <button type="button" class="trace-code" @click="copyRequestId">
@@ -768,7 +1047,7 @@ const replyTime = computed(() => {
       <el-tooltip
         :content="`追踪码 ${requestId}（点击复制，用于定位问题）`"
         placement="top"
-        :show-after="150"
+        :show-after="0"
         :hide-after="0"
       >
         <button type="button" class="trace-code" @click="copyRequestId">
@@ -776,5 +1055,143 @@ const replyTime = computed(() => {
         </button>
       </el-tooltip>
     </div>
+
+    <el-dialog
+      v-model="downDialogVisible"
+      title="哪里不满意？"
+      width="460px"
+      append-to-body
+      :close-on-click-modal="!feedbackSubmitting"
+      :close-on-press-escape="!feedbackSubmitting"
+      :show-close="!feedbackSubmitting"
+      class="down-reason-dialog"
+    >
+      <p class="down-reason-tip">选一个最接近的原因（可选），会帮我们定位问题；补充说明效果更好。</p>
+      <div class="down-reason-grid">
+        <button
+          v-for="item in DOWN_REASONS"
+          :key="item"
+          type="button"
+          class="down-reason-chip"
+          :class="{ active: downPreset === item }"
+          @click="downPreset = downPreset === item ? '' : item"
+        >
+          {{ item }}
+        </button>
+      </div>
+      <el-input
+        v-model="downDetail"
+        type="textarea"
+        :rows="3"
+        maxlength="120"
+        show-word-limit
+        resize="none"
+        placeholder="还想补充什么？（选填，例如：数字对不上、漏了某个计划）"
+      />
+      <template #footer>
+        <el-button text :disabled="feedbackSubmitting" @click="closeDownDialog">取消</el-button>
+        <el-button :loading="feedbackSubmitting" @click="submitDown(false)">不填原因直接提交</el-button>
+        <el-button type="primary" :loading="feedbackSubmitting" @click="submitDown(true)">
+          提交反馈
+        </el-button>
+      </template>
+    </el-dialog>
   </article>
 </template>
+
+<style scoped>
+.down-reason-tip {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+.down-reason-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.down-reason-chip {
+  padding: 6px 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 999px;
+  background: var(--el-fill-color-blank);
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+.down-reason-chip:hover {
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+}
+.down-reason-chip.active {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-weight: 500;
+}
+
+.trace-rows {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  border-radius: 12px;
+  background: var(--panel, transparent);
+}
+.trace-rows-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.trace-rows-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted, #6b7280);
+}
+.trace-rows-hint {
+  font-size: 11px;
+  color: var(--muted, #6b7280);
+}
+.trace-rows-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trace-row-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease;
+}
+.trace-row-chip:hover {
+  border-color: var(--el-color-primary, #409eff);
+  background: var(--el-color-primary-light-9, rgba(64, 158, 255, 0.08));
+  transform: translateY(-1px);
+}
+.trace-row-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
+}
+.trace-row-metrics {
+  color: var(--muted, #6b7280);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+</style>

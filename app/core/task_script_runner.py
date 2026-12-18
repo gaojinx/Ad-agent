@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,74 @@ def _normalize_result(result: Any, ctx: dict[str, Any], state: dict[str, Any]) -
     }
 
 
+_BLOCKED_AUDIT_EVENTS = frozenset(
+    {
+        "open",
+        "os.system",
+        "os.popen",
+        "os.remove",
+        "os.unlink",
+        "os.rename",
+        "os.replace",
+        "os.mkdir",
+        "os.rmdir",
+        "os.chmod",
+        "os.chown",
+        "os.truncate",
+        "os.link",
+        "os.symlink",
+        "os.exec",
+        "os.spawn",
+        "os.fork",
+        "os.posix_spawn",
+        "subprocess.Popen",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+        "socket.gethostbyname",
+        "socket.gethostbyname_ex",
+        "webbrowser.open",
+    }
+)
+
+
+def _install_audit_hook() -> None:
+    """最后一道运行时防线：拦截文件读写、子进程、系统调用与数据库以外的网络连接。
+
+    第一道门是 scheduler._validate_python_code 的 AST 白名单；即便有人绕过静态检查，
+    这里的审计钩子也会阻止读取 /app/config 下的密钥文件、起子进程或向外网发请求，
+    只允许通过 ctx["query"] 连接配置的 MySQL 端口。
+    """
+    allowed_port = int(os.environ.get("MYSQL_PORT") or 3306)
+    allowed_hosts = {
+        str(os.environ.get("MYSQL_HOST") or "").strip().lower(),
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }
+
+    def hook(event: str, args: tuple[Any, ...]) -> None:
+        if event in _BLOCKED_AUDIT_EVENTS:
+            raise PermissionError(f"脚本禁止执行该操作：{event}")
+        if event == "socket.connect":
+            address = args[1] if len(args) > 1 else None
+            port = (
+                address[1]
+                if isinstance(address, tuple) and len(address) >= 2
+                else None
+            )
+            if port != allowed_port:
+                raise PermissionError("脚本仅允许连接业务数据库")
+        if event == "socket.getaddrinfo":
+            # 容器里 MYSQL_HOST 是服务名（如 mysql），需要允许解析数据库主机名；
+            # 其他域名解析一律拦截，防止通过 DNS 外带数据
+            host = str(args[0]).strip().lower() if args and args[0] is not None else ""
+            port = args[1] if len(args) > 1 else None
+            if host not in allowed_hosts or port not in (allowed_port, None):
+                raise PermissionError("脚本仅允许解析业务数据库地址")
+
+    sys.addaudithook(hook)
+
+
 def execute(payload: dict[str, Any]) -> dict[str, Any]:
     code = payload.get("code")
     if not isinstance(code, str) or not code.strip():
@@ -120,6 +189,17 @@ def execute(payload: dict[str, Any]) -> dict[str, Any]:
     raw_ctx = payload.get("context")
     if not isinstance(raw_ctx, dict):
         raise TypeError("脚本上下文不合法")
+
+    # 在安装审计钩子之前预加载查询依赖（避免钩子影响惰性 import）
+    try:
+        from app.config import get_settings as _child_settings
+        from app.core import db as _child_db  # noqa: F401
+        from app.core import sql_guard as _child_guard  # noqa: F401
+
+        _child_settings()
+    except Exception:  # 依赖预载失败不影响后续按 Query 报错
+        pass
+    _install_audit_hook()
 
     state: dict[str, Any] = {"truncated": False}
     ctx = dict(raw_ctx)
@@ -129,7 +209,8 @@ def execute(payload: dict[str, Any]) -> dict[str, Any]:
         "__builtins__": _SAFE_BUILTINS,
         "__name__": "task_script",
     }
-    exec(compile(code, "<task-script>", "exec"), namespace)  # noqa: S102 - 已通过 AST 白名单
+    compiled = compile(code, "<task-script>", "exec")
+    exec(compiled, namespace)  # noqa: S102 - 已通过 AST 白名单 + 子进程最小环境 + 审计钩子
     run = namespace.get("run")
     if not callable(run):
         raise ValueError("脚本必须定义 run(ctx) 函数")

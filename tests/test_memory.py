@@ -95,3 +95,16 @@ def test_graph_injects_memory_and_reports_meta(monkeypatch):
     assert resolved.question == "抖音消耗"
     assert "只看抖音" in summary
     assert meta["memory_count"] == 1
+
+
+def test_style_preference_is_captured_and_returned_every_turn():
+    assert memory.extract_candidate("回答简短点") == "回答简短点"
+    assert memory.infer_kind("回答简短点") == "preference"
+    item = memory.remember_turn("user-a", "以后回答简短点，少列长段落")
+    assert item is not None
+    prompt = memory.preference_prompt("user-a")
+    assert "回答简短点" in prompt
+    # 普通事实/一次性问句不会混进偏好块
+    memory.remember("user-a", "记住我们主要投抖音", kind="fact", importance=0.9)
+    assert "主要投抖音" not in memory.preference_prompt("user-a")
+    assert memory.preference_prompt("user-b") == ""

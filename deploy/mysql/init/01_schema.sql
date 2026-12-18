@@ -102,10 +102,18 @@ CREATE TABLE IF NOT EXISTS chat_turn (
   sql_text   TEXT,
   intent     VARCHAR(16) DEFAULT '',
   request_id VARCHAR(64) NOT NULL DEFAULT '' COMMENT '回答追踪码，用于历史回看定位',
+  response_json MEDIUMTEXT NULL COMMENT '完整回答响应 JSON（历史回看还原卡片）',
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uk_session_seq (session_id, seq),
   KEY idx_session_time (session_id, created_at)
 ) COMMENT='多轮会话轮次';
+
+-- 用户界面偏好与提醒去重状态（app/core/preferences.py：按账号持久化，换浏览器不丢）
+CREATE TABLE IF NOT EXISTS app_user_preference (
+  owner_id   VARCHAR(64) PRIMARY KEY,
+  prefs_json MEDIUMTEXT NOT NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) COMMENT='用户界面偏好与提醒去重状态（按账号持久化）';
 
 -- 通知中心（app/core/notices.py：失败 / 异常 / 技能学习提醒按账号持久化）
 CREATE TABLE IF NOT EXISTS user_notice (

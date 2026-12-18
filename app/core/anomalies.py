@@ -119,6 +119,16 @@ def _object_label(row: dict[str, Any]) -> str:
     return "整体"
 
 
+# 漏斗阶段：先定位问题出在哪一段，再决定给什么动作
+_STAGE_BY_METRIC: dict[str, str] = {
+    "ctr": "曝光→点击",
+    "cpm": "曝光→点击",
+    "cvr": "点击→转化",
+    "leads": "点击→转化",
+    "cpl": "点击→转化",
+    "roi": "转化→成交",
+}
+
 # 小样本闸门：样本不足时指标波动是噪声，不给结论（阈值可在 metrics.yaml 覆盖）
 _SAMPLE_RULES: dict[str, tuple[str, float]] = {
     "ctr": ("impression", 1000),
@@ -139,6 +149,20 @@ def sample_floor(metric_key: str, metric: dict[str, Any], row: dict[str, Any]) -
     if value is None:
         value = default[1] if default else 0.0
     return field, value
+
+
+def _sample_not_enough(metric_key: str, metric: dict[str, Any], row: dict[str, Any]) -> bool:
+    rule = sample_floor(metric_key, metric, row)
+    if not rule:
+        return False
+    field, value = rule
+    if value <= 0:
+        return False
+    actual = to_float(row.get(field))
+    if actual is None:
+        # 分子分母列缺失时无法判断样本，按“样本不足”处理，避免凭单点值下结论
+        return True
+    return actual < value
 
 
 SAMPLE_LABELS = {"impression": "曝光", "click": "点击", "leads": "线索", "cost": "消耗"}
@@ -212,6 +236,9 @@ def detect_anomalies(
             value = _metric_value(metric_key, row)
             if value is None:
                 continue
+            # 小样本闸门：曝光/点击/线索量不够时不下越界结论
+            if _sample_not_enough(metric_key, metric, row):
+                continue
 
             breached = value > threshold if op == "gt" else value < threshold
             if not breached:
@@ -232,6 +259,7 @@ def detect_anomalies(
                 "level": metric.get("level", "high" if op == "gt" else "low"),
                 "unit": metric.get("unit", ""),
                 "deviation": deviation,
+                "stage": _STAGE_BY_METRIC.get(metric_key, ""),
             }
             stats = by_object.get(object_key, {}).get(metric_key)
             if stats:
@@ -255,6 +283,8 @@ def detect_anomalies(
                 median = to_float(stats.get("median"))
                 if value is None or not median:
                     continue
+                if _sample_not_enough(metric_key, metric, row):
+                    continue
                 if op == "gt":
                     breached = value > to_float(stats.get("p75")) and value > median * 1.25
                     deviation = round(value / median, 2)
@@ -276,6 +306,7 @@ def detect_anomalies(
                         "unit": metric.get("unit", ""),
                         "deviation": deviation,
                         "baseline": {**stats, "window": window},
+                        "stage": _STAGE_BY_METRIC.get(metric_key, ""),
                     }
                 )
                 if len(anomalies) >= limit:
@@ -285,20 +316,29 @@ def detect_anomalies(
         cost = to_float(row.get("cost"))
         leads = to_float(row.get("leads"))
         if cost and cost > 0 and leads == 0:
-            anomalies.append(
-                {
-                    "metric": "leads",
-                    "metric_name": "线索数",
-                    "object": _object_label(row),
-                    "value": 0.0,
-                    "threshold": 1.0,
-                    "threshold_op": "lt",
-                    "level": "low",
-                    "unit": "条",
-                    "deviation": None,
-                }
-            )
-            if len(anomalies) >= limit:
-                return anomalies
+            # 曝光/点击太小时不下"事故"结论，先补样本
+            impression = to_float(row.get("impression")) or 0.0
+            click = to_float(row.get("click")) or 0.0
+            if impression and impression < _SAMPLE_RULES["cpm"][1]:
+                pass
+            elif click and click < _SAMPLE_RULES["cvr"][1]:
+                pass
+            else:
+                anomalies.append(
+                    {
+                        "metric": "leads",
+                        "metric_name": "线索数",
+                        "object": _object_label(row),
+                        "value": 0.0,
+                        "threshold": 1.0,
+                        "threshold_op": "lt",
+                        "level": "low",
+                        "unit": "条",
+                        "deviation": None,
+                        "stage": _STAGE_BY_METRIC["leads"],
+                    }
+                )
+                if len(anomalies) >= limit:
+                    return anomalies
 
     return anomalies

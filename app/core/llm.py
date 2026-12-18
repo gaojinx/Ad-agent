@@ -13,9 +13,22 @@ from typing import Any, Callable
 import httpx
 
 from app.config import active_model_profile, fallback_model_profile, get_settings
+from app.core import llm_budget
+from app.core.llm_budget import TurnBudgetExceeded
 
 # prompt 内容指纹：{name: blake2b 前 16 位}——trace 日志与评估报告用来判断提示词是否变更
 _PROMPT_HASHES: dict[str, str] = {}
+
+
+def _profile_credit_weight(profile: dict[str, Any] | None) -> float:
+    """模型计费权重（与 credits.model_credit_weight 同口径，默认 1.0）。"""
+    try:
+        weight = float((profile or {}).get("credit_weight") or 1.0)
+    except (TypeError, ValueError):
+        weight = 1.0
+    if weight != weight:  # NaN
+        weight = 1.0
+    return max(0.1, min(weight, 20.0))
 
 
 @lru_cache
@@ -405,6 +418,7 @@ class LLMClient:
         if not thinking and "longcat" in model.lower():
             thinking = "disabled"
 
+        weight = _profile_credit_weight(profile)
         last_error: Exception | None = None
         for attempt in range(max(1, attempts)):
             self.last_meta = {}
@@ -419,21 +433,42 @@ class LLMClient:
                 if json_mode and attempt == 0:
                     # 部分 OpenAI 兼容网关不支持 response_format，首次失败后自动降级为纯文本 JSON
                     kwargs["response_format"] = {"type": "json_object"}
+                requested_total = None
                 if max_tokens is not None:
                     # 开思考时给 4 倍余量，避免 reasoning 占满 max_tokens 截断正文
-                    kwargs["max_tokens"] = max_tokens * 4 if thinking == "enabled" else max_tokens
+                    requested_total = max_tokens * 4 if thinking == "enabled" else max_tokens
+                # 单轮预算闸门：按 prompt 估算 + 剩余额度截断 max_tokens，低余额不白用
+                capped_total = llm_budget.cap_max_tokens(messages, weight, requested_total)
+                if capped_total is not None:
+                    kwargs["max_tokens"] = capped_total
                 started = time.perf_counter()
                 response = self._get_client(profile).chat.completions.create(**kwargs)
                 elapsed = time.perf_counter() - started
                 usage = getattr(response, "usage", None)
+                content = response.choices[0].message.content or ""
                 if usage is not None:
                     self.last_usage = {
                         "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
                         "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
                         "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
                     }
+                else:
+                    # 部分网关不回 usage：按 prompt + 输出做保守估算，避免零扣费
+                    prompt_est = llm_budget.estimate_messages_tokens(messages)
+                    completion_est = max(
+                        0, llm_budget.estimate_text_tokens(content) - 1
+                    ) if content else 0
+                    self.last_usage = {
+                        "prompt_tokens": prompt_est,
+                        "completion_tokens": completion_est,
+                        "total_tokens": prompt_est + completion_est,
+                    }
+                if (self.last_usage.get("total_tokens") or 0) <= 0:
+                    self.last_usage["total_tokens"] = int(
+                        self.last_usage.get("prompt_tokens", 0) or 0
+                    ) + int(self.last_usage.get("completion_tokens", 0) or 0)
+                llm_budget.record_turn_usage(self.last_usage, weight)
                 self.last_meta = _response_meta(response)
-                content = response.choices[0].message.content or ""
                 if not content.strip():
                     meta_note = _meta_note(self.last_meta)
                     if self.last_meta.get("finish_reason") == "length":
@@ -442,6 +477,8 @@ class LLMClient:
                     raise ValueError(f"模型返回空内容{meta_note}")
                 self.last_reasoning = _reasoning_meta(response, thinking, elapsed)
                 return content
+            except TurnBudgetExceeded:
+                raise
             except Exception as exc:  # 网络、限流、鉴权等统一重试后降级
                 last_error = exc
                 if attempt < max(1, attempts) - 1:
@@ -517,6 +554,7 @@ class LLMClient:
         ]
         self.last_call_model = {}
         self.last_reasoning = {}
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         primary = profile if profile is not None else active_model_profile(settings)
         candidates: list[dict[str, Any] | None] = [primary]
@@ -553,6 +591,8 @@ class LLMClient:
                     "fallback": is_fallback,
                 }
                 return content
+            except TurnBudgetExceeded:
+                raise
             except Exception as exc:
                 last_error = exc
                 continue
@@ -580,6 +620,7 @@ class LLMClient:
         if not thinking and "longcat" in model.lower():
             thinking = "disabled"
 
+        weight = _profile_credit_weight(profile)
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -590,14 +631,27 @@ class LLMClient:
             kwargs["extra_body"] = {"thinking": {"type": thinking}}
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        requested_total = None
         if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens * 4 if thinking == "enabled" else max_tokens
+            requested_total = max_tokens * 4 if thinking == "enabled" else max_tokens
+        capped_total = llm_budget.cap_max_tokens(messages, weight, requested_total)
+        if capped_total is not None:
+            kwargs["max_tokens"] = capped_total
 
         started = time.perf_counter()
         stream = self._get_client(profile).chat.completions.create(**kwargs)
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        usage_seen = False
         for chunk in stream:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                usage_seen = True
+                self.last_usage = {
+                    "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                    "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                    "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+                }
             choices = getattr(chunk, "choices", None) or []
             if not choices:
                 continue
@@ -614,15 +668,22 @@ class LLMClient:
             if piece:
                 content_parts.append(str(piece))
                 on_delta("content", str(piece))
-            usage = getattr(chunk, "usage", None)
-            if usage is not None:
-                self.last_usage = {
-                    "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-                    "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
-                    "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
-                }
         elapsed = time.perf_counter() - started
         content = "".join(content_parts)
+        if usage_seen and (self.last_usage.get("total_tokens") or 0) > 0:
+            llm_budget.record_turn_usage(self.last_usage, weight)
+        else:
+            # 流式响应部分网关不回 usage：按 prompt + 实际输出做保守估算，避免整轮零扣费
+            prompt_est = llm_budget.estimate_messages_tokens(messages)
+            completion_est = llm_budget.estimate_text_tokens(
+                content + "".join(reasoning_parts)
+            )
+            self.last_usage = {
+                "prompt_tokens": prompt_est,
+                "completion_tokens": max(0, completion_est - 1) if completion_est else 0,
+                "total_tokens": prompt_est + (max(0, completion_est - 1) if completion_est else 0),
+            }
+            llm_budget.record_turn_usage(self.last_usage, weight)
         if reasoning_parts:
             self.last_reasoning = {
                 "mode": thinking or "enabled",
@@ -664,6 +725,7 @@ class LLMClient:
         ]
         self.last_call_model = {}
         self.last_reasoning = {}
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         primary = profile if profile is not None else active_model_profile(settings)
         candidates: list[dict[str, Any] | None] = [primary]
@@ -698,6 +760,8 @@ class LLMClient:
                     max_tokens=max_tokens,
                     thinking_override=thinking,
                 )
+            except TurnBudgetExceeded:
+                raise
             except Exception as exc:
                 last_error = exc
                 # 已经吐过字的流不能换模型重来，否则前端会看到两段正文

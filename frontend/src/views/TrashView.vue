@@ -532,12 +532,12 @@ async function purgeDetail(): Promise<void> {
               />
             </div>
 
-            <div class="list-cell">
+            <div class="list-cell trash-main">
               <div class="list-cell-strong" :title="entryTitle(entry)">{{ entryTitle(entry) }}</div>
               <p class="trash-snippet" :title="entrySubtitle(entry)">{{ entrySubtitle(entry) }}</p>
             </div>
 
-            <div class="list-cell">
+            <div class="list-cell trash-kind-cell">
               <span class="trash-kind" :class="entry.kind">
                 <el-icon :size="13"><component :is="kindMeta[entry.kind].icon" /></el-icon>
                 {{ kindMeta[entry.kind].label }}
@@ -548,11 +548,11 @@ async function purgeDetail(): Promise<void> {
               {{ entryDetail(entry) }}
             </div>
 
-            <div class="list-cell list-cell-strong">{{ remainingDays(entry.deletedAt) }} 天</div>
+            <div class="list-cell list-cell-strong trash-days" data-label="剩余">{{ remainingDays(entry.deletedAt) }} 天</div>
 
-            <div class="list-cell list-cell-sub">{{ formatTime(entry.deletedAt) }}</div>
+            <div class="list-cell list-cell-sub trash-time" data-label="删除于">{{ formatTime(entry.deletedAt) }}</div>
 
-            <div class="list-cell list-actions">
+            <div class="list-cell list-actions trash-actions">
               <button
                 class="row-action pill"
                 type="button"
@@ -585,7 +585,7 @@ async function purgeDetail(): Promise<void> {
 
       <el-drawer
         v-model="detailOpen"
-        size="480px"
+        size="min(480px, 100vw)"
         :with-header="false"
         append-to-body
         class="trash-detail-drawer"
@@ -869,6 +869,110 @@ async function purgeDetail(): Promise<void> {
 @media (max-width: 600px) {
   .trash-detail-fields {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 768px) {
+  .trash-unified-head {
+    display: none;
+  }
+
+  .trash-unified-row,
+  .trash-unified-row.batch-mode {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    min-width: 0;
+    padding: 14px;
+  }
+
+  .trash-unified-row .batch-check-cell {
+    order: 0;
+    flex: 0 0 auto;
+    align-self: flex-start;
+    padding-top: 1px;
+  }
+
+  .trash-unified-row .trash-main {
+    order: 1;
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .trash-unified-row.batch-mode .trash-main {
+    flex: 1 1 calc(100% - 34px);
+  }
+
+  .trash-unified-row .trash-main .list-cell-strong {
+    overflow: visible;
+    line-height: 1.45;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .trash-unified-row .trash-snippet {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+  }
+
+  .trash-unified-row .trash-kind-cell {
+    order: 2;
+    flex: 0 0 auto;
+  }
+
+  .trash-unified-row .trash-days {
+    order: 3;
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 4px;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .trash-unified-row .trash-time {
+    order: 4;
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .trash-unified-row .trash-days::before,
+  .trash-unified-row .trash-time::before {
+    color: var(--muted);
+    font-weight: 500;
+    content: attr(data-label);
+  }
+
+  .trash-unified-row .trash-detail {
+    order: 5;
+    flex: 1 1 100%;
+    overflow: visible;
+    line-height: 1.55;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .trash-unified-row .trash-actions {
+    order: 6;
+    flex: 1 1 100%;
+    margin-top: 2px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-muted);
+    gap: 6px;
+  }
+
+  .trash-unified-row .trash-actions .row-action {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 13px;
   }
 }
 </style>

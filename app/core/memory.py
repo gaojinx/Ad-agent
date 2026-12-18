@@ -46,6 +46,10 @@ _EXPLICIT_RE = re.compile(
     r"(记住|请记|记一下|以后|今后|下次|默认|偏好|习惯|不要|别用|优先)"
 )
 _PROFILE_RE = re.compile(r"(我是|我叫|我们公司|我们团队|我负责|我的业务|我的账号|主要投|主要做)")
+_STYLE_PREF_RE = re.compile(
+    r"(回答|回复|分析|给我).{0,8}(简短|简洁|详细|展开|精简|别太长|少一点|说重点|用表格|分点)"
+    r"|(简短|简洁|详细|精简)(一?点|些).{0,4}(回答|回复)"
+)
 _PREFERENCE_RE = re.compile(
     r"(喜欢|偏好|习惯|默认|优先|不要|别用|只看|都用|都用|固定|统一|更关注|最关心)"
 )
@@ -108,7 +112,7 @@ def score_importance(content: str, *, explicit: bool = False) -> float:
 
 
 def infer_kind(content: str) -> str:
-    if _PREFERENCE_RE.search(content or ""):
+    if _PREFERENCE_RE.search(content or "") or _STYLE_PREF_RE.search(content or ""):
         return "preference"
     if _PROFILE_RE.search(content or ""):
         return "profile"
@@ -124,7 +128,7 @@ def extract_candidate(question: str) -> str | None:
         return None
     if raw.endswith(("?", "？")):
         return None
-    explicit = bool(_EXPLICIT_RE.search(raw))
+    explicit = bool(_EXPLICIT_RE.search(raw) or _STYLE_PREF_RE.search(raw))
     profile = bool(_PROFILE_RE.search(raw))
     if not explicit and not profile:
         return None
@@ -427,7 +431,11 @@ def remember_turn(
     if not candidate:
         return None
     kind = infer_kind(candidate)
-    explicit = bool(_EXPLICIT_RE.search(question or "")) or bool(_EXPLICIT_RE.search(candidate))
+    explicit = (
+        bool(_EXPLICIT_RE.search(question or ""))
+        or bool(_STYLE_PREF_RE.search(question or ""))
+        or bool(_EXPLICIT_RE.search(candidate))
+    )
     return remember(
         user_id,
         candidate,
@@ -540,6 +548,46 @@ def prompt_for(user_id: str, query: str) -> tuple[str, int]:
     if not lines:
         return "", 0
     return "【长期记忆（仅作背景，不要复述）】\n" + "\n".join(lines), len(lines)
+
+
+def preference_prompt(user_id: str, max_chars: int = 360) -> str:
+    """抽取用户的长期偏好/指令（回答风格、默认关注指标等）。
+
+    与按问句相关性检索不同，这里不看本轮问题，确保「以后回答简短点」这类
+    风格偏好每一轮都注入作答提示词；无偏好时返回空串。
+    """
+    uid = normalize_user_id(user_id)
+    if not uid:
+        return ""
+    try:
+        rows = _load_rows(uid)
+    except Exception:
+        rows = []
+    items = [
+        item
+        for item in rows
+        if str(item.get("kind") or "") in ("preference", "instruction")
+    ]
+    if not items:
+        return ""
+    items.sort(
+        key=lambda item: (float(item.get("importance") or 0), str(item.get("updated_at") or "")),
+        reverse=True,
+    )
+    lines: list[str] = []
+    seen: set[str] = set()
+    used = 0
+    for item in items[:6]:
+        content = str(item.get("content") or "").strip()
+        if not content or content in seen:
+            continue
+        line = f"- {content}"
+        if used + len(line) > max_chars:
+            break
+        seen.add(content)
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
 
 
 def list_memories(user_id: str) -> list[dict[str, Any]]:

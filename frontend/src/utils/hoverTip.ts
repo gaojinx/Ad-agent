@@ -4,9 +4,13 @@
  * 原生 title 由浏览器绘制在指针下方且样式不可控。这里在首次 hover 时把
  * title 迁移到 data-tip 并移除原属性，之后统一用固定定位提示层绘制在指针
  * 上方；Vue 若更新了 title，会在下次 hover 时自动迁移新值。
+ *
+ * 动画原点只在本次显示开始时按鼠标位置计算一次并固定；后续 mousemove 只平移
+ * 提示位置，不重写原点、不重复触发布局测量。贴边时提示被夹在视口边缘不动，
+ * 若原点继续跟着鼠标变，缩放过程中提示会来回抖动。
  */
 
-const SHOW_DELAY = 160
+const SHOW_DELAY = 0
 const GAP = 14
 const EDGE = 8
 
@@ -18,6 +22,12 @@ let activeEl: HTMLElement | null = null
 let activeTitle = ''
 let pointerX = 0
 let pointerY = 0
+let tipWidth = 0
+let tipHeight = 0
+let lastLeft = Number.NaN
+let lastTop = Number.NaN
+let lastPlacement = ''
+let lastArrowLeft = Number.NaN
 let installed = false
 
 function ensureTip(): void {
@@ -34,32 +44,64 @@ function ensureTip(): void {
   document.body.appendChild(tip)
 }
 
-function place(): void {
+function measureTip(): void {
   if (!tip) return
   tip.style.visibility = 'hidden'
   tip.style.display = 'block'
-  const rect = tip.getBoundingClientRect()
-  const width = rect.width
-  const height = rect.height
+  // offsetWidth/offsetHeight 取未缩放布局尺寸，避免 70% 入场动画影响定位测量
+  tipWidth = tip.offsetWidth
+  tipHeight = tip.offsetHeight
+  lastLeft = Number.NaN
+  lastTop = Number.NaN
+  lastPlacement = ''
+  lastArrowLeft = Number.NaN
+}
 
-  let left = pointerX - width / 2
-  left = Math.max(EDGE, Math.min(left, window.innerWidth - width - EDGE))
+/**
+ * 定位提示。updateOrigin=true 仅在本次显示开始时调用一次，
+ * 之后跟随鼠标（updateOrigin=false）只更新位置，不动动画原点。
+ */
+function place(updateOrigin: boolean): void {
+  if (!tip || !tipWidth || !tipHeight) return
 
-  let top = pointerY - height - GAP
+  let left = pointerX - tipWidth / 2
+  left = Math.max(EDGE, Math.min(left, window.innerWidth - tipWidth - EDGE))
+  left = Math.round(left)
+
+  let top = pointerY - tipHeight - GAP
   let placement: 'top' | 'bottom' = 'top'
   if (top < EDGE) {
     // 指针太靠近顶部时翻到下方，避免提示被裁掉
     top = pointerY + GAP + 10
     placement = 'bottom'
   }
-  tip.dataset.placement = placement
-  tip.style.left = `${Math.round(left)}px`
-  tip.style.top = `${Math.round(top)}px`
+  top = Math.round(top)
+
+  if (placement !== lastPlacement) {
+    tip.dataset.placement = placement
+    lastPlacement = placement
+  }
+  if (left !== lastLeft) {
+    tip.style.left = `${left}px`
+    lastLeft = left
+  }
+  if (top !== lastTop) {
+    tip.style.top = `${top}px`
+    lastTop = top
+  }
+
+  if (updateOrigin) {
+    // 出现动画以鼠标落点为原点：由 70% 放大到 100%；本次显示期间保持固定
+    tip.style.setProperty('--global-tip-origin-x', `${pointerX - left}px`)
+    tip.style.setProperty('--global-tip-origin-y', `${pointerY - top}px`)
+  }
 
   // 箭头始终指向鼠标横坐标，提示被左右夹紧时也不会偏
-  const arrowLeft = Math.max(10, Math.min(pointerX - left, width - 10))
-  tip.style.setProperty('--tip-arrow-left', `${Math.round(arrowLeft)}px`)
-  tip.style.visibility = 'visible'
+  const arrowLeft = Math.max(10, Math.min(pointerX - left, tipWidth - 10))
+  if (arrowLeft !== lastArrowLeft) {
+    tip.style.setProperty('--tip-arrow-left', `${Math.round(arrowLeft)}px`)
+    lastArrowLeft = arrowLeft
+  }
 }
 
 function show(): void {
@@ -68,7 +110,9 @@ function show(): void {
   ensureTip()
   if (!tip || !textEl) return
   textEl.textContent = activeTitle
-  place()
+  measureTip()
+  place(true)
+  tip.style.visibility = 'visible'
 }
 
 function hide(): void {
@@ -80,6 +124,8 @@ function hide(): void {
     tip.style.display = 'none'
     tip.style.visibility = 'hidden'
   }
+  tipWidth = 0
+  tipHeight = 0
   activeEl = null
   activeTitle = ''
 }
@@ -122,7 +168,7 @@ function onOut(event: MouseEvent): void {
 function onMove(event: MouseEvent): void {
   pointerX = event.clientX
   pointerY = event.clientY
-  if (tip && tip.style.display === 'block' && activeEl) place()
+  if (tip && tip.style.display === 'block' && activeEl) place(false)
 }
 
 export function installHoverTip(): void {

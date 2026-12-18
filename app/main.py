@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -18,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 
 from app import __version__
 from app.config import (
@@ -31,38 +33,61 @@ from app.config import (
 )
 from app.core import auth as auth_store
 from app.core import context as context_store
+from app.core import credits as credit_store
 from app.core import (
     dashboard,
+    data_alerts,
     data_import,
     db,
     eval_report,
     exporter,
     feedback,
     freshness,
+    im_bot,
     knowledge,
+    llm_budget,
     mcp_hub,
     meta_store,
     scheduler,
     security,
+    shares,
     stream_bus,
     web_search,
 )
 from app.core import memory as memory_store
 from app.core import notices as notice_store
 from app.core import notifier as notify_channel
-from app.core.attachments import MAX_FILE_BYTES, AttachmentError, parse_upload
+from app.core import preferences as preference_store
+from app.core.attachments import (
+    IMAGE_EXTENSIONS,
+    MAX_FILE_BYTES,
+    AttachmentError,
+    parse_upload,
+    promote_to_table,
+)
+from app.core.credits import CreditStorageError, InsufficientCreditsError
 from app.core.data_import import DataImportError
-from app.core.graph import public_response, run_agent, stream_agent
+from app.core.graph import (
+    AgentBusyError,
+    public_response,
+    run_agent,
+    stream_agent,
+    timeout_result,
+)
 from app.core.llm import ModelListError, list_available_models, llm_client
+from app.core.llm_budget import TurnBudgetExceeded
 from app.core.ratelimit import rate_limiter
 from app.core.stream_sessions import stream_registry
 from app.skills import (
     empty_skill_trash,
+    list_skill_versions,
     list_skills,
     list_trashed_skills,
     purge_skill,
     reload_skills,
     restore_skill,
+    restore_skill_version,
+    save_skill,
     trash_skill,
 )
 
@@ -101,14 +126,23 @@ async def lifespan(_: FastAPI):
         context_store.ensure_session_owner_column()
     except Exception:
         pass
-    # 账号体系：建表 + 空库创建初始管理员 + 历史会话归属
+    # 账号体系：建表 + 空库创建初始超级管理员 + 历史会话归属
     try:
         admin = auth_store.bootstrap_admin()
         if admin:
             context_store.claim_legacy_sessions(admin.id)
+        # 老库中仍在使用默认/弱口令的超管：启动时打提醒标记（仅提醒，不强制改密）
+        auth_store.flag_weak_passwords()
+        # 积分表：余额与流水（数据库不可用时自动降级为进程内存储）
+        credit_store.ensure_schema()
         if get_settings().auth_enabled:
+            # 历史任务/会话优先归到超级管理员名下
             first_admin = next(
-                (item for item in auth_store.list_users() if item.role == "admin"), None
+                (item for item in auth_store.list_users() if item.role == "super_admin"),
+                None,
+            ) or next(
+                (item for item in auth_store.list_users() if auth_store.is_admin_role(item.role)),
+                None,
             )
             if first_admin:
                 context_store.claim_legacy_sessions(first_admin.id)
@@ -121,23 +155,51 @@ async def lifespan(_: FastAPI):
         notice_store.ensure_table()
     except Exception:
         pass
-    scheduler.start()
-    # 文件夹半自动通道：CSV 丢 config/import_drop/ 自动入库（可 FOLDER_WATCH_ENABLED 关）
-    from app.core import folder_watch
+    # 用户偏好建表：主题/回答模式/看板筛选等按账号入库
+    try:
+        preference_store.ensure_schema()
+    except Exception:
+        pass
+    # 老库自动补 chat_turn.response_json，历史会话可还原完整回答卡片
+    try:
+        context_store.ensure_turn_response_column()
+    except Exception:
+        pass
+    if getattr(get_settings(), "scheduler_in_web", True):
+        # 默认随 Web 进程启动调度；分离部署时设 SCHEDULER_IN_WEB=false，
+        # 由独立调度进程 scripts/run_scheduler.py 负责（两者用 MySQL GET_LOCK 互斥）
+        scheduler.start()
+        # 文件夹半自动通道：CSV 丢 config/import_drop/ 自动入库（可 FOLDER_WATCH_ENABLED 关）
+        from app.core import folder_watch
 
-    folder_watch.start()
+        folder_watch.start()
+    # trace 日志按保留天数清理，避免 logs 卷无限增长
+    try:
+        from app.core import usage as usage_stats
+
+        usage_stats.prune_old_traces(get_settings().log_retention_days)
+    except Exception:  # 清理失败不阻断启动
+        pass
     try:
         yield
     finally:
-        folder_watch.stop()
-        await scheduler.stop()
+        if getattr(get_settings(), "scheduler_in_web", True):
+            from app.core import folder_watch
+
+            folder_watch.stop()
+            await scheduler.stop()
 
 
+# 接口文档默认关闭（公网不暴露 Swagger / OpenAPI），需要时显式设置 DOCS_ENABLED=true
+_DOCS_ENABLED = bool(get_settings().docs_enabled)
 app = FastAPI(
     title="短视频投放数据分析 Agent",
     description="自然语言取数：受控 SELECT + 结果校验 + 投放日报",
     version=__version__,
     lifespan=lifespan,
+    docs_url="/docs" if _DOCS_ENABLED else None,
+    redoc_url="/redoc" if _DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _DOCS_ENABLED else None,
 )
 
 logger = logging.getLogger("ad_agent.http")
@@ -168,7 +230,24 @@ _RATE_LIMIT_PATHS = {
     "/settings/test-db",
     "/settings/web-search/test",
     "/data/import",
+    "/memory",
+    "/notices",
 }
+# 敏感写接口前缀：同样命中 rate_limit_per_min（默认 30/分钟），防跑任务/建脚本刷爆额度
+_RATE_LIMIT_PREFIXES = (
+    "/tasks",
+    "/auth/users",
+    "/skills",
+    "/knowledge",
+    "/data/",
+    "/demo-data",
+    "/mcp/",
+)
+# 登录与验证码：按 IP 独立限速，防爆破与刷验证码
+_LOGIN_RATE_PATHS = {"/auth/login", "/auth/captcha", "/auth/register"}
+_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
 
 
 def _client_ip(request: Request) -> str:
@@ -190,26 +269,54 @@ def _client_ip(request: Request) -> str:
 
 
 # ---------------------------------------------------------------- 统一错误包络
-# 每请求生成追踪码：错误响应三键 {detail, code, request_id}，前端 ApiError 可按 code 分支
-_ERROR_CODE_BY_STATUS = {
-    400: "bad_request",
-    401: "unauthorized",
-    403: "forbidden",
-    404: "not_found",
-    405: "method_not_allowed",
-    409: "conflict",
-    413: "payload_too_large",
-    422: "validation_error",
-    429: "rate_limited",
-    500: "internal_error",
-    502: "bad_gateway",
-    503: "unavailable",
-    504: "timeout",
+# 每请求生成追踪码：错误响应三键 {detail, code, request_id}
+# code 与 detail 一样直接给面向用户的中文报错信息（不再暴露英文机器码）：
+# 优先用业务实际的报错文案，框架内置的英文默认文案则回退到中文状态提示
+_ERROR_MESSAGE_BY_STATUS = {
+    400: "请求参数不正确，请检查输入后重试",
+    401: "请先登录",
+    402: "积分不足，请联系超级管理员分配积分",
+    403: "没有权限执行此操作",
+    404: "请求的资源不存在",
+    405: "请求方法不允许",
+    409: "与当前状态冲突，例如同名资源已存在",
+    413: "请求内容超过大小限制",
+    422: "参数校验未通过，请检查必填项与格式",
+    429: "请求过于频繁，请稍后再试",
+    500: "服务内部错误，请稍后重试",
+    502: "后端服务未就绪或正在重启，请稍后重试",
+    503: "服务暂不可用，请稍后重试",
+    504: "请求超时，请稍后重试",
+}
+
+# Starlette/FastAPI 内置英文默认 detail（不算实际业务报错），命中时改给中文提示
+_GENERIC_EN_DETAILS = {
+    "bad request",
+    "unauthorized",
+    "forbidden",
+    "not found",
+    "method not allowed",
+    "conflict",
+    "payload too large",
+    "unprocessable entity",
+    "too many requests",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "there was an error parsing the body",
 }
 
 
-def _error_code(status_code: int) -> str:
-    return _ERROR_CODE_BY_STATUS.get(status_code, f"http_{status_code}")
+def _fallback_error_message(status_code: int) -> str:
+    return _ERROR_MESSAGE_BY_STATUS.get(status_code, f"请求失败（HTTP {status_code}）")
+
+
+def _error_message(status_code: int, detail: str) -> str:
+    text = (detail or "").strip()
+    if text and text.lower() not in _GENERIC_EN_DETAILS:
+        return text
+    return _fallback_error_message(status_code)
 
 
 @app.middleware("http")
@@ -252,13 +359,14 @@ async def request_context_middleware(request: Request, call_next):
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    """把 FastAPI 默认 {detail} 扩展为三键包络；detail 保持原文案不变。"""
-    detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    """把 FastAPI 默认 {detail} 扩展为三键包络；detail 与 code 统一为实际中文报错文案。"""
+    raw_detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    message = _error_message(exc.status_code, raw_detail)
     return JSONResponse(
         status_code=exc.status_code,
         content={
-            "detail": detail,
-            "code": _error_code(exc.status_code),
+            "detail": message,
+            "code": message,
             "request_id": getattr(request.state, "request_id", ""),
         },
         headers=getattr(exc, "headers", None) or {},
@@ -272,7 +380,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         status_code=422,
         content={
             "detail": exc.errors(),
-            "code": "validation_error",
+            "code": "参数校验未通过，请检查必填项与格式",
             "request_id": getattr(request.state, "request_id", ""),
         },
     )
@@ -286,7 +394,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
         status_code=500,
         content={
             "detail": "服务内部错误，请稍后重试",
-            "code": "internal_error",
+            "code": "服务内部错误，请稍后重试",
             "request_id": getattr(request.state, "request_id", ""),
         },
     )
@@ -295,17 +403,31 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     settings = get_settings()
-    limit = int(settings.rate_limit_per_min)
-    if limit > 0 and request.method == "POST" and request.url.path in _RATE_LIMIT_PATHS:
-        client = _client_ip(request)
-        allowed, retry_after = rate_limiter.hit(f"ip:{client}", limit)
+    path = request.url.path
+    # 写操作一律限流；GET /auth/captcha 也要限流（每次都会生成 SVG 并写存储）
+    if request.method not in _WRITE_METHODS and path not in _LOGIN_RATE_PATHS:
+        return await call_next(request)
+    client = _client_ip(request)
+    if path in _LOGIN_RATE_PATHS:
+        limit = int(settings.auth_login_rate_per_min)
+        bucket = f"login:ip:{client}"
+    elif path in _RATE_LIMIT_PATHS or path.startswith(_RATE_LIMIT_PREFIXES):
+        limit = int(settings.rate_limit_per_min)
+        bucket = f"sensitive:ip:{client}"
+    else:
+        # 其余写操作（会话重命名、通知已读、删除回收站等）走较宽松的总量上限
+        limit = int(settings.write_rate_limit_per_min)
+        bucket = f"write:ip:{client}"
+    if limit > 0:
+        allowed, retry_after = rate_limiter.hit(bucket, limit)
         if not allowed:
-            logger.warning("rate limited path=%s client=%s", request.url.path, client)
+            logger.warning("rate limited path=%s client=%s", path, client)
+            retry_message = f"请求过于频繁，请 {retry_after} 秒后再试"
             return JSONResponse(
                 status_code=429,
                 content={
-                    "detail": f"请求过于频繁，请 {retry_after} 秒后再试",
-                    "code": "rate_limited",
+                    "detail": retry_message,
+                    "code": retry_message,
                     "retry_after": retry_after,
                 },
                 headers={"Retry-After": str(retry_after)},
@@ -322,13 +444,17 @@ async def body_size_middleware(request: Request, call_next):
         try:
             length = int(declared)
         except ValueError:
-            return JSONResponse(status_code=400, content={"detail": "Content-Length 不合法"})
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Content-Length 不合法", "code": "Content-Length 不合法"},
+            )
         if length > limit:
+            too_large_message = f"请求体超过 {limit // (1024 * 1024)}MB 限制"
             return JSONResponse(
                 status_code=413,
                 content={
-                    "detail": f"请求体超过 {limit // (1024 * 1024)}MB 限制",
-                    "code": "payload_too_large",
+                    "detail": too_large_message,
+                    "code": too_large_message,
                 },
             )
     return await call_next(request)
@@ -344,17 +470,18 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 # 登录守卫：开启账号体系后，除公开端点外一律要求有效登录令牌
+# 注意：/docs、/redoc、/openapi.json 仅在显式开启 DOCS_ENABLED 时公开；
+# /prometheus/metrics 默认需要登录或携带 API_TOKEN，见 auth_guard_middleware
 _PUBLIC_PATHS = {
     "/health",
     "/auth/config",
     "/auth/captcha",
     "/auth/login",
-    "/docs",
-    "/redoc",
-    "/openapi.json",
-    "/prometheus/metrics",
+    "/auth/register",
 }
-_PUBLIC_PREFIXES = ("/assets/", "/static/")
+if _DOCS_ENABLED:
+    _PUBLIC_PATHS |= {"/docs", "/redoc", "/openapi.json"}
+_PUBLIC_PREFIXES = ("/assets/", "/static/", "/share/", "/im/webhook/")
 
 # 登录态用的 HttpOnly Cookie：令牌不再必须落在 localStorage，降低 XSS 窃取风险
 _AUTH_COOKIE = "ad_agent_token"
@@ -391,6 +518,8 @@ async def auth_guard_middleware(request: Request, call_next):
     path = request.url.path
     if path in _PUBLIC_PATHS or path.startswith(_PUBLIC_PREFIXES):
         return await call_next(request)
+    if path == "/prometheus/metrics" and settings.metrics_public:
+        return await call_next(request)
 
     token = (
         request.headers.get("X-Auth-Token")
@@ -399,13 +528,39 @@ async def auth_guard_middleware(request: Request, call_next):
     )
     user = auth_store.user_from_token(token)
     if user is None:
+        # Prometheus 抓取：不允许匿名，但可用 API_TOKEN / SETTINGS_TOKEN 作为 Bearer
+        if path == "/prometheus/metrics":
+            provided = (
+                _bearer_token(request.headers.get("Authorization"))
+                or request.headers.get("X-Metrics-Token", "").strip()
+            )
+            expected = [settings.api_token, settings.settings_token]
+            if provided and any(
+                item and secrets.compare_digest(provided, item) for item in expected
+            ):
+                return await call_next(request)
         return JSONResponse(
             status_code=401,
-            content={"detail": "请先登录", "code": "unauthorized"},
+            content={"detail": "请先登录", "code": "请先登录"},
         )
+    # 弱口令标记（must_change_password）仅用于提示提醒，不拦截任何接口
     request.state.user = user
-    return await call_next(request)
+    response = await call_next(request)
+    # 登录态滑动续期：Cookie 会话使用中每满 renew 周期（默认 7 天）自动换新并顺延 30 天，
+    # 超过 30 天未登录才需要重新登录
+    cookie_token = request.cookies.get(_AUTH_COOKIE, "").strip()
+    if cookie_token == token:
+        payload = auth_store.decode_token(token)
+        if auth_store.token_needs_renew(payload):
+            try:
+                _set_auth_cookie(response, request, auth_store.issue_token(user))
+            except Exception:  # noqa: BLE001 - 续期失败不影响本次请求
+                logger.debug("登录态自动续期失败", exc_info=True)
+    return response
 
+
+# JSON / 文本响应压缩（SSE 保持不压缩，否则流式会被缓冲）
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5, exclude_content_types=("text/event-stream",))
 
 # CORS 最后注册（Starlette 后注册的中间件在外层），保证 429 也带跨域头
 origins = _cors_origins()
@@ -432,6 +587,13 @@ class SessionMetaPatch(BaseModel):
 
     title: str | None = Field(default=None, max_length=128)
     pinned: bool | None = None
+
+
+class TurnDeleteRequest(BaseModel):
+    """删除对话轮次：按追踪码或轮次序号定位，至少提供一个。"""
+
+    request_ids: list[str] = Field(default_factory=list, max_length=20)
+    seqs: list[int] = Field(default_factory=list, max_length=20)
 
 
 class NoticeCreate(BaseModel):
@@ -467,7 +629,7 @@ class ChatRequest(BaseModel):
         default="fast",
         max_length=8,
         description=(
-            "回答模式：fast=快速（默认），deep=深度思考，auto=按问句难度与"
+            "回答模式：fast=快速（默认，不开启深度思考），deep=深度思考，auto=按问句难度与"
             "异常/环比/行数自行判断，必要时中途升级"
         ),
     )
@@ -502,18 +664,52 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=64)
     captcha_id: str = Field(..., min_length=8, max_length=64)
     captcha_code: str = Field(..., min_length=4, max_length=8)
+    # 已开启二次验证的账号需要填写手机验证器 6 位动态码
+    mfa_code: str = Field(default="", max_length=8)
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(..., min_length=6, max_length=8)
+
+
+class OrgCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=32)
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=6, max_length=64)
+    captcha_id: str = Field(..., min_length=8, max_length=64)
+    captcha_code: str = Field(..., min_length=4, max_length=8)
+    invite_code: str = Field(default="", max_length=64)
+
+
+class PasswordChangeRequest(BaseModel):
+    old_password: str = Field(..., min_length=1, max_length=64)
+    new_password: str = Field(..., min_length=6, max_length=64)
 
 
 class UserCreateRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=64)
     password: str = Field(..., min_length=6, max_length=64)
-    role: Literal["admin", "user"] = "user"
+    role: Literal["super_admin", "admin", "user"] = "user"
+    org_id: str = Field(default="default", max_length=40)
+    # 创建时直接分配的初始积分（可选，不填为 0）
+    initial_credits: float | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class UserUpdateRequest(BaseModel):
-    role: Literal["admin", "user"] | None = None
+    role: Literal["super_admin", "admin", "user"] | None = None
     status: Literal["active", "disabled"] | None = None
     password: str | None = Field(default=None, min_length=0, max_length=64)
+    org_id: str | None = Field(default=None, max_length=40)
+
+
+class CreditGrantRequest(BaseModel):
+    """超级管理员给用户分配（正数）或扣回（负数）积分。"""
+
+    credits: float = Field(..., ge=-1_000_000, le=1_000_000)
+    note: str = Field(default="", max_length=200)
 
 
 class ExportRequest(BaseModel):
@@ -524,14 +720,25 @@ class ExportRequest(BaseModel):
     report: str = Field(default="", max_length=30000)
     date_start: str = Field(default="", max_length=20)
     date_end: str = Field(default="", max_length=20)
+    source_note: str = Field(default="", max_length=1000)
     columns: list[dict[str, Any]] = Field(default_factory=list, max_length=60)
     rows: list[dict[str, Any]] = Field(default_factory=list, max_length=2000)
 
 
+class UserPreferencesPatch(BaseModel):
+    theme: Literal["light", "dark", "system"] | None = None
+    thinking_mode: Literal["fast", "deep", "auto"] | None = None
+    sider_collapsed: bool | None = None
+    onboarding_seen: bool | None = None
+    dashboard_view: dict[str, Any] | None = None
+    known_auto_skills: list[str] | None = None
+    notified_task_failures: list[str] | None = None
+
+
 class FeedbackRequest(BaseModel):
     request_id: str = Field(default="", max_length=64)
-    question: str = Field(default="", max_length=500)
-    report: str = Field(default="", max_length=8000)
+    question: str = Field(default="", max_length=2000)
+    report: str = Field(default="", max_length=50000)
     rating: str = Field(..., pattern="^(good|bad)$")
     reason: str = Field(default="", max_length=200)
 
@@ -542,6 +749,21 @@ class FeedbackPatchRequest(BaseModel):
     outcome: str | None = Field(default=None, max_length=16)
 
 
+class EvalCaseRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=500)
+    case_type: str = Field(default="normal", max_length=16)
+    expected_check: str = Field(default="row_count>0", max_length=255)
+    expected_sql: str = Field(default="", max_length=4000)
+
+
+class FollowupClickRequest(BaseModel):
+    request_id: str = Field(default="", max_length=64)
+    question: str = Field(..., min_length=1, max_length=300)
+    label: str = Field(default="", max_length=40)
+    index: int = Field(default=0, ge=0, le=50)
+    total: int = Field(default=0, ge=0, le=50)
+
+
 class ModelProfileUpdate(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     base_url: str = Field(..., max_length=255)
@@ -549,6 +771,8 @@ class ModelProfileUpdate(BaseModel):
     api_key: str | None = Field(default=None, max_length=255, description="留空表示不修改")
     timeout_sec: int = Field(default=60, ge=5, le=300)
     context_window: int = Field(default=128000, ge=2048, le=2000000)
+    # 计费权重：1.0 = 按原始 tokens 计费，2.0 = 同样 tokens 扣 2 倍额度
+    credit_weight: float = Field(default=1.0, ge=0.1, le=20.0)
 
 
 class ModelListRequest(BaseModel):
@@ -594,10 +818,39 @@ class SettingsUpdate(BaseModel):
     mysql_db: str | None = Field(default=None, max_length=64)
     # 通知外发地址；留空表示不修改，"-" 表示清除（前端只回显掩码）
     notify_webhook_url: str | None = Field(default=None, max_length=1024)
+    # 通知外发开关：关闭后保留地址，仅停止自动外发（站内通知照常记录）
+    notify_webhook_enabled: bool | None = None
+    # 真实巨量引擎 API（在数据源页面配置；令牌留空表示保留已保存值）
+    oceanengine_base_url: str | None = Field(default=None, max_length=255)
+    oceanengine_access_token: str | None = Field(default=None, max_length=512)
+    oceanengine_advertiser_id: str | None = Field(default=None, max_length=64)
+    oceanengine_timeout_sec: int | None = Field(default=None, ge=5, le=120)
+    # IM 双向机器人：令牌与回复 Webhook 留空保留、"-" 清除
+    im_bot_enabled: bool | None = None
+    im_bot_verify_token: str | None = Field(default=None, max_length=256)
+    im_bot_reply_webhook: str | None = Field(default=None, max_length=1024)
+    im_bot_allowed_users: str | None = Field(default=None, max_length=1000)
+    im_bot_account_username: str | None = Field(default=None, max_length=64)
+
+
+class ShareRequest(BaseModel):
+    expires_days: int = Field(default=7, ge=1, le=30)
+    title: str | None = Field(default=None, max_length=120)
+    # 选填访问密码：设置后访客需输入正确密码才能查看快照
+    password: str = Field(default="", max_length=32)
 
 
 class SkillUpdate(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    title: str | None = Field(default=None, max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+    keywords: list[str] | None = None
+    priority: int | None = Field(default=None, ge=-100, le=1000)
+    guidance: str | None = Field(default=None, max_length=20000)
+
+
+class SkillCreate(SkillUpdate):
+    name: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-z][a-z0-9_]{1,63}$")
 
 
 class McpServerPayload(BaseModel):
@@ -623,6 +876,17 @@ class ScheduledTaskPayload(BaseModel):
     enabled: bool = True
     # 数据同步任务（execution_mode=sync）：数据源/目标表/展示名/回看天数
     sync: dict[str, Any] | None = Field(default=None)
+
+
+class TaskRunRequest(BaseModel):
+    """手动运行数据同步任务时可选传入补数区间；不传则按原有水位窗口运行。"""
+
+    date_start: str | None = Field(default=None, max_length=10)
+    date_end: str | None = Field(default=None, max_length=10)
+
+
+# 兼容旧引用：部分测试/脚本可能按这个名字导入
+TaskRunPayload = TaskRunRequest
 
 
 LLM_KEYS = (
@@ -669,13 +933,38 @@ def require_settings_token(
         user = _request_user(request)
         if user is None:
             raise HTTPException(status_code=401, detail="请先登录")
-        if user.role != "admin":
+        if not auth_store.is_admin_role(user.role):
             raise HTTPException(status_code=403, detail="该操作仅管理员可用")
         return
     expected = get_settings().settings_token
     if not expected:
         _require_local_without_token(
             request, token_name="SETTINGS_TOKEN", scope="设置与数据管理接口"
+        )
+        return
+    if not secrets.compare_digest(x_settings_token or "", expected):
+        raise HTTPException(status_code=401, detail="设置访问令牌缺失或不正确")
+
+
+def require_settings_super_admin(
+    request: Request,
+    x_settings_token: Annotated[str | None, Header()] = None,
+) -> None:
+    """高敏感配置接口（模型/API Key、数据库连接、MCP、通知外发）：仅超级管理员可用。"""
+    if get_settings().auth_enabled:
+        user = _request_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="请先登录")
+        if not auth_store.is_super_admin(user.role):
+            raise HTTPException(
+                status_code=403,
+                detail="该操作仅超级管理员可用（模型与密钥配置、数据源连接、MCP 等系统配置已收紧权限）",
+            )
+        return
+    expected = get_settings().settings_token
+    if not expected:
+        _require_local_without_token(
+            request, token_name="SETTINGS_TOKEN", scope="系统配置接口"
         )
         return
     if not secrets.compare_digest(x_settings_token or "", expected):
@@ -725,9 +1014,45 @@ def current_user(request: Request) -> auth_store.User:
 
 
 def require_admin(user: auth_store.User = Depends(current_user)) -> auth_store.User:
-    if user.role != "admin":
+    if not auth_store.is_admin_role(user.role):
         raise HTTPException(status_code=403, detail="该操作仅管理员可用")
     return user
+
+
+def require_super_admin(user: auth_store.User = Depends(current_user)) -> auth_store.User:
+    """用户管理、积分分配仅超级管理员可用。"""
+    if not auth_store.is_super_admin(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅超级管理员可用")
+    return user
+
+
+def _user_public(user: auth_store.User) -> dict[str, Any]:
+    """账号公开信息 + 积分余额（前端头像/列表/顶栏共用同一份结构）。"""
+    public = user.as_public()
+    try:
+        info = credit_store.balance_info(user.id)
+    except Exception:
+        info = {"balance_tokens": 0, "credits": 0.0, "total_granted_credits": 0.0,
+                "total_used_credits": 0.0, "exempt": False}
+    public.update(
+        {
+            "credits": info.get("credits", 0.0),
+            "credit_tokens": info.get("balance_tokens", 0),
+            "credits_exempt": bool(info.get("exempt", False)),
+            "total_used_credits": info.get("total_used_credits", 0.0),
+        }
+    )
+    return public
+
+
+def _require_credits(user_id: str) -> None:
+    """AI 调用前的积分拦截：余额为 0 直接 402，不发起任何模型调用。"""
+    try:
+        credit_store.ensure_can_use(user_id)
+    except InsufficientCreditsError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 def _mask_secret(secret: str) -> str:
@@ -760,6 +1085,7 @@ def _settings_payload() -> dict[str, Any]:
             "context_window": int(
                 profile.get("context_window") or settings.llm_context_window or 128000
             ),
+            "credit_weight": float(profile.get("credit_weight") or 1.0),
             "api_key_masked": _mask_secret(str(profile.get("api_key") or "")),
             "configured": bool(profile.get("api_key")),
         }
@@ -811,7 +1137,30 @@ def _settings_payload() -> dict[str, Any]:
         # 通知外发：地址含密钥，只回显掩码；已配置与否单独给字段
         "notify_webhook_masked": notify_channel.mask_webhook(settings.notify_webhook_url),
         "notify_webhook_configured": bool(str(settings.notify_webhook_url or "").strip()),
+        "notify_webhook_enabled": bool(getattr(settings, "notify_webhook_enabled", True)),
         "notify_webhook_platform": notify_channel.platform_of(settings.notify_webhook_url),
+        # 真实巨量引擎 API：令牌只回显掩码，页面可配置
+        "oceanengine_base_url": settings.oceanengine_base_url,
+        "oceanengine_access_token_masked": _mask_secret(settings.oceanengine_access_token),
+        "oceanengine_access_token_configured": bool(
+            str(settings.oceanengine_access_token or "").strip()
+        ),
+        "oceanengine_advertiser_id": settings.oceanengine_advertiser_id,
+        "oceanengine_timeout_sec": int(settings.oceanengine_timeout_sec or 30),
+        # IM 双向机器人（令牌/回复地址只回显掩码）
+        "im_bot_enabled": bool(getattr(settings, "im_bot_enabled", False)),
+        "im_bot_verify_token_masked": _mask_secret(getattr(settings, "im_bot_verify_token", "")),
+        "im_bot_verify_token_configured": bool(
+            str(getattr(settings, "im_bot_verify_token", "") or "").strip()
+        ),
+        "im_bot_reply_webhook_masked": notify_channel.mask_webhook(
+            getattr(settings, "im_bot_reply_webhook", "") or ""
+        ),
+        "im_bot_reply_webhook_configured": bool(
+            str(getattr(settings, "im_bot_reply_webhook", "") or "").strip()
+        ),
+        "im_bot_allowed_users": str(getattr(settings, "im_bot_allowed_users", "") or ""),
+        "im_bot_account_username": str(getattr(settings, "im_bot_account_username", "") or ""),
         "source": "backend",
     }
 
@@ -849,12 +1198,108 @@ def root() -> dict[str, Any]:
     }
 
 
-@app.get("/usage/summary", dependencies=[Depends(require_settings_token)])
-def usage_summary(days: int = Query(default=7, ge=1, le=30)) -> dict[str, Any]:
-    """LLM 用量：近 N 天按天 tokens 与请求数（本地 trace 日志聚合）。"""
+@app.get("/usage/summary")
+def usage_summary(
+    days: int = Query(default=7, ge=1, le=30),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """LLM 用量：近 N 天按天 tokens 与请求数（本地 trace 日志聚合）。
+
+    登录体系开启时：普通用户与管理员只统计本人消耗，超级管理员统计系统全部；
+    单机模式（未启用登录）保持全站口径。
+    """
     from app.core import usage as usage_stats
 
-    return usage_stats.summary(days)
+    scope_user_id: str | None = None
+    if get_settings().auth_enabled and not auth_store.is_super_admin(user.role):
+        scope_user_id = user.id
+    return usage_stats.summary(days, user_id=scope_user_id)
+
+
+@app.get("/admin/ops/overview", dependencies=[Depends(require_api_token)])
+def admin_ops_overview(
+    days: int = Query(default=7, ge=1, le=90),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """管理员运营看板：近 N 天按用户/模型聚合积分消耗、Token、活跃会话与点踩率。
+
+    超管看全站；普通管理员按所属组织账号范围统计；普通用户返回 403。
+    """
+    from app.core import ops as ops_store
+
+    if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    allowed: set[str] | None = None
+    if get_settings().auth_enabled and not auth_store.is_super_admin(user.role):
+        org_scope = _org_scope_ids(user)
+        if org_scope is not None:
+            allowed = set(org_scope)
+    return ops_store.overview(days, allowed_user_ids=allowed)
+
+
+class BackupVerifyRequest(BaseModel):
+    filename: str = Field(default="", max_length=255)
+
+
+class BackupDrillCreate(BaseModel):
+    backup_file: str = Field(min_length=1, max_length=255)
+    result: Literal["success", "failed"] = "success"
+    duration_sec: int = Field(default=0, ge=0, le=86400)
+    target_db: str = Field(default="ad_agent_drill", max_length=64)
+    note: str = Field(default="", max_length=500)
+    stats_rows: int | None = Field(default=None, ge=0, le=10**12)
+    latest_date: str = Field(default="", max_length=32)
+
+
+@app.get("/admin/backup/status", dependencies=[Depends(require_api_token)])
+def admin_backup_status(_: auth_store.User = Depends(require_admin)) -> dict[str, Any]:
+    """管理员查看数据库备份状态、最近校验与恢复演练记录。"""
+    from app.core import backup_status
+
+    return backup_status.status()
+
+
+@app.post("/admin/backup/verify", dependencies=[Depends(require_api_token)])
+def admin_backup_verify(
+    payload: BackupVerifyRequest,
+    _: auth_store.User = Depends(require_admin),
+) -> dict[str, Any]:
+    """只读校验备份文件可解压且包含建表语句（不恢复数据库）。"""
+    from app.core import backup_status
+
+    try:
+        return backup_status.verify_backup(payload.filename.strip())
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/admin/backup/drills", dependencies=[Depends(require_api_token)])
+def admin_backup_drill_create(
+    payload: BackupDrillCreate,
+    user: auth_store.User = Depends(require_admin),
+) -> dict[str, Any]:
+    """登记一次恢复演练结果（含备份文件、耗时、核对行数与备注）。"""
+    from app.core import backup_status
+
+    try:
+        item = backup_status.record_drill(
+            backup_file=payload.backup_file.strip(),
+            result=payload.result,
+            duration_sec=payload.duration_sec,
+            target_db=payload.target_db,
+            note=payload.note,
+            stats_rows=payload.stats_rows,
+            latest_date=payload.latest_date,
+            operator_id=user.id,
+            operator_name=user.username,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except backup_status.BackupStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"item": item}
 
 
 @app.get("/audit", dependencies=[Depends(require_settings_token)])
@@ -862,11 +1307,38 @@ def audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     user_id: str = Query(default="", max_length=64),
     path_prefix: str = Query(default="", max_length=128),
+    action: str = Query(default="", max_length=32),
+    keyword: str = Query(default="", max_length=64),
 ) -> dict[str, Any]:
     """审计日志查询：谁在什么时候对什么做了什么（写操作）。"""
     from app.core import audit as audit_store
 
-    return {"items": audit_store.query_logs(limit, user_id, path_prefix)}
+    return {"items": audit_store.query_logs(limit, user_id, path_prefix, action, keyword)}
+
+
+@app.get("/audit/export", dependencies=[Depends(require_settings_token)])
+def audit_export(
+    limit: int = Query(default=2000, ge=1, le=5000),
+    user_id: str = Query(default="", max_length=64),
+    path_prefix: str = Query(default="", max_length=128),
+    action: str = Query(default="", max_length=32),
+    keyword: str = Query(default="", max_length=64),
+) -> Response:
+    """按当前筛选条件导出审计记录 CSV（最多 5000 条，UTF-8 带 BOM，防公式注入）。"""
+    from app.core import audit as audit_store
+
+    rows = audit_store.query_logs(limit, user_id, path_prefix, action, keyword)
+    filename = f"audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=audit_store.export_csv(rows).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Export-Count": str(len(rows)),
+        },
+    )
 
 
 @app.get("/prometheus/metrics")
@@ -884,10 +1356,31 @@ def prometheus_metrics() -> Response:
     )
 
 
+def _health_full_allowed(request: Request, settings: Any) -> bool:
+    """完整健康详情只给已登录用户或持有 API_TOKEN 的调用方（如监控）。
+
+    匿名访问 /health 只返回 {status}，不暴露安全告警、数据日期与内部报错。
+    未启用账号体系（单机模式）时视为本机管理员，保持完整输出。
+    """
+    if not settings.auth_enabled:
+        return True
+    token = (
+        request.headers.get("X-Auth-Token")
+        or _bearer_token(request.headers.get("Authorization"))
+        or request.cookies.get(_AUTH_COOKIE, "").strip()
+    )
+    if token and auth_store.user_from_token(token) is not None:
+        return True
+    provided = _bearer_token(request.headers.get("Authorization"))
+    return bool(provided and settings.api_token and secrets.compare_digest(provided, settings.api_token))
+
+
 @app.get("/health")
-def health() -> dict[str, Any]:
+def health(request: Request) -> dict[str, Any]:
     settings = get_settings()
     db_ok, db_message = db.ping()
+    if not _health_full_allowed(request, settings):
+        return {"status": "ok" if db_ok else "degraded"}
     vision = vision_model_profile(settings)
     vision_ready = bool(
         vision
@@ -923,8 +1416,8 @@ def health() -> dict[str, Any]:
         "password",
     }:
         security_warnings.append(
-            "管理员引导口令为默认/弱口令：请设置 AUTH_BOOTSTRAP_PASSWORD，"
-            "并在首次登录后立即修改密码"
+            "管理员引导口令为默认/弱口令：建议设置 AUTH_BOOTSTRAP_PASSWORD，"
+            "并在登录后修改密码（仅提醒，不强制）"
         )
     if settings.trust_proxy_headers:
         security_warnings.append(
@@ -945,6 +1438,22 @@ def health() -> dict[str, Any]:
         "data": data_health,
         "security": {"warnings": security_warnings},
     }
+
+
+@app.get("/data/quality", dependencies=[Depends(require_api_token)])
+def data_quality() -> dict[str, Any]:
+    """当前数据质量问题清单（只读，不发通知）。"""
+    try:
+        issues = data_alerts.collect_issues()
+    except Exception as exc:  # noqa: BLE001 - 质量检查失败不返回 500
+        return {"issues": [], "error": str(exc)}
+    return {"issues": issues, "checked_at": datetime.now().isoformat(timespec="seconds")}
+
+
+@app.post("/data/quality/check", dependencies=[Depends(require_settings_token)])
+def data_quality_check() -> dict[str, Any]:
+    """立即执行一次数据质量检查并发送未提醒过的告警（管理员及以上）。"""
+    return data_alerts.run_check(force=True, notify=True)
 
 
 @app.get("/metrics", dependencies=[Depends(require_api_token)])
@@ -980,6 +1489,112 @@ def eval_summary() -> dict[str, Any]:
         return eval_report.load_summary()
     except Exception as exc:  # pragma: no cover - 兜底
         raise HTTPException(status_code=500, detail=f"评估报告读取失败：{exc}") from exc
+
+
+@app.get("/eval/cases/suggestion", dependencies=[Depends(require_api_token)])
+def eval_case_suggestion(
+    question: str = Query(default="", max_length=500),
+    reason: str = Query(default="", max_length=200),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """根据点踩问题与原因，给出评测用例的默认类型和断言（管理员可用）。"""
+    from app.core import eval_cases
+
+    if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    return eval_cases.suggest_case(question, reason)
+
+
+@app.get("/eval/cases", dependencies=[Depends(require_api_token)])
+def eval_case_list(
+    limit: int = Query(default=200, ge=1, le=500),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """列出评测用例库（管理员可用），用于反馈页判断是否已沉淀。"""
+    from app.core import eval_cases
+
+    if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    try:
+        items = eval_cases.list_cases(limit)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("eval cases list failed: %s", exc)
+        raise HTTPException(status_code=503, detail="评测用例库暂时不可用，请确认数据库已初始化") from exc
+    return {"items": items, "total": len(items)}
+
+
+@app.post("/eval/cases/from-feedback", dependencies=[Depends(require_api_token)])
+def eval_case_from_feedback(
+    payload: EvalCaseRequest,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """把一条点踩反馈沉淀为评测集用例：相同问题去重更新，不重复新增。"""
+    from app.core import eval_cases
+
+    if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    try:
+        saved = eval_cases.save_case(
+            payload.question,
+            case_type=payload.case_type,
+            expected_check=payload.expected_check,
+            expected_sql=payload.expected_sql,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("eval case save failed: %s", exc)
+        raise HTTPException(status_code=503, detail="评测用例库暂时不可用，请确认数据库已初始化") from exc
+    return {"ok": True, "case": saved, "created": saved["created"], "updated": saved["updated"]}
+
+
+@app.put("/eval/cases/{case_id}", dependencies=[Depends(require_api_token)])
+def eval_case_update(
+    case_id: int,
+    payload: EvalCaseRequest,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """编辑评测用例（管理员）；问题改成与其他用例重复时返回 400。"""
+    from app.core import eval_cases
+
+    if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    try:
+        saved = eval_cases.update_case(
+            case_id,
+            payload.question,
+            case_type=payload.case_type,
+            expected_check=payload.expected_check,
+            expected_sql=payload.expected_sql,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("eval case update failed: %s", exc)
+        raise HTTPException(status_code=503, detail="评测用例库暂时不可用，请确认数据库已初始化") from exc
+    return {"ok": True, "case": saved}
+
+
+@app.delete("/eval/cases/{case_id}", dependencies=[Depends(require_api_token)])
+def eval_case_delete(
+    case_id: int,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """删除评测用例（管理员）；如删除的是脚本内置基线用例，下次评估运行会重新写入基线。"""
+    from app.core import eval_cases
+
+    if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    try:
+        deleted = eval_cases.delete_case(case_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("eval case delete failed: %s", exc)
+        raise HTTPException(status_code=503, detail="评测用例库暂时不可用，请确认数据库已初始化") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="评测用例不存在或已删除")
+    return {"ok": True, "case_id": case_id}
 
 
 @app.get("/skills", dependencies=[Depends(require_api_token)])
@@ -1065,20 +1680,109 @@ def delete_auto_knowledge(name: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+class KnowledgeConsolidateItem(BaseModel):
+    name: str
+    title: str
+    keywords: list[str] = []
+    body: str
+    source_names: list[str] = []
+
+
+class KnowledgeConsolidateApply(BaseModel):
+    items: list[KnowledgeConsolidateItem] = []
+
+
+@app.post("/knowledge/consolidate/preview", dependencies=[Depends(require_settings_token)])
+def preview_knowledge_consolidate(request: Request) -> dict[str, Any]:
+    """调用大模型生成自动知识整合方案（只预览，不改动知识库）。"""
+    from app.core import knowledge_consolidate
+
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    try:
+        return knowledge_consolidate.preview(owner=owner)
+    except knowledge_consolidate.ConsolidateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/knowledge/consolidate/apply", dependencies=[Depends(require_settings_token)])
+def apply_knowledge_consolidate(payload: KnowledgeConsolidateApply) -> dict[str, Any]:
+    """应用确认后的整合方案：改写合并后的自动知识并删除被合并的冗余条目（改动前自动备份）。"""
+    from app.core import knowledge_consolidate
+
+    try:
+        return knowledge_consolidate.apply([item.model_dump() for item in payload.items])
+    except knowledge_consolidate.ConsolidateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/skills", dependencies=[Depends(require_settings_token)])
+def create_skill(payload: SkillCreate) -> dict[str, Any]:
+    """在线新建技能：写入 SKILL.md front matter 与指引正文并立即生效。"""
+    try:
+        item = save_skill(
+            payload.name,
+            title=payload.title,
+            description=payload.description,
+            keywords=payload.keywords,
+            priority=payload.priority,
+            guidance=payload.guidance,
+            enabled=True if payload.enabled is None else payload.enabled,
+            create=True,
+        )
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item, "items": list_skills()}
+
+
 @app.put("/skills/{name}", dependencies=[Depends(require_settings_token)])
 def update_skill(name: str, payload: SkillUpdate) -> dict[str, Any]:
-    """启用/停用技能；停用后保留定义但不再参与关键词路由。"""
+    """编辑技能内容与启停状态；内容变更自动备份上一版本，可回滚。"""
     if not any(item["name"] == name for item in list_skills()):
         raise HTTPException(status_code=404, detail="技能不存在")
-
-    settings = get_settings()
-    disabled = {str(item) for item in (settings.disabled_skills or [])}
-    if payload.enabled:
-        disabled.discard(name)
-    else:
-        disabled.add(name)
-    update_runtime_settings({"disabled_skills": sorted(disabled)})
+    content_fields = ("title", "description", "keywords", "priority", "guidance")
+    if any(getattr(payload, field) is not None for field in content_fields):
+        try:
+            save_skill(
+                name,
+                title=payload.title,
+                description=payload.description,
+                keywords=payload.keywords,
+                priority=payload.priority,
+                guidance=payload.guidance,
+                enabled=payload.enabled,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif payload.enabled is not None:
+        save_skill(name, enabled=payload.enabled)
     return {"items": list_skills()}
+
+
+@app.get("/skills/{name}/versions", dependencies=[Depends(require_settings_token)])
+def read_skill_versions(name: str) -> dict[str, Any]:
+    """技能历史版本列表（最新在前）。"""
+    if not any(item["name"] == name for item in list_skills()):
+        raise HTTPException(status_code=404, detail="技能不存在")
+    return {"items": list_skill_versions(name)}
+
+
+@app.post("/skills/{name}/versions/{version}/restore", dependencies=[Depends(require_settings_token)])
+def rollback_skill(name: str, version: str) -> dict[str, Any]:
+    """回滚技能到指定历史版本；当前内容会先备份，可再次回滚。"""
+    try:
+        item = restore_skill_version(name, version)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item, "items": list_skills()}
 
 
 @app.post("/skills/reload", dependencies=[Depends(require_settings_token)])
@@ -1122,12 +1826,12 @@ def delete_skill(name: str) -> dict[str, Any]:
     return {"items": list_skills()}
 
 
-@app.get("/settings", dependencies=[Depends(require_settings_token)])
+@app.get("/settings", dependencies=[Depends(require_settings_super_admin)])
 def read_settings() -> dict[str, Any]:
     return _settings_payload()
 
 
-@app.post("/settings/models", dependencies=[Depends(require_settings_token)])
+@app.post("/settings/models", dependencies=[Depends(require_settings_super_admin)])
 def read_settings_models(payload: ModelListRequest) -> dict[str, Any]:
     """读取模型服务的 /models，供设置页自动填充模型名。"""
     try:
@@ -1168,7 +1872,7 @@ def read_settings_models(payload: ModelListRequest) -> dict[str, Any]:
     return {"ok": True, "models": models, "error": ""}
 
 
-@app.put("/settings", dependencies=[Depends(require_settings_token)])
+@app.put("/settings", dependencies=[Depends(require_settings_super_admin)])
 def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
     values = payload.model_dump(exclude_none=True)
     # 通知外发地址：空表示保留已保存值（前端只回显掩码），"-" 表示清除
@@ -1180,10 +1884,67 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
         elif not clean:
             values.pop("notify_webhook_url", None)
         else:
-            values["notify_webhook_url"] = clean
+            # SSRF 防护：通知地址不允许指向本机/内网/云元数据
+            try:
+                values["notify_webhook_url"] = security.validate_webhook_url(
+                    clean, field="通知 Webhook 地址"
+                )
+            except security.UnsafeUrlError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
     api_key = values.get("llm_api_key")
     if isinstance(api_key, str) and not api_key.strip():
         values.pop("llm_api_key", None)
+    # 巨量引擎 API 配置：令牌留空保留已保存值，"-" 清除；Base URL 做外发地址校验
+    oe_token = values.get("oceanengine_access_token")
+    if isinstance(oe_token, str):
+        clean_token = oe_token.strip()
+        if clean_token == "-":
+            values["oceanengine_access_token"] = ""
+        elif not clean_token:
+            values.pop("oceanengine_access_token", None)
+        else:
+            values["oceanengine_access_token"] = clean_token
+    oe_adv = values.get("oceanengine_advertiser_id")
+    if isinstance(oe_adv, str):
+        values["oceanengine_advertiser_id"] = oe_adv.strip()
+    oe_base = values.get("oceanengine_base_url")
+    if isinstance(oe_base, str):
+        clean_base = oe_base.strip().rstrip("/")
+        if not clean_base:
+            values.pop("oceanengine_base_url", None)
+        else:
+            try:
+                values["oceanengine_base_url"] = security.validate_outbound_url(
+                    clean_base, field="巨量引擎 API 地址"
+                ).rstrip("/")
+            except security.UnsafeUrlError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # IM 双向机器人配置：密钥类留空保留，"-" 清除
+    im_token = values.get("im_bot_verify_token")
+    if isinstance(im_token, str):
+        clean_im_token = im_token.strip()
+        if clean_im_token == "-":
+            values["im_bot_verify_token"] = ""
+        elif not clean_im_token:
+            values.pop("im_bot_verify_token", None)
+        else:
+            values["im_bot_verify_token"] = clean_im_token
+    im_reply = values.get("im_bot_reply_webhook")
+    if isinstance(im_reply, str):
+        clean_im_reply = im_reply.strip()
+        if clean_im_reply == "-":
+            values["im_bot_reply_webhook"] = ""
+        elif not clean_im_reply:
+            values.pop("im_bot_reply_webhook", None)
+        else:
+            try:
+                values["im_bot_reply_webhook"] = security.validate_webhook_url(clean_im_reply)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    for text_field in ("im_bot_allowed_users", "im_bot_account_username"):
+        raw_text = values.get(text_field)
+        if isinstance(raw_text, str):
+            values[text_field] = raw_text.strip()
     # 联网检索 Key 留空表示保留已保存值（前端只回显掩码，不回传明文）
     web_key = values.get("web_search_api_key")
     if isinstance(web_key, str) and not web_key.strip():
@@ -1222,6 +1983,14 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
                 or get_settings().llm_context_window
                 or 128000
             )
+            raw_weight = item.get("credit_weight")
+            if raw_weight is None:
+                raw_weight = existing.get(name, {}).get("credit_weight", 1.0)
+            try:
+                credit_weight = float(raw_weight)
+            except (TypeError, ValueError):
+                credit_weight = 1.0
+            credit_weight = max(0.1, min(credit_weight, 20.0))
             merged.append(
                 {
                     "name": name,
@@ -1230,6 +1999,7 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
                     "api_key": key,
                     "timeout_sec": int(item.get("timeout_sec") or 60),
                     "context_window": max(2048, min(context_window, 2000000)),
+                    "credit_weight": round(credit_weight, 2),
                 }
             )
         if not merged:
@@ -1279,8 +2049,10 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
     return _settings_payload()
 
 
-@app.post("/settings/test", dependencies=[Depends(require_settings_token)])
-def test_settings(payload: SettingsTestRequest | None = None) -> dict[str, Any]:
+@app.post("/settings/test", dependencies=[Depends(require_settings_super_admin)])
+def test_settings(
+    request: Request, payload: SettingsTestRequest | None = None
+) -> dict[str, Any]:
     """测试当前模型或指定的一条模型配置（不启用兜底，避免掩盖单条失败）。"""
     settings = get_settings()
     profile: dict[str, Any] | None = None
@@ -1340,6 +2112,18 @@ def test_settings(payload: SettingsTestRequest | None = None) -> dict[str, Any]:
             profile=profile,
             allow_fallback=False,
         )
+        # 超管测试模型同样记入用量流水（超管不限额度但照常统计），单机模式无登录主体则跳过
+        try:
+            actor = _request_user(request)
+            if actor is not None and actor.id:
+                credit_store.bill_ai_usage(
+                    actor.id,
+                    getattr(llm_client, "last_usage", None),
+                    model_info=getattr(llm_client, "last_call_model", None),
+                    note="模型连通性测试",
+                )
+        except Exception as bill_exc:  # noqa: BLE001 - 记账失败不影响测试结果
+            logger.warning("模型连通性测试计费失败：%s", bill_exc)
     except Exception as exc:
         latency_ms = int((time.perf_counter() - started) * 1000)
         return {"ok": False, "latency_ms": latency_ms, "model": model, "error": str(exc)[:200]}
@@ -1351,7 +2135,7 @@ def test_settings(payload: SettingsTestRequest | None = None) -> dict[str, Any]:
     }
 
 
-@app.post("/settings/test-db", dependencies=[Depends(require_settings_token)])
+@app.post("/settings/test-db", dependencies=[Depends(require_settings_super_admin)])
 def test_db_connection() -> dict[str, Any]:
     """用当前数据源配置做一次数据库连通性检查。"""
     started = time.perf_counter()
@@ -1362,7 +2146,7 @@ def test_db_connection() -> dict[str, Any]:
         "message": _redact_secrets(message),
     }
 
-@app.post("/settings/web-search/test", dependencies=[Depends(require_settings_token)])
+@app.post("/settings/web-search/test", dependencies=[Depends(require_settings_super_admin)])
 def test_web_search(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """用传入或已保存的检索 Key 试跑一次联网检索。"""
     body = payload or {}
@@ -1389,7 +2173,7 @@ def test_web_search(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
-@app.post("/settings/notify/test", dependencies=[Depends(require_settings_token)])
+@app.post("/settings/notify/test", dependencies=[Depends(require_settings_super_admin)])
 def test_notify_webhook(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """测试通知外发地址：同步发一条测试消息，失败原因直接回给设置页。"""
     body = payload or {}
@@ -1418,13 +2202,13 @@ def _mcp_payload(server: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@app.get("/mcp/servers", dependencies=[Depends(require_settings_token)])
+@app.get("/mcp/servers", dependencies=[Depends(require_settings_super_admin)])
 def read_mcp_servers() -> dict[str, Any]:
     """MCP server 列表（env/headers 密钥打码）。"""
     return {"items": [_mcp_payload(item) for item in mcp_hub.list_servers()]}
 
 
-@app.put("/mcp/servers", dependencies=[Depends(require_settings_token)])
+@app.put("/mcp/servers", dependencies=[Depends(require_settings_super_admin)])
 def write_mcp_servers(payload: dict[str, Any]) -> dict[str, Any]:
     """整体保存 MCP server 列表。
 
@@ -1484,7 +2268,7 @@ def write_mcp_servers(payload: dict[str, Any]) -> dict[str, Any]:
     return {"items": [_mcp_payload(item) for item in mcp_hub.list_servers()]}
 
 
-@app.post("/mcp/servers/{name}/test", dependencies=[Depends(require_settings_token)])
+@app.post("/mcp/servers/{name}/test", dependencies=[Depends(require_settings_super_admin)])
 def test_mcp_server(name: str) -> dict[str, Any]:
     """连接 MCP server 并列出工具；返回耗时与工具清单。"""
     if not any(item["name"] == name for item in mcp_hub.list_servers()):
@@ -1541,12 +2325,18 @@ def clear_memory(user_id: str = Depends(memory_user)) -> dict[str, Any]:
 
 @app.get("/auth/config")
 def auth_config() -> dict[str, Any]:
-    """登录页启动信息：是否启用账号体系（公开端点，不含敏感数据）。"""
+    """登录页启动信息：是否启用账号体系 / 是否开放注册（公开端点，不含敏感数据）。"""
     settings = get_settings()
     return {
         "auth_enabled": settings.auth_enabled,
         "captcha_ttl_sec": settings.auth_captcha_ttl_sec,
         "token_ttl_hours": settings.auth_token_ttl_hours,
+        "register_enabled": bool(getattr(settings, "auth_register_enabled", True)),
+        "register_bonus_credits": credit_store.register_bonus_credits(),
+        "register_invite_required": bool(
+            str(getattr(settings, "auth_register_invite_code", "") or "").strip()
+        ),
+        "tokens_per_credit": credit_store.TOKENS_PER_CREDIT,
     }
 
 
@@ -1560,11 +2350,12 @@ def auth_captcha() -> dict[str, Any]:
 def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     """用户名 + 密码 + 图形验证码登录；同时下发 HttpOnly Cookie。"""
     try:
-        user, token = auth_store.login(
+        user, token, first_login = auth_store.login_with_first(
             payload.username,
             payload.password,
             payload.captcha_id,
             payload.captcha_code,
+            payload.mfa_code,
         )
     except ValueError as exc:
         logger.info("登录失败 username=%s", payload.username[:64])
@@ -1572,9 +2363,45 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
     _set_auth_cookie(response, request, token)
     return {
         "token": token,
-        "user": user.as_public(),
+        "user": _user_public(user),
         "expires_in": _auth_cookie_max_age(),
         "cookie": True,
+        "first_login": first_login,
+    }
+
+
+@app.post("/auth/register")
+def auth_register(payload: RegisterRequest, request: Request, response: Response) -> dict[str, Any]:
+    """自助注册：注册即普通用户并赠送注册积分（默认 10 积分），成功后直接登录（下发 Cookie）。"""
+    settings = get_settings()
+    client = _client_ip(request)
+    daily_limit = max(0, int(getattr(settings, "auth_register_daily_limit_per_ip", 0) or 0))
+    daily_bucket = f"register:day:ip:{client}"
+    if daily_limit > 0 and rate_limiter.count(daily_bucket, 86400) >= daily_limit:
+        raise HTTPException(status_code=429, detail="今日注册次数已达上限，请明天再试")
+    try:
+        user, token = auth_store.register(
+            payload.username,
+            payload.password,
+            payload.captcha_id,
+            payload.captcha_code,
+            invite_code=payload.invite_code,
+        )
+    except ValueError as exc:
+        logger.info("注册失败 username=%s", payload.username[:64])
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if daily_limit > 0:
+        # 只有注册成功才计入每日限额，避免验证码输错等失败尝试耗尽配额
+        rate_limiter.hit(daily_bucket, daily_limit, window_sec=86400)
+    _set_auth_cookie(response, request, token)
+    logger.info("新用户注册 username=%s", user.username)
+    return {
+        "token": token,
+        "user": _user_public(user),
+        "expires_in": _auth_cookie_max_age(),
+        "cookie": True,
+        "first_login": True,
+        "bonus_credits": credit_store.register_bonus_credits(),
     }
 
 
@@ -1588,44 +2415,263 @@ def auth_promote_session(request: Request, response: Response) -> dict[str, Any]
         request.headers.get("Authorization")
     )
     _set_auth_cookie(response, request, token)
-    return {"ok": bool(token), "cookie": bool(token), "user": user.as_public()}
+    return {"ok": bool(token), "cookie": bool(token), "user": _user_public(user)}
 
 
 @app.get("/auth/me")
 def auth_me(user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
-    return {"user": user.as_public()}
+    return {"user": _user_public(user)}
+
+
+@app.get("/auth/preferences", dependencies=[Depends(require_api_token)])
+def auth_read_preferences(user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    """当前账号的界面偏好与提醒去重状态（按账号入库，换浏览器不丢）。"""
+    return {"preferences": preference_store.get_preferences(user_id)}
+
+
+@app.patch("/auth/preferences", dependencies=[Depends(require_api_token)])
+def auth_update_preferences(
+    payload: UserPreferencesPatch,
+    user_id: str = Depends(memory_user),
+) -> dict[str, Any]:
+    """增量更新当前账号偏好；只接受白名单字段，未知字段忽略。"""
+    patch = payload.model_dump(exclude_none=True, exclude_unset=True)
+    try:
+        prefs = preference_store.update_preferences(user_id, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"preferences": prefs}
+
+
+# ---------------------------------------------------------------- 组织（多租户基础）
+@app.get("/auth/orgs", dependencies=[Depends(require_api_token)])
+def auth_list_orgs(user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
+    """组织列表：登录用户可读组织 id/名称/人数（用于用户管理、归属展示）。"""
+    return {"items": auth_store.list_orgs()}
+
+
+@app.post("/auth/orgs", dependencies=[Depends(require_settings_token)], status_code=201)
+def auth_create_org(
+    payload: OrgCreateRequest,
+    admin: auth_store.User = Depends(require_super_admin),
+) -> dict[str, Any]:
+    """新建组织：仅超级管理员可用。"""
+    try:
+        org = auth_store.create_org(payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"org": org, "items": auth_store.list_orgs()}
+
+
+@app.patch("/auth/orgs/{org_id}", dependencies=[Depends(require_settings_token)])
+def auth_rename_org(
+    org_id: str,
+    payload: OrgCreateRequest,
+    admin: auth_store.User = Depends(require_super_admin),
+) -> dict[str, Any]:
+    """重命名组织（仅超级管理员，默认组织不可改名）。"""
+    try:
+        org = auth_store.rename_org(org_id, payload.name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"org": org, "items": auth_store.list_orgs()}
+
+
+@app.delete("/auth/orgs/{org_id}", dependencies=[Depends(require_settings_token)])
+def auth_delete_org(
+    org_id: str,
+    admin: auth_store.User = Depends(require_super_admin),
+) -> dict[str, Any]:
+    """删除空组织（仅超级管理员；默认组织与仍有成员的组织不可删除）。"""
+    try:
+        auth_store.delete_org(org_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"deleted": True, "id": org_id, "items": auth_store.list_orgs()}
+
+
+# ---------------------------------------------------------------- 二次验证（MFA）
+@app.post("/auth/mfa/setup")
+def auth_mfa_setup(user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
+    """生成 TOTP 密钥与 otpauth 链接（尚未启用，需用动态验证码确认）。"""
+    try:
+        return auth_store.mfa_setup(user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/auth/mfa/enable")
+def auth_mfa_enable(
+    payload: MfaCodeRequest, user: auth_store.User = Depends(current_user)
+) -> dict[str, Any]:
+    """校验验证器动态码后启用二次验证。"""
+    try:
+        updated = auth_store.mfa_enable(user.id, payload.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"user": _user_public(updated)}
+
+
+@app.post("/auth/mfa/disable")
+def auth_mfa_disable(
+    payload: MfaCodeRequest, user: auth_store.User = Depends(current_user)
+) -> dict[str, Any]:
+    """校验动态码后关闭二次验证。"""
+    try:
+        updated = auth_store.mfa_disable(user.id, payload.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"user": _user_public(updated)}
+
+
+@app.post("/auth/password")
+def auth_change_password(
+    payload: PasswordChangeRequest,
+    response: Response,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """本人修改密码：校验旧密码，成功后旧令牌全部失效，需要重新登录。"""
+    try:
+        auth_store.change_password(user.id, payload.old_password, payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    response.delete_cookie(_AUTH_COOKIE, path="/")
+    return {"ok": True, "relogin": True}
 
 
 @app.post("/auth/logout")
 def auth_logout(response: Response, user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
     """退出登录：清除 HttpOnly Cookie，客户端同时丢弃本地令牌。"""
     response.delete_cookie(_AUTH_COOKIE, path="/")
-    return {"ok": True, "user": user.as_public()}
+    return {"ok": True, "user": _user_public(user)}
+
+
+@app.get("/auth/credits/me")
+def auth_my_credits(
+    limit: int = Query(default=20, ge=1, le=100),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """当前账号的积分余额、最近流水与本月用量汇总（顶栏积分弹层用）。"""
+    summary = credit_store.monthly_summary(user.id)
+    return {
+        "balance": credit_store.balance_info(user.id),
+        "logs": credit_store.list_logs(user.id, limit),
+        "monthly": summary,
+    }
+
+
+@app.get("/auth/credits/summary")
+def auth_credit_summary(
+    user_id: str = Query(default="", max_length=40),
+    month: str = Query(default="", max_length=7),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """月度积分用量汇总（按模型维度）：超管可查任意/全站，其他人只能查自己。"""
+    target = user_id.strip() if auth_store.is_super_admin(user.role) else user.id
+    try:
+        return credit_store.monthly_summary(target or None, month.strip() or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/auth/users/{user_id}/credits", dependencies=[Depends(require_settings_token)])
+def auth_grant_credits(
+    user_id: str,
+    payload: CreditGrantRequest,
+    admin: auth_store.User = Depends(require_super_admin),
+) -> dict[str, Any]:
+    """分配（正数）或扣回（负数）用户积分：仅超级管理员可用。"""
+    target = auth_store.get_user(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if target.role == "super_admin":
+        raise HTTPException(
+            status_code=400, detail="超级管理员不限额度且用量照常记录，无需分配或扣回积分"
+        )
+    try:
+        result = credit_store.grant(
+            user_id,
+            payload.credits,
+            operator_id=admin.id,
+            operator_name=admin.username,
+            note=payload.note,
+            kind="grant",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    logger.info(
+        "积分分配 operator=%s target=%s delta=%s balance_tokens=%s",
+        admin.username,
+        target.username,
+        payload.credits,
+        result.get("balance_tokens"),
+    )
+    return {"user": _user_public(target), "result": result}
+
+
+@app.get("/auth/credits/logs")
+def auth_credit_logs(
+    user_id: str = Query(default="", max_length=40),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """积分流水：超级管理员可查任意用户（留空为全部），其他人只能查自己。"""
+    if auth_store.is_super_admin(user.role):
+        target = user_id.strip()
+    else:
+        target = user.id
+    items = credit_store.list_logs(target, limit)
+    names = _user_names()
+    for item in items:
+        item["user_name"] = names.get(item.get("user_id", ""), "")
+    return {"items": items, "count": len(items)}
 
 
 @app.get("/auth/users", dependencies=[Depends(require_settings_token)])
-def auth_users(admin: auth_store.User = Depends(require_admin)) -> dict[str, Any]:
-    items = [item.as_public() for item in auth_store.list_users()]
+def auth_users(admin: auth_store.User = Depends(require_super_admin)) -> dict[str, Any]:
+    items = [_user_public(item) for item in auth_store.list_users()]
     return {"items": items, "count": len(items)}
 
 
 @app.post("/auth/users", dependencies=[Depends(require_settings_token)], status_code=201)
 def auth_create_user(
     payload: UserCreateRequest,
-    admin: auth_store.User = Depends(require_admin),
+    admin: auth_store.User = Depends(require_super_admin),
 ) -> dict[str, Any]:
     try:
-        user = auth_store.create_user(payload.username, payload.password, payload.role)
+        user = auth_store.create_user(
+            payload.username, payload.password, payload.role, org_id=payload.org_id
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"user": user.as_public()}
+    if payload.initial_credits and payload.initial_credits > 0:
+        try:
+            credit_store.grant(
+                user.id,
+                payload.initial_credits,
+                operator_id=admin.id,
+                operator_name=admin.username,
+                note="创建用户时分配",
+                kind="grant",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CreditStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"user": _user_public(user)}
 
 
 @app.patch("/auth/users/{user_id}", dependencies=[Depends(require_settings_token)])
 def auth_update_user(
     user_id: str,
     payload: UserUpdateRequest,
-    admin: auth_store.User = Depends(require_admin),
+    admin: auth_store.User = Depends(require_super_admin),
 ) -> dict[str, Any]:
     try:
         user = auth_store.update_user(
@@ -1633,21 +2679,40 @@ def auth_update_user(
             role=payload.role,
             status=payload.status,
             password=payload.password,
+            # 超管重置密码后，对方下次登录必须先改掉临时密码
+            must_change_password=True if payload.password else None,
+            org_id=payload.org_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
-    return {"user": user.as_public()}
+    return {"user": _user_public(user)}
+
+
+@app.post("/auth/users/{user_id}/mfa/reset", dependencies=[Depends(require_settings_token)])
+def auth_reset_user_mfa(
+    user_id: str,
+    admin: auth_store.User = Depends(require_super_admin),
+) -> dict[str, Any]:
+    """超级管理员重置某账号的二次验证（手机丢失等无法登录时使用）。"""
+    try:
+        user = auth_store.reset_mfa(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    logger.info("超级管理员重置二次验证 operator=%s target=%s", admin.username, user.username)
+    return {"user": _user_public(user)}
 
 
 @app.delete("/auth/users/{user_id}", dependencies=[Depends(require_settings_token)])
 def auth_delete_user(
     user_id: str,
-    admin: auth_store.User = Depends(require_admin),
+    admin: auth_store.User = Depends(require_super_admin),
 ) -> dict[str, Any]:
     if user_id == admin.id:
-        raise HTTPException(status_code=400, detail="不能删除当前登录的管理员账号")
+        raise HTTPException(status_code=400, detail="不能删除当前登录的超级管理员账号")
     try:
         ok = auth_store.delete_user(user_id)
     except ValueError as exc:
@@ -1658,18 +2723,63 @@ def auth_delete_user(
 
 
 @app.post("/context/compact", dependencies=[Depends(require_api_token)])
-def compact_context(payload: ContextCompactRequest) -> dict[str, Any]:
+def compact_context(
+    payload: ContextCompactRequest, user_id: str = Depends(memory_user)
+) -> dict[str, Any]:
     """用当前模型压缩任务对话的最近消息，供新对话续开使用。"""
-    title = " ".join(part for part in (payload.task_code, payload.task_name) if part).strip()
-    return context_store.compact_messages(
-        [item.model_dump() for item in payload.messages],
-        task_name=title,
-        max_chars=payload.max_chars,
-    )
+    _require_credits(user_id)
+    rid = f"compact_{uuid.uuid4().hex[:12]}"
+    try:
+        reserve = credit_store.reserve_turn(user_id, request_id=rid)
+    except InsufficientCreditsError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    settled = False
+    try:
+        from app.core import llm_budget
+
+        title = " ".join(part for part in (payload.task_code, payload.task_name) if part).strip()
+        with llm_budget.turn_budget(int((reserve or {}).get("budget_tokens") or 0)):
+            result = context_store.compact_messages(
+                [item.model_dump() for item in payload.messages],
+                task_name=title,
+                max_chars=payload.max_chars,
+            )
+        if result.get("compressed"):
+            usage = dict(llm_client.last_usage or {})
+            used_raw = int(usage.get("total_tokens", 0) or 0)
+            model_info = dict(llm_client.last_call_model or {})
+            model_name = str(model_info.get("name") or "")
+            weight = credit_store.model_credit_weight(
+                model_name, str(model_info.get("model") or "")
+            )
+            billed = int(round(used_raw * weight))
+            charge = credit_store.settle_turn(
+                user_id,
+                billed,
+                request_id=rid,
+                note=f"上下文压缩消耗 {billed:,} tokens",
+                model=model_name,
+                prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+                completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+                weight=weight,
+            )
+            settled = True
+            if charge and not charge.get("exempt"):
+                result["credit"] = charge
+        return result
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        if not settled:
+            # 未压缩 / 异常中断：退回预扣额度
+            credit_store.release_turn(user_id, request_id=rid)
 
 
 @app.post("/chat", dependencies=[Depends(require_api_token)])
 def chat(request: ChatRequest, user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    _require_credits(user_id)
     try:
         result = run_agent(
             request.question,
@@ -1683,6 +2793,12 @@ def chat(request: ChatRequest, user_id: str = Depends(memory_user)) -> dict[str,
             user_id=user_id,
             thinking_mode=request.thinking_mode,
         )
+    except AgentBusyError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except InsufficientCreditsError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # pragma: no cover - 兜底
@@ -1702,16 +2818,24 @@ def chat_stream(
     客户端重连时带上 ``Last-Event-ID``，只补发缺失事件；执行本身不会重跑。
     """
     stream_id = (request.request_id or "").strip() or uuid.uuid4().hex
-    # 先落一条入口日志：即使请求在 trace_log 节点前失败，也能用追踪码反查问句和会话
+    # 积分余额为 0 直接 402 拦截：不进入流式队列、不发起任何 LLM 调用
+    _require_credits(user_id)
+    # 先落一条入口日志：即使请求在 trace_log 节点前失败，也能用追踪码反查会话；
+    # 不再打印问句原文（日志文件可能被运维或第三方看到，问句属业务敏感内容）
     logger.info(
-        "chat stream start request_id=%s session_id=%s question=%s",
+        "chat stream start request_id=%s session_id=%s question_len=%s",
         stream_id,
         request.session_id or "-",
-        request.question[:200],
+        len(request.question or ""),
     )
     fingerprint = hashlib.sha256(
         json.dumps(request.model_dump(mode="json"), sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:16]
+
+    # 单轮硬超时（默认 30 分钟）：到点先由看门狗给出「已完成 / 未完成 / 预计耗时」收尾，
+    # 让客户端立即拿到结果，后台线程随节点边界止损退出
+    timeout_sec = max(0, int(get_settings().reply_timeout_sec or 0))
+    progress: dict[str, Any] = {}
 
     def producer(_session):
         # 节点产出的 thinking / content / tool 事件直接写进会话缓冲，
@@ -1734,7 +2858,15 @@ def chat_stream(
                 context_seed=request.context_seed or "",
                 user_id=user_id,
                 thinking_mode=request.thinking_mode,
+                timeout_sec=timeout_sec,
+                progress=progress,
             )
+        except AgentBusyError as exc:
+            yield {"type": "error", "message": str(exc)}
+        except InsufficientCreditsError as exc:
+            yield {"type": "error", "message": str(exc)}
+        except CreditStorageError as exc:
+            yield {"type": "error", "message": str(exc)}
         except ValueError as exc:
             yield {"type": "error", "message": str(exc)}
         except TimeoutError:
@@ -1743,11 +2875,27 @@ def chat_stream(
         finally:
             stream_bus.unbind(token)
 
+    def on_timeout(_session) -> dict[str, Any]:
+        result = timeout_result(
+            question=request.question,
+            request_id=stream_id,
+            session_id=request.session_id,
+            started=progress.get("started") or time.perf_counter(),
+            timeout_sec=timeout_sec,
+            snapshot=progress.get("snapshot") or {},
+            current_node=str(progress.get("current_node") or ""),
+            resolved=progress.get("resolved"),
+            user_id=user_id,
+        )
+        return {"type": "done", "response": public_response(result)}
+
     try:
         session = stream_registry.get_or_start(
             stream_id,
             fingerprint,
             producer,
+            timeout_sec=timeout_sec,
+            on_timeout=on_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1789,8 +2937,18 @@ def cancel_chat_stream(stream_id: str) -> dict[str, bool]:
 
 
 @app.post("/report", dependencies=[Depends(require_api_token)])
-def report(request: ReportRequest) -> dict[str, Any]:
-    result = run_agent(request.question, attachment_ids=request.attachment_ids)
+def report(request: ReportRequest, user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    _require_credits(user_id)
+    try:
+        result = run_agent(
+            request.question, attachment_ids=request.attachment_ids, user_id=user_id
+        )
+    except AgentBusyError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except InsufficientCreditsError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {
         "request_id": result.get("request_id"),
         "question": result.get("question"),
@@ -1799,6 +2957,7 @@ def report(request: ReportRequest) -> dict[str, Any]:
         "anomaly_count": len(result.get("anomalies", [])),
         "row_count": len(result.get("rows", [])),
         "latency_ms": result.get("latency_ms"),
+        "credit": result.get("credit"),
     }
 
 
@@ -1826,6 +2985,7 @@ def export_result(payload: ExportRequest) -> Response:
             date_end=payload.date_end,
             columns=payload.columns,
             rows=payload.rows,
+            source_note=payload.source_note,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1875,6 +3035,40 @@ def feedback_records(
     return feedback.list_records(rating=rating, limit=limit, offset=offset, keyword=q)
 
 
+@app.get("/feedback/quality", dependencies=[Depends(require_api_token)])
+def feedback_quality(
+    days: int = Query(default=7, ge=1, le=31, description="统计最近 N 天"),
+) -> dict[str, Any]:
+    """回答质量看板：好评/点踩率、点踩原因分类、P50/P95 耗时、降级率、重试率、缓存命中率。"""
+    from app.core import quality
+
+    return quality.quality_report(days)
+
+
+@app.get("/feedback/trace/{request_id}", dependencies=[Depends(require_api_token)])
+def feedback_trace(request_id: str) -> dict[str, Any]:
+    """按追踪码查看该轮回答的各节点耗时与降级/缓存命中情况。"""
+    from app.core import quality
+
+    return quality.trace_detail(request_id[:64])
+
+
+@app.post("/followups/click", dependencies=[Depends(require_api_token)])
+def followup_click(payload: FollowupClickRequest, user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    """记录一条追问推荐点击事件，用于按点击率优化推荐排序与质量看板。"""
+    from app.core import followup_events
+
+    recorded = followup_events.record_click(
+        user_id=user_id,
+        request_id=payload.request_id,
+        question=payload.question,
+        label=payload.label,
+        index=payload.index,
+        total=payload.total,
+    )
+    return {"ok": bool(recorded)}
+
+
 @app.patch("/feedback/records/{record_id}", dependencies=[Depends(require_api_token)])
 def feedback_update(record_id: int, payload: FeedbackPatchRequest) -> dict[str, Any]:
     """回填建议评价 / 是否照做 / 实际效果，供反馈页逐条标注（空串=清除）。"""
@@ -1919,41 +3113,139 @@ def feedback_cancel(request_id: str, user_id: str = Depends(memory_user)) -> dic
 def parse_file(
     file: UploadFile = File(...),
     x_request_id: str = Header(default="", alias="X-Request-Id"),
+    user_id: str = Depends(memory_user),
 ) -> dict[str, Any]:
-    """解析前端上传的文件或图片，返回文本/表格预览并缓存 30 分钟。"""
+    """解析前端上传的文件或图片，返回文本/表格预览并缓存（附件绑定上传者）。
+
+    图片会调用视觉模型，属于用户可见的 AI 调用：先按视觉模型权重预扣单轮预算，
+    激活 llm_budget 截断 max_tokens，解析完成后按实际 usage 结算/入待结算队列；
+    其他类型附件纯本地解析，不占用积分。
+    """
+    filename = file.filename or "unnamed"
     content = file.file.read(MAX_FILE_BYTES + 1)
     logger.info(
         "file parse start request_id=%s filename=%s bytes=%s",
         x_request_id or "-",
-        file.filename or "unnamed",
+        filename,
         len(content),
     )
-    try:
-        record = parse_upload(
-            file.filename or "unnamed",
-            content,
-            file.content_type or "",
+    is_image = any(filename.lower().endswith(ext) for ext in IMAGE_EXTENSIONS)
+    profile = vision_model_profile(get_settings()) if is_image else None
+    vision_ready = bool(
+        profile
+        and str(profile.get("base_url") or "").strip()
+        and str(profile.get("api_key") or "").strip()
+        and str(profile.get("model") or "").strip()
+    )
+
+    usage_sink: dict[str, Any] = {}
+    reserve: dict[str, Any] | None = None
+    rid = ""
+    if is_image and vision_ready:
+        weight = credit_store.clamp_credit_weight((profile or {}).get("credit_weight"))
+        budget = max(
+            credit_store.MIN_TURN_BUDGET_TOKENS,
+            int(round(credit_store.turn_reserve_tokens() * weight)),
         )
+        # 不可复用前端传来的 streamId：同一 id 还会用于随后的 /chat 请求，必须独立记账
+        rid = f"vision_{uuid.uuid4().hex[:12]}"
+        try:
+            reserve = credit_store.reserve_turn(user_id, request_id=rid, tokens=budget)
+        except InsufficientCreditsError as exc:
+            raise HTTPException(status_code=402, detail=str(exc)) from exc
+        except CreditStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    def _release_reserve() -> None:
+        if reserve is None or not rid:
+            return
+        try:
+            credit_store.release_turn(user_id, request_id=rid)
+        except Exception as exc:  # noqa: BLE001 - 释放失败只记日志，不覆盖原始错误
+            logger.warning(
+                "图片解析释放预扣失败 user=%s req=%s：%s", user_id, rid, exc
+            )
+
+    try:
+        with llm_budget.turn_budget(int((reserve or {}).get("budget_tokens") or 0)):
+            record = parse_upload(
+                filename,
+                content,
+                file.content_type or "",
+                owner_id=user_id,
+                usage_sink=usage_sink,
+            )
     except AttachmentError as exc:
+        _release_reserve()
         logger.warning(
             "file parse failed request_id=%s filename=%s error=%s",
             x_request_id or "-",
-            file.filename or "unnamed",
+            filename,
             exc,
         )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TurnBudgetExceeded as exc:
+        _release_reserve()
+        logger.warning(
+            "file parse budget exhausted request_id=%s filename=%s error=%s",
+            x_request_id or "-",
+            filename,
+            exc,
+        )
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - 兜底记录，避免 500 无追踪线索
+        _release_reserve()
         logger.exception(
             "file parse crashed request_id=%s filename=%s",
             x_request_id or "-",
-            file.filename or "unnamed",
+            filename,
         )
         raise HTTPException(status_code=500, detail="附件解析失败，请稍后重试") from exc
 
-    return record
+    charge: dict[str, Any] | None = None
+    if reserve is not None:
+        raw_tokens = max(0, int(usage_sink.get("total_tokens") or 0))
+        weight = credit_store.clamp_credit_weight(usage_sink.get("weight"))
+        billed_tokens = int(round(raw_tokens * weight)) if raw_tokens > 0 else 0
+        if billed_tokens > 0:
+            note = f"图片解析消耗 {billed_tokens:,} tokens"
+            if billed_tokens != raw_tokens:
+                note += f"（原始 {raw_tokens:,} tokens，按模型计费权重折算）"
+            # 记账失败会进入待结算队列并保留预扣，不打断已完成的解析
+            charge = credit_store.settle_usage(
+                user_id,
+                billed_tokens,
+                request_id=rid,
+                note=note,
+                model=str(usage_sink.get("model") or ""),
+                prompt_tokens=int(usage_sink.get("prompt_tokens") or 0),
+                completion_tokens=int(usage_sink.get("completion_tokens") or 0),
+                weight=weight,
+            )
+        else:
+            _release_reserve()
+
+    response = dict(record)
+    if charge and not charge.get("exempt"):
+        response["credit"] = charge
+    return response
 
 
-@app.post("/data/import", dependencies=[Depends(require_settings_token)])
+@app.post("/files/{file_id}/promote", dependencies=[Depends(require_api_token)])
+def promote_file(file_id: str, user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    """把表格附件导入为可 SQL 查询的临时数据表（全量数据，可继续自然语言提问）。"""
+    try:
+        return promote_to_table(file_id, owner_id=user_id)
+    except AttachmentError as exc:
+        detail = str(exc)
+        status = 404 if "不存在" in detail or "无权" in detail else 400
+        raise HTTPException(status_code=status, detail=detail) from exc
+    except Exception as exc:  # noqa: BLE001 - 导入失败返回中文提示
+        logger.exception("promote attachment failed file_id=%s", file_id)
+        raise HTTPException(status_code=400, detail=f"导入为数据表失败：{exc}") from exc
+
+
+@app.post("/data/import", dependencies=[Depends(require_settings_super_admin)])
 def import_data(
     file: UploadFile = File(...),
     table_name: str = Form(default=""),
@@ -1994,8 +3286,18 @@ def import_data(
 
 @app.get("/data/tables", dependencies=[Depends(require_settings_token)])
 def data_tables() -> dict[str, Any]:
-    """已导入表列表（动态白名单来源；加载时顺带清理到期表）。"""
+    """已导入表列表（动态白名单来源；加载时顺带清理到期表与过期附件临时表）。"""
     return {"items": data_import.list_imported()}
+
+
+@app.post(
+    "/data/attachment-tables/cleanup",
+    dependencies=[Depends(require_settings_super_admin)],
+)
+def cleanup_attachment_tables() -> dict[str, Any]:
+    """立即清理原附件已过期/被清理的 imp_att_ 临时表。"""
+    dropped = data_import.purge_orphan_attachment_tables()
+    return {"dropped": dropped, "count": len(dropped)}
 
 
 @app.get("/data/tables/{table_name}/preview", dependencies=[Depends(require_settings_token)])
@@ -2009,7 +3311,7 @@ def preview_data_table(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/demo-data/generate", dependencies=[Depends(require_settings_token)])
+@app.post("/demo-data/generate", dependencies=[Depends(require_settings_super_admin)])
 def generate_demo_data(append: bool = Form(default=False)) -> dict[str, Any]:
     """立即重建模拟投放数据（仅 ad_* 核心表；imp_* 导入表不受影响）。"""
     from app.core import demo_data
@@ -2023,7 +3325,7 @@ def generate_demo_data(append: bool = Form(default=False)) -> dict[str, Any]:
     return result
 
 
-@app.delete("/data/tables/{table_name}", dependencies=[Depends(require_settings_token)])
+@app.delete("/data/tables/{table_name}", dependencies=[Depends(require_settings_super_admin)])
 def delete_data_table(table_name: str) -> dict[str, Any]:
     """删除导入表（仅 imp_ 前缀且已登记）。"""
     try:
@@ -2085,17 +3387,22 @@ def clear_notices(user_id: str = Depends(memory_user)) -> dict[str, Any]:
 @app.get("/sessions", dependencies=[Depends(require_api_token)])
 def list_sessions(
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100000),
     scope: Literal["mine", "all"] = Query(default="mine"),
     user: auth_store.User = Depends(current_user),
 ) -> dict[str, Any]:
     """会话列表（chat_session 表，按最近活跃排序）；管理员可传 scope=all 看全部账号。"""
     owner: str | None = user.id
+    org_scope = _org_scope_ids(user) if scope == "all" else None
     if scope == "all":
-        if get_settings().auth_enabled and user.role != "admin":
+        if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
             raise HTTPException(status_code=403, detail="该操作仅管理员可用")
         owner = None
     try:
-        items = context_store.list_sessions(limit, owner_id=owner)
+        if org_scope is not None:
+            items = context_store.list_sessions(limit, owner_id=None, owner_ids=org_scope, offset=offset)
+        else:
+            items = context_store.list_sessions(limit, owner_id=owner, offset=offset)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"会话列表读取失败：{exc}") from exc
     if scope == "all":
@@ -2105,7 +3412,7 @@ def list_sessions(
             owner_id = str(item.get("owner_id") or "")
             item["owner_name"] = names.get(owner_id, "")
             item["owner_role"] = roles.get(owner_id, "")
-    return {"items": items}
+    return {"items": items, "has_more": len(items) >= limit}
 
 
 @app.get("/sessions/trash", dependencies=[Depends(require_api_token)])
@@ -2211,8 +3518,14 @@ def session_turns(
     """单个会话的轮次记录（数据库为准，用于前端恢复历史；管理员可读任意账号）。"""
     owner: str | None = user.id
     if scope == "all":
-        if get_settings().auth_enabled and user.role != "admin":
+        if get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
             raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+        org_scope = _org_scope_ids(user)
+        if org_scope is not None:
+            # 普通管理员仅可查看本组织成员的会话
+            ctx = context_store._db_load(session_id)
+            if ctx is not None and ctx.owner_id and ctx.owner_id not in org_scope:
+                raise HTTPException(status_code=404, detail="会话不存在")
         owner = None
     try:
         turns = context_store.load_turns(session_id, limit, owner_id=owner)
@@ -2220,7 +3533,206 @@ def session_turns(
         raise HTTPException(status_code=503, detail=f"会话记录读取失败：{exc}") from exc
     if turns is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    if scope == "all":
+        # 管理员「全部会话」只读查看问题与回答，不向前端返回 SQL/改写语句
+        safe_response_fields = {
+            "question",
+            "report",
+            "intent",
+            "intent_reason",
+            "intent_title",
+            "invalid_question",
+            "clarify_question",
+            "general_answer",
+            "attachments",
+            "follow_up",
+            "suggestions",
+            "timed_out",
+            "thinking_mode",
+            "request_id",
+            "created_at",
+        }
+
+        def _strip_sensitive(turn: dict[str, Any]) -> dict[str, Any]:
+            cleaned = {key: value for key, value in turn.items() if key not in {"sql", "rewritten"}}
+            response = cleaned.get("response")
+            if isinstance(response, dict):
+                # 完整响应里含结果行、SQL、思考过程与上下文元数据，管理员视图只需要问题与回答本身
+                cleaned["response"] = {
+                    key: value
+                    for key, value in response.items()
+                    if key in safe_response_fields
+                }
+            return cleaned
+
+        turns = [_strip_sensitive(turn) for turn in turns]
     return {"session_id": session_id, "turns": turns}
+
+
+@app.delete("/sessions/{session_id}/turns", dependencies=[Depends(require_api_token)])
+def delete_session_turns(
+    session_id: str,
+    payload: TurnDeleteRequest | None = None,
+    user_id: str = Depends(memory_user),
+) -> dict[str, Any]:
+    """删除当前账号会话里的指定轮次（编辑重发、删除问答、重新生成时保持数据库一致）。"""
+    body = payload or TurnDeleteRequest()
+    if not body.request_ids and not body.seqs:
+        raise HTTPException(status_code=400, detail="请指定要删除的问答轮次")
+    try:
+        removed = context_store.delete_turns(
+            session_id,
+            request_ids=body.request_ids,
+            seqs=body.seqs,
+            owner_id=user_id,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"删除对话记录失败：{exc}") from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="会话或对应问答记录不存在")
+    return {"removed": removed}
+
+
+@app.post("/sessions/{session_id}/share", dependencies=[Depends(require_api_token)])
+def create_session_share(
+    session_id: str,
+    payload: ShareRequest | None = None,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """为会话生成只读分享链接（快照当前轮次，默认 7 天有效）。"""
+    body = payload or ShareRequest()
+    auth_on = get_settings().auth_enabled
+    global_admin = (not auth_on) or auth_store.is_super_admin(user.role)
+    owner: str | None = None if global_admin else user.id
+    org_scope = _org_scope_ids(user) if auth_on and auth_store.is_admin_role(user.role) else None
+    if org_scope is not None:
+        # 普通管理员只能分享本组织成员的会话，不能越权分享其他组织的数据
+        ctx = context_store._db_load(session_id)
+        if ctx is None or (ctx.owner_id and ctx.owner_id not in org_scope):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        owner = None
+    try:
+        turns = context_store.load_turns(session_id, 100, owner_id=owner)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"会话记录读取失败：{exc}") from exc
+    if turns is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    title = (body.title or "").strip()
+    if not title:
+        try:
+            sessions = context_store.list_sessions(200, owner_id=owner)
+            meta = next((item for item in sessions if item.get("session_id") == session_id), None)
+            title = str((meta or {}).get("title") or "投放分析报告")
+        except Exception:
+            title = "投放分析报告"
+    owner_name = _user_names().get(user.id, user.username)
+    try:
+        meta = shares.create_share(
+            owner_id=user.id,
+            owner_name=owner_name,
+            session_id=session_id,
+            title=title,
+            turns=list(turns),
+            expires_days=body.expires_days,
+            password=body.password,
+        )
+    except shares.ShareError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"share": meta}
+
+
+@app.get("/shares", dependencies=[Depends(require_api_token)])
+def read_shares(
+    scope: Literal["mine", "all"] = Query(default="mine"),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """分享链接列表；管理员传 scope=all 可查看全部账号创建的分享。"""
+    if scope == "all" and get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+        raise HTTPException(status_code=403, detail="该操作仅管理员可用")
+    is_admin = scope == "all" or not get_settings().auth_enabled
+    return {"items": shares.list_shares(user.id, is_admin=is_admin)}
+
+
+@app.delete("/shares/{token}", dependencies=[Depends(require_api_token)])
+def revoke_share_link(token: str, user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
+    """撤销分享链接；创建人或管理员可操作。"""
+    is_admin = not get_settings().auth_enabled or auth_store.is_admin_role(user.role)
+    try:
+        ok = shares.revoke_share(token, owner_id=user.id, is_admin=is_admin)
+    except shares.ShareError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="分享链接不存在")
+    return {"ok": True}
+
+
+@app.post("/im/webhook/{platform}")
+async def im_webhook(platform: str, request: Request) -> dict[str, Any]:
+    """IM 双向机器人公开回调：飞书/钉钉/企业微信/通用 JSON，校验令牌后调用 Agent 回复。"""
+    import asyncio
+
+    raw = await request.body()
+    if len(raw) > 256 * 1024:
+        raise HTTPException(status_code=413, detail="回调内容过大")
+    try:
+        payload = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="仅支持 JSON 格式的 IM 回调") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="IM 回调内容需为 JSON 对象")
+    token = str(request.headers.get("X-Im-Token") or "")
+    try:
+        return await asyncio.to_thread(
+            im_bot.handle_event, platform, payload, presented_token=token
+        )
+    except im_bot.ImBotError as exc:
+        text = str(exc)
+        status = 403 if ("未启用" in text or "令牌" in text) else 400
+        raise HTTPException(status_code=status, detail=text) from exc
+
+
+@app.get("/share/{token}")
+def public_share(
+    token: str,
+    request: Request,
+    response: Response,
+    x_share_password: str = Header(default="", alias="X-Share-Password"),
+) -> dict[str, Any]:
+    """公开只读访问分享的报告快照（无需登录，按 IP 与链接限流并禁止缓存/索引）。
+
+    设置了访问密码的链接需在请求头 X-Share-Password 带上密码；未带返回 401，错误返回 403。
+    """
+    client = _client_ip(request)
+    allowed, retry_after = rate_limiter.hit(f"share:ip:{client}", 120, 60)
+    if allowed:
+        allowed, retry_after = rate_limiter.hit(
+            f"share:token:{client}:{token[:24]}", 30, 60
+        )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="分享链接访问过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        data = shares.get_public_share(
+            token,
+            password=x_share_password,
+            ip=client,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+    except shares.SharePasswordRequired as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except shares.SharePasswordInvalid as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except shares.ShareError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return data
 
 
 def _task_payload(task: dict[str, Any], users: dict[str, str] | None = None) -> dict[str, Any]:
@@ -2279,6 +3791,14 @@ def _user_directory() -> tuple[dict[str, str], dict[str, str]]:
     return names, roles
 
 
+def _org_scope_ids(user: auth_store.User) -> set[str] | None:
+    """当前用户可见的账号范围：超管/单机模式返回 None（全部），否则为本组织成员 id 集合。"""
+    if not get_settings().auth_enabled or auth_store.is_super_admin(user.role):
+        return None
+    org_id = user.org_id or auth_store.DEFAULT_ORG_ID
+    return {item.id for item in auth_store.list_users() if (item.org_id or auth_store.DEFAULT_ORG_ID) == org_id}
+
+
 def _user_names() -> dict[str, str]:
     """账号 id → 用户名，用于会话/任务列表展示归属人。"""
     return _user_directory()[0]
@@ -2290,15 +3810,18 @@ def _user_roles() -> dict[str, str]:
 
 
 def _sees_all_tasks(user: auth_store.User) -> bool:
-    """未启用登录（单机模式）或管理员可以看全部任务。"""
-    return not get_settings().auth_enabled or user.role == "admin"
+    """未启用登录（单机模式）或管理员及以上可以看全部任务。"""
+    return not get_settings().auth_enabled or auth_store.is_admin_role(user.role)
 
 
 def _task_for_user(task_id: str, user: auth_store.User) -> dict[str, Any]:
-    """取任务并校验归属：非管理员访问他人任务一律 404，不暴露存在性。"""
+    """取任务并校验归属：普通用户只能看自己，管理员仅限本组织，超管全部；越权一律 404。"""
     owner = None if _sees_all_tasks(user) else user.id
     task = scheduler.get_task(task_id, owner_id=owner)
     if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    org_scope = _org_scope_ids(user)
+    if org_scope is not None and str(task.get("owner_id") or "") not in org_scope:
         raise HTTPException(status_code=404, detail="任务不存在")
     return task
 
@@ -2311,7 +3834,11 @@ class TaskModePayload(BaseModel):
 def read_tasks(user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
     owner = None if _sees_all_tasks(user) else user.id
     users = _user_names()
-    return {"items": [_task_payload(item, users) for item in scheduler.list_tasks(owner)]}
+    items = scheduler.list_tasks(owner)
+    org_scope = _org_scope_ids(user)
+    if org_scope is not None:
+        items = [item for item in items if str(item.get("owner_id") or "") in org_scope]
+    return {"items": [_task_payload(item, users) for item in items]}
 
 
 @app.post("/tasks", dependencies=[Depends(require_api_token)])
@@ -2320,7 +3847,10 @@ def create_task(
 ) -> dict[str, Any]:
     body = payload.model_dump()
     body["owner_id"] = user.id
-    task = scheduler.upsert_task(body)
+    try:
+        task = scheduler.upsert_task(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 同名同频任务已存在时不再新建，直接回已有任务并标记，前端可提示「已存在」
     duplicate = bool(task.pop("_duplicate", False))
     return {**_task_payload(task), "duplicate": duplicate}
@@ -2333,17 +3863,26 @@ def update_task(
     user: auth_store.User = Depends(current_user),
 ) -> dict[str, Any]:
     _task_for_user(task_id, user)
-    return _task_payload(scheduler.upsert_task(payload.model_dump(), task_id=task_id))
+    try:
+        updated = scheduler.upsert_task(payload.model_dump(), task_id=task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _task_payload(updated)
 
 
 @app.post("/tasks/{task_id}/script", dependencies=[Depends(require_api_token)])
 def create_task_script(
     task_id: str, user: auth_store.User = Depends(current_user)
 ) -> dict[str, Any]:
-    """把任务最近一次成功 SQL 固化成脚本草稿；不会自动切换执行通道。"""
+    """把任务最近一次成功 SQL 固化成脚本草稿；不会自动切换执行通道。
+
+    脚本通道会在服务端执行 Python 代码，仅超级管理员可用（降低多用户场景的滥用面）。
+    """
+    if not auth_store.is_super_admin(user.role):
+        raise HTTPException(status_code=403, detail="任务脚本通道仅超级管理员可用")
     _task_for_user(task_id, user)
     try:
-        return _task_payload(scheduler.build_task_script(task_id))
+        return _task_payload(scheduler.build_task_script(task_id, user_id=user.id))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2354,7 +3893,9 @@ def update_task_mode(
     payload: TaskModePayload,
     user: auth_store.User = Depends(current_user),
 ) -> dict[str, Any]:
-    """人工确认后切换智能 / 脚本通道。"""
+    """人工确认后切换智能 / 脚本通道（脚本通道仅超级管理员可用）。"""
+    if payload.mode == "script" and not auth_store.is_super_admin(user.role):
+        raise HTTPException(status_code=403, detail="任务脚本通道仅超级管理员可用")
     _task_for_user(task_id, user)
     try:
         return _task_payload(scheduler.set_task_mode(task_id, payload.mode))
@@ -2365,7 +3906,11 @@ def update_task_mode(
 @app.get("/tasks/trash", dependencies=[Depends(require_api_token)])
 def read_task_trash(user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
     owner = None if _sees_all_tasks(user) else user.id
-    return {"items": [_task_payload(item) for item in scheduler.list_trashed_tasks(owner)]}
+    items = scheduler.list_trashed_tasks(owner)
+    org_scope = _org_scope_ids(user)
+    if org_scope is not None:
+        items = [item for item in items if str(item.get("owner_id") or "") in org_scope]
+    return {"items": [_task_payload(item) for item in items]}
 
 
 @app.post("/tasks/trash/{task_id}/restore", dependencies=[Depends(require_api_token)])
@@ -2410,10 +3955,33 @@ def remove_task(
 
 @app.post("/tasks/{task_id}/run", dependencies=[Depends(require_api_token)])
 def run_task_now(
-    task_id: str, user: auth_store.User = Depends(current_user)
+    task_id: str,
+    payload: TaskRunRequest | None = None,
+    user: auth_store.User = Depends(current_user),
 ) -> dict[str, Any]:
     _task_for_user(task_id, user)
-    task = scheduler.execute_task(task_id)
+    sync_range: tuple[str, str] | None = None
+    if payload and (payload.date_start or payload.date_end):
+        if not (payload.date_start and payload.date_end):
+            raise HTTPException(status_code=400, detail="补数需要同时填写开始日期和结束日期")
+        try:
+            start = date.fromisoformat(payload.date_start[:10])
+            end = date.fromisoformat(payload.date_end[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="补数日期格式应为 YYYY-MM-DD") from exc
+        if start > end:
+            raise HTTPException(status_code=400, detail="补数开始日期不能晚于结束日期")
+        if end > date.today():
+            raise HTTPException(status_code=400, detail="补数结束日期不能晚于今天")
+        if (end - start).days > 90:
+            raise HTTPException(status_code=400, detail="单次补数范围不能超过 90 天，请分段补数")
+        current = scheduler.get_task(task_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if not current.get("sync"):
+            raise HTTPException(status_code=400, detail="该任务未配置数据源同步，不能按日期补数")
+        sync_range = (start.isoformat(), end.isoformat())
+    task = scheduler.execute_task(task_id, sync_range=sync_range)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     return _task_payload(task)

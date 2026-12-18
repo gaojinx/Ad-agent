@@ -3,6 +3,7 @@ import { computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 
 import AppLayout from '@/layouts/AppLayout.vue'
+import { routeLoading } from '@/router/progress'
 import { useAuthStore } from '@/stores/auth'
 import { useHealthStore } from '@/stores/health'
 import { useSkillsStore } from '@/stores/skills'
@@ -34,6 +35,33 @@ onMounted(async () => {
 </script>
 
 <template>
+  <div v-if="routeLoading" class="route-progress" aria-hidden="true"><span /></div>
   <RouterView v-if="blank" />
   <AppLayout v-else-if="showLayout" />
 </template>
+
+<style scoped>
+.route-progress {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 9999;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+.route-progress span {
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, #4493f8 40%, #7cc4ff);
+  animation: route-progress-slide 0.9s ease-in-out infinite;
+}
+@keyframes route-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+</style>

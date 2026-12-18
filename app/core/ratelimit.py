@@ -1,10 +1,13 @@
-"""进程内滑动窗口限流：按客户端 + 口令摘要计数，避免单实例被刷爆。"""
+"""请求限流：默认进程内滑动窗口；配置 REDIS_URL 后使用 Redis 固定窗口跨 worker 共享。"""
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
+
+logger = logging.getLogger("ad_agent.ratelimit")
 
 
 class RateLimiter:
@@ -12,10 +15,34 @@ class RateLimiter:
         self._events: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
+    def _hit_redis(self, client, key: str, limit: int, window_sec: int) -> tuple[bool, int] | None:
+        """Redis 固定窗口计数；返回 None 表示 Redis 异常，由调用方回退内存。"""
+        try:
+            now = int(time.time())
+            bucket = now // window_sec
+            redis_key = f"ad:rl:{key}:{bucket}"
+            count = int(client.incr(redis_key))
+            if count == 1:
+                client.expire(redis_key, window_sec + 5)
+            if count > limit:
+                retry_after = max(1, window_sec - (now % window_sec))
+                return False, retry_after
+            return True, 0
+        except Exception as exc:  # noqa: BLE001 - Redis 抖动时降级，不阻断业务
+            logger.warning("Redis 限流失败，回退进程内计数：%s", exc)
+            return None
+
     def hit(self, key: str, limit: int, window_sec: int = 60) -> tuple[bool, int]:
         """记录一次请求；返回 (是否放行, 建议重试秒数)。"""
         if limit <= 0:
             return True, 0
+        from app.core import shared_state
+
+        client = shared_state.get_redis()
+        if client is not None:
+            result = self._hit_redis(client, key, limit, window_sec)
+            if result is not None:
+                return result
         now = time.monotonic()
         with self._lock:
             bucket = self._events.setdefault(key, deque())
@@ -30,6 +57,29 @@ class RateLimiter:
                 for stale_key in [k for k, v in self._events.items() if not v][:1000]:
                     self._events.pop(stale_key, None)
             return True, 0
+
+    def count(self, key: str, window_sec: int = 60) -> int:
+        """只读查询当前窗口内已计数次数（不占额度），用于“仅成功才计数”的场景。"""
+        from app.core import shared_state
+
+        client = shared_state.get_redis()
+        if client is not None:
+            try:
+                now = int(time.time())
+                bucket = now // window_sec
+                value = client.get(f"ad:rl:{key}:{bucket}")
+                return int(value or 0)
+            except Exception as exc:  # noqa: BLE001 - Redis 抖动时回退内存
+                logger.warning("Redis 限流计数查询失败，回退进程内计数：%s", exc)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._events.get(key)
+            if not bucket:
+                return 0
+            cutoff = now - window_sec
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            return len(bucket)
 
     def reset(self) -> None:
         with self._lock:

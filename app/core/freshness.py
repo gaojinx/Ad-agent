@@ -67,6 +67,12 @@ def latest_stat_date(force: bool = False) -> date | None:
     return value
 
 
+def reset_cache() -> None:
+    """数据导入/同步后清空截止日缓存，避免继续用旧日期报缺口。"""
+    _cache["at"] = 0.0
+    _cache["value"] = None
+
+
 
 def _pick_date_column(columns: list[dict[str, Any]]) -> str | None:
     """从导入表登记列里选业务日期列，优先 stat_date/date，忽略时间戳列。"""

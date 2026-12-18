@@ -1,6 +1,6 @@
 ---
 name: auto_multi_account_diagnosis_ctr_threshold
-title: 多账户点击率阈值诊断与零转化排查
+title: 多账户点击率阈值诊断
 keywords:
 - 点击率阈值
 - 多账户对比

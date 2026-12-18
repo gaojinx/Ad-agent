@@ -12,6 +12,7 @@ import {
   compactContext,
   createNotice,
   deleteSessionRemote,
+  deleteSessionTurns,
   getExamples,
   getNotices,
   getSessions,
@@ -42,6 +43,7 @@ import type {
 import { ApiError, setApiToken } from '@/api/http'
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
 import { downloadText } from '@/utils/csv'
+import { useAuthStore } from '@/stores/auth'
 
 export interface TaskContext {
   id: string
@@ -102,6 +104,8 @@ export interface ChatMessage {
   feedbackReason?: string
   /** 本轮回答的追踪码；任务报告使用任务运行追踪码，普通对话使用流式 request_id */
   requestId?: string
+  /** 数据库轮次序号（从服务端恢复时带出，用于删除/重算对应 DB 轮次） */
+  turnSeq?: number
   /** 定时任务报告消息：用于渲染任务卡片，而不是普通问数回答 */
   task?: TaskContext
   /** 任务对话开头的用户提问气泡，保证任务对话也有正常问答上下文 */
@@ -183,19 +187,18 @@ function newId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
-const CONVERSATIONS_KEY = 'ad-agent:conversations'
-const TRASH_KEY = 'ad-agent:trash-conversations'
 const ACTIVE_CONVERSATION_KEY = 'ad-agent:active-conversation'
-const NOTICES_KEY = 'ad-agent:notices'
-/** 历史本地通知是否已迁移到后端（迁移后本地只做缓存） */
-const NOTICES_MIGRATED_KEY = 'ad-agent:notices-migrated'
-/** 本地删除过的服务端会话，防止同步时又从数据库“复活” */
-const DELETED_SESSIONS_KEY = 'ad-agent:deleted-sessions'
-// 旧版单会话存储：首次启动时迁移为一个对话，迁移后删除
-const LEGACY_HISTORY_KEY = 'ad-agent:chat-history'
-const LEGACY_SESSION_KEY = 'ad-agent:session-id'
+/** 旧版本地缓存键：会话/回收站/通知/删除记录均已改为数据库为准，启动时清理 */
+const LEGACY_LOCAL_KEYS = [
+  'ad-agent:conversations',
+  'ad-agent:trash-conversations',
+  'ad-agent:notices-migrated',
+  'ad-agent:chat-history',
+  'ad-agent:session-id',
+]
+const LEGACY_NOTICES_KEY = 'ad-agent:notices'
+const LEGACY_DELETED_KEY = 'ad-agent:deleted-sessions'
 const MAX_CONVERSATIONS = 50
-const MAX_PERSISTED = 20
 const MAX_TRASH = 100
 // 同步服务端会话时跳过自动化测试创建的会话，避免测试标题混进用户侧栏
 const RESTORE_SKIP_PREFIXES = [
@@ -209,10 +212,35 @@ const RESTORE_SKIP_PREFIXES = [
   'smoke-',
 ]
 
-/** 通知持久化：刷新后仍能看到最近的异常/失败/技能学习提醒 */
-function loadNotices(): NoticeItem[] {
+function readSessionStorage(key: string): string {
   try {
-    const raw = window.localStorage.getItem(NOTICES_KEY)
+    return window.sessionStorage.getItem(key) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function writeSessionStorage(key: string, value: string): void {
+  try {
+    if (value) window.sessionStorage.setItem(key, value)
+    else window.sessionStorage.removeItem(key)
+  } catch {
+    /* sessionStorage 不可用时忽略 */
+  }
+}
+
+function purgeLegacyLocalChatData(): void {
+  try {
+    for (const key of LEGACY_LOCAL_KEYS) window.localStorage.removeItem(key)
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
+/** 旧版只存在 localStorage 的通知：首次同步时补传数据库，全部成功后再删本地键 */
+function readLegacyNotices(): NoticeItem[] {
+  try {
+    const raw = window.localStorage.getItem(LEGACY_NOTICES_KEY)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
@@ -230,18 +258,31 @@ function loadNotices(): NoticeItem[] {
   }
 }
 
-function readNoticesMigrated(): boolean {
+function clearLegacyNotices(): void {
   try {
-    return window.localStorage.getItem(NOTICES_MIGRATED_KEY) === '1'
+    window.localStorage.removeItem(LEGACY_NOTICES_KEY)
   } catch {
-    // 本地存储不可用时按已迁移处理，避免每次重复回传
-    return true
+    /* 忽略 */
   }
 }
 
-function markNoticesMigrated(): void {
+/** 旧版记录过的待删除会话 id：启动时补做服务端软删除，随后清掉本地键 */
+function takeLegacyDeletedIds(): string[] {
   try {
-    window.localStorage.setItem(NOTICES_MIGRATED_KEY, '1')
+    const raw = window.localStorage.getItem(LEGACY_DELETED_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string').slice(-1000)
+      : []
+  } catch {
+    return []
+  }
+}
+
+function clearLegacyDeletedIds(): void {
+  try {
+    window.localStorage.removeItem(LEGACY_DELETED_KEY)
   } catch {
     /* 忽略 */
   }
@@ -255,41 +296,35 @@ function clip(text: string, max = 28): string {
   return clean.length > max ? `${clean.slice(0, max)}…` : clean
 }
 
-function normalizeMessages(input: unknown): ChatMessage[] {
-  if (!Array.isArray(input)) return []
-  return input
-    .filter(
-      (item): item is ChatMessage =>
-        !!item &&
-        typeof item === 'object' &&
-        typeof (item as ChatMessage).id === 'string' &&
-        ((item as ChatMessage).role === 'user' || (item as ChatMessage).role === 'assistant') &&
-        typeof (item as ChatMessage).text === 'string' &&
-        // queued / pending 状态不恢复，避免刷新后出现无法推进的气泡
-        ((item as ChatMessage).status === 'success' || (item as ChatMessage).status === 'error'),
-    )
-    .slice(-MAX_PERSISTED)
-    // 流式过程字段是纯前端瞬时态：落盘前剥掉，恢复历史时不重放
-    .map((item) => {
-      item.streamThinking = undefined
-      item.streamText = undefined
-      item.thinkingStartedAt = undefined
-      item.toolCalls = undefined
-      return item
-    })
-}
-
 function titleFromMessages(messages: ChatMessage[]): string {
   const first = messages.find((message) => message.role === 'user' && message.text.trim())
   return first ? clip(first.text) : '新对话'
 }
 
 /** 服务端 turns 还原成前端消息：一轮 = 提问 + 回答（AnswerCard 依赖 response.report） */
-function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMessage[] {
+export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMessage[] {
   const messages: ChatMessage[] = []
   for (const turn of turns) {
     const ts = serverTimeToTs(turn.created_at)
     const question = turn.question.trim()
+    const responseData = turn.response
+    // 回答模式与附件名都随 response 入库：刷新后用户气泡仍显示附件文件名和模式徽标
+    const savedMode =
+      responseData?.thinking_mode === 'deep' || responseData?.thinking_mode === 'auto'
+        ? responseData.thinking_mode
+        : undefined
+    const savedAttachments: AttachmentMeta[] = (
+      Array.isArray(responseData?.attachments) ? responseData.attachments : []
+    )
+      .map((name) => String(name || '').trim())
+      .filter(Boolean)
+      .map((name, index) => ({
+        id: `saved:${turn.seq}:${index}`,
+        name,
+        size: 0,
+        mime: '',
+        kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'document',
+      }))
     if (question) {
       messages.push({
         id: `${sessionId}:${turn.seq}:u`,
@@ -297,41 +332,54 @@ function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMessage[]
         text: question,
         status: 'success',
         ts,
+        turnSeq: turn.seq,
+        attachments: savedAttachments.length ? savedAttachments : undefined,
+        thinkingMode: savedMode,
       })
     }
-    const answer = turn.answer.trim()
-    if (answer) {
+    const answer = (turn.response?.report || turn.answer || '').trim()
+    if (answer || turn.response) {
+      const fallbackResponse: NonNullable<ChatMessage['response']> = {
+        request_id: turn.request_id || '',
+        question,
+        intent: 'in_scope',
+        intent_reason: '',
+        sql: turn.sql || '',
+        sql_valid: !!turn.sql,
+        validate_msg: '',
+        retry_count: 0,
+        columns: [],
+        column_meta: [],
+        rows: [],
+        row_count: 0,
+        truncated: false,
+        anomalies: [],
+        period_changes: [],
+        trace: [],
+        latency_ms: 0,
+        model: '',
+        report: answer,
+        created_at: turn.created_at,
+      }
+      // 数据库存了完整回答响应时直接还原（结果表格、异常、追问、思考过程等），
+      // 老会话只有文本时仍走最小卡片兜底
+      const response = turn.response
+        ? { ...fallbackResponse, ...turn.response, question: turn.response.question || question }
+        : fallbackResponse
       messages.push({
         id: `${sessionId}:${turn.seq}:a`,
         role: 'assistant',
-        text: answer,
+        text: response.report || answer,
         question,
         status: 'success',
         ts,
         // 追踪码落库后，历史回答也能复制定位；老数据为空则按原样不显示
-        requestId: turn.request_id || undefined,
-        response: {
-          request_id: turn.request_id || '',
-          question,
-          intent: 'in_scope',
-          intent_reason: '',
-          sql: turn.sql || '',
-          sql_valid: !!turn.sql,
-          validate_msg: '',
-          retry_count: 0,
-          columns: [],
-          column_meta: [],
-          rows: [],
-          row_count: 0,
-          truncated: false,
-          anomalies: [],
-          period_changes: [],
-          trace: [],
-          latency_ms: 0,
-          model: '',
-          report: answer,
-          created_at: turn.created_at,
-        },
+        requestId: response.request_id || turn.request_id || undefined,
+        turnSeq: turn.seq,
+        thinkingMode: savedMode,
+        feedback: turn.feedback,
+        feedbackReason: turn.feedback_reason || undefined,
+        response,
       })
     }
   }
@@ -425,102 +473,6 @@ function createConversation(): Conversation {
   return { id: newId(), title: '新对话', messages: [], createdAt: ts, updatedAt: ts }
 }
 
-function normalizeConversation(input: unknown): Conversation | null {
-  if (!input || typeof input !== 'object') return null
-  const item = input as Conversation
-  if (typeof item.id !== 'string' || !Array.isArray(item.messages)) return null
-  const messages = normalizeMessages(item.messages)
-  const createdAt = Number(item.createdAt) || Date.now()
-  return {
-    id: item.id,
-    title: item.title?.trim() || titleFromMessages(messages),
-    messages,
-    createdAt,
-    updatedAt: Number(item.updatedAt) || createdAt,
-    lastOpenedAt: Number(item.lastOpenedAt) || undefined,
-    pinned: Boolean(item.pinned),
-    taskId: typeof item.taskId === 'string' ? item.taskId : undefined,
-    taskCode: typeof item.taskCode === 'string' ? item.taskCode : undefined,
-    taskName: typeof item.taskName === 'string' ? item.taskName : undefined,
-    taskQuestion: typeof item.taskQuestion === 'string' ? item.taskQuestion : undefined,
-    contextSeed: typeof item.contextSeed === 'string' ? item.contextSeed : undefined,
-    contextCarryCount: Number(item.contextCarryCount) || undefined,
-    contextCarryFrom: typeof item.contextCarryFrom === 'string' ? item.contextCarryFrom : undefined,
-    contextModel: typeof item.contextModel === 'string' ? item.contextModel : undefined,
-    contextCompressed:
-      typeof item.contextCompressed === 'boolean' ? item.contextCompressed : undefined,
-    serverBacked: item.serverBacked === true ? true : undefined,
-  }
-}
-
-/** 清理重复空白会话：同一任务只保留一条空白续聊入口，普通对话只保留一条。
- *  来自服务端的会话即使还没加载消息，也必须保留（它是一条真实历史）。
- */
-function pruneEmptyConversations(list: Conversation[]): Conversation[] {
-  let emptyGeneral = false
-  const emptyTasks = new Set<string>()
-  return list.filter((conv) => {
-    if (conv.messages.length) return true
-    if (conv.serverBacked) return true
-    if (conv.taskId) {
-      if (emptyTasks.has(conv.taskId)) return false
-      emptyTasks.add(conv.taskId)
-      return true
-    }
-    if (emptyGeneral) return false
-    emptyGeneral = true
-    return true
-  })
-}
-
-function loadConversations(): Conversation[] {
-  try {
-    const raw = window.localStorage.getItem(CONVERSATIONS_KEY)
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw)
-      if (Array.isArray(parsed)) {
-        const list = parsed
-          .map((item) => normalizeConversation(item))
-          .filter((item): item is Conversation => item !== null)
-        const cleaned = pruneEmptyConversations(list).slice(0, MAX_CONVERSATIONS)
-        if (cleaned.length) return cleaned
-      }
-    }
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
-
-  // 旧版单会话迁移：沿用原 session_id，保证后端多轮上下文不断
-  try {
-    const legacyMessages = normalizeMessages(
-      JSON.parse(window.localStorage.getItem(LEGACY_HISTORY_KEY) ?? '[]'),
-    )
-    if (legacyMessages.length) {
-      const id = window.localStorage.getItem(LEGACY_SESSION_KEY) || newId()
-      const createdAt = legacyMessages[0].ts ?? Date.now()
-      const updatedAt = legacyMessages[legacyMessages.length - 1].ts ?? createdAt
-      window.localStorage.removeItem(LEGACY_HISTORY_KEY)
-      window.localStorage.removeItem(LEGACY_SESSION_KEY)
-      return [
-        { id, title: titleFromMessages(legacyMessages), messages: legacyMessages, createdAt, updatedAt },
-      ]
-    }
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
-  return []
-}
-
-function loadActiveId(list: Conversation[]): string {
-  try {
-    const stored = window.localStorage.getItem(ACTIVE_CONVERSATION_KEY)
-    if (stored && list.some((item) => item.id === stored)) return stored
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
-  return list[0]?.id ?? ''
-}
-
 /** 服务端时间（"YYYY-MM-DD HH:MM:SS" 或 ISO）转毫秒时间戳。 */
 function serverTimeToTs(value: string): number {
   const text = String(value || '').trim()
@@ -535,110 +487,22 @@ function dayKey(ts: number): string {
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
 }
 
-function serializeMessage(message: ChatMessage): ChatMessage {
-  const copy: ChatMessage = { ...message }
-  // 完成后仍保留精简的思考步骤，刷新后“展开全部过程”不会退回只剩最终 trace
-  if (copy.progress?.length) {
-    copy.progress = copy.progress.map(({ type, node, status, duration_ms, summary }) => ({
-      type,
-      node,
-      status,
-      duration_ms,
-      summary,
-    }))
-  } else {
-    delete copy.progress
-  }
-  // 附件只保留元数据，preview_url 是 blob URL，刷新后失效也不应落盘
-  if (!copy.attachments?.length) return copy
-  return {
-    ...copy,
-    attachments: copy.attachments.map(({ id, name, size, mime, kind, file_id }) => ({
-      id,
-      name,
-      size,
-      mime,
-      kind,
-      file_id,
-    })),
-  }
-}
-
-function persistTrash(list: TrashedConversation[]): void {  try {
-    const payload = list.map((item) => ({
-      ...item,
-      messages: item.messages.slice(-MAX_PERSISTED).map(serializeMessage),
-    }))
-    window.localStorage.setItem(TRASH_KEY, JSON.stringify(payload))
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
-}
-
-/** 读取回收站：自动丢弃超过保留期的记录，避免启动后还存在过期数据。 */
-function loadTrash(): TrashedConversation[] {
-  try {
-    const raw = window.localStorage.getItem(TRASH_KEY)
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    const now = Date.now()
-    const list = parsed
-      .map((item) => {
-        const conversation = normalizeConversation(item)
-        if (!conversation) return null
-        const deletedAt = Number((item as { deletedAt?: unknown }).deletedAt) || now
-        return { ...conversation, deletedAt }
-      })
-      .filter(
-        (item): item is TrashedConversation =>
-          item !== null && now - item.deletedAt < TRASH_RETENTION_MS,
-      )
-      .sort((a, b) => b.deletedAt - a.deletedAt)
-      .slice(0, MAX_TRASH)
-    if (list.length !== parsed.length) persistTrash(list)
-    return list
-  } catch {
-    return []
-  }
-}
-
-/** 读取本地删除记录：这些服务端会话不再出现在侧栏，直到用户从回收站恢复 */
-function loadDeletedSessionIds(): string[] {
-  try {
-    const raw = window.localStorage.getItem(DELETED_SESSIONS_KEY)
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === 'string').slice(-1000)
-      : []
-  } catch {
-    return []
-  }
-}
-
-function persistDeletedSessionIds(ids: string[]): void {
-  try {
-    window.localStorage.setItem(DELETED_SESSIONS_KEY, JSON.stringify(ids.slice(-1000)))
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
-}
-
 export const useChatStore = defineStore('chat', () => {
-  const conversations = ref<Conversation[]>(loadConversations())
-  if (!conversations.value.length) conversations.value = [createConversation()]
-  const trash = ref<TrashedConversation[]>(loadTrash())
-  const activeId = ref<string>(loadActiveId(conversations.value))
-  // 本地删除过的服务端会话 id：同步时跳过，避免删掉的会话又从数据库回来
-  const deletedSessionIds = ref<string[]>(loadDeletedSessionIds())
-  watch(deletedSessionIds, (ids) => persistDeletedSessionIds(ids), { deep: true })
+  // 重数据（会话/消息/回收站/通知）全部以数据库为准：本地只保留当前页面内存态，
+  // 启动时服务端同步会话列表，点开历史会话再按需拉取 turns。
+  purgeLegacyLocalChatData()
+  const rememberedActiveId = readSessionStorage(ACTIVE_CONVERSATION_KEY)
+  const conversations = ref<Conversation[]>([createConversation()])
+  const trash = ref<TrashedConversation[]>([])
+  const activeId = ref<string>(conversations.value[0].id)
+  // 旧版本地删除记录一次性补做服务端软删除；之后只保留本页内存去重，不再写回 localStorage
+  const deletedSessionIds = ref<string[]>(takeLegacyDeletedIds())
   // 服务端会话列表同步中标记，避免重复请求
   const syncingSessions = ref(false)
   const trashSyncing = ref(false)
-  if (!conversations.value.some((item) => item.id === activeId.value)) {
-    activeId.value = conversations.value[0].id
-  }
+  // 正在从数据库加载某会话历史消息的标记（切换会话时避免先闪一下欢迎卡）
+  const hydratingIds = ref<Record<string, boolean>>({})
+  const hydratePromises = new Map<string, Promise<boolean>>()
 
   const activeConversation = computed(
     () => conversations.value.find((item) => item.id === activeId.value) ?? conversations.value[0],
@@ -674,6 +538,7 @@ export const useChatStore = defineStore('chat', () => {
     return null
   })
   const messages = computed<ChatMessage[]>(() => activeConversation.value?.messages ?? [])
+  const activeHydrating = computed(() => Boolean(hydratingIds.value[activeConversation.value?.id ?? '']))
   const sessionId = computed(() => activeConversation.value?.id ?? '')
   const activeConversationId = computed(() => activeConversation.value?.id ?? '')
   /** 置顶优先，其余按“最近更新或最近点开”倒序，供侧栏展示 */
@@ -687,51 +552,8 @@ export const useChatStore = defineStore('chat', () => {
     }),
   )
 
-  /** 会话落盘合并到一次，避免流式进度每次事件都全量序列化导致主线程卡顿 */
-  let persistTimer: number | undefined
-
-  function persistConversations(): void {
-    persistTimer = undefined
-    try {
-      const payload = conversations.value.map((item) => ({
-        ...item,
-        messages: item.messages
-          .filter((message) => message.status === 'success' || message.status === 'error')
-          .slice(-MAX_PERSISTED)
-          .map(serializeMessage),
-      }))
-      window.localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(payload))
-    } catch {
-      /* localStorage 不可用时忽略 */
-    }
-  }
-
-  watch(
-    conversations,
-    () => {
-      window.clearTimeout(persistTimer)
-      persistTimer = window.setTimeout(persistConversations, 250)
-    },
-    { deep: true },
-  )
-
-  // 关闭或刷新页面前补写最后一次变更，避免防抖窗口内丢数据
-  window.addEventListener('pagehide', () => {
-    if (persistTimer !== undefined) {
-      window.clearTimeout(persistTimer)
-      persistConversations()
-    }
-  })
-
-  watch(activeId, (value) => {
-    try {
-      window.localStorage.setItem(ACTIVE_CONVERSATION_KEY, value)
-    } catch {
-      /* localStorage 不可用时忽略 */
-    }
-  })
-
-  watch(trash, (list) => persistTrash(list), { deep: true })
+  // 当前会话 ID 仅当前标签页记住：刷新后可回到原会话，关闭标签页即清
+  watch(activeId, (value) => writeSessionStorage(ACTIVE_CONVERSATION_KEY, value))
 
   const trashCount = computed(() => trash.value.length)
 
@@ -1094,14 +916,17 @@ export const useChatStore = defineStore('chat', () => {
     if (!item) return false
     trash.value = trash.value.filter((entry) => entry.id !== id)
     const { deletedAt: _deletedAt, ...conversation } = item
-    if (conversations.value.some((entry) => entry.id === conversation.id)) {
+    // 恢复服务端会话沿用原 id；若列表里已有同 id（软删竞态留下的旧占位），先移除占位，
+    // 否则改随机 id 后既无法拉取服务端消息，也会把原会话一直留在删除标记里。
+    if (conversation.serverBacked) {
+      const staleActive = activeId.value === conversation.id
+      conversations.value = conversations.value.filter((entry) => entry.id !== conversation.id)
+      if (staleActive) activeId.value = ''
+      void restoreSessionRemote(id).catch(() => undefined)
+    } else if (conversations.value.some((entry) => entry.id === conversation.id)) {
       conversation.id = newId()
     }
-    // 恢复的若是服务端会话，解除删除标记并补回消息
-    if (conversation.id === id) {
-      deletedSessionIds.value = deletedSessionIds.value.filter((entry) => entry !== id)
-    }
-    void restoreSessionRemote(id).catch(() => undefined)
+    deletedSessionIds.value = deletedSessionIds.value.filter((entry) => entry !== id)
     conversations.value = [conversation, ...conversations.value].slice(0, MAX_CONVERSATIONS)
     activeId.value = conversation.id
     if (!conversation.messages.length) void hydrateConversation(conversation.id)
@@ -1190,42 +1015,35 @@ export const useChatStore = defineStore('chat', () => {
     highlight.value = { id, ts: Date.now() }
   }
 
-  const notices = ref<NoticeItem[]>(loadNotices())
+  // 通知以数据库为准：页面只保留内存列表，不再写 localStorage
+  const notices = ref<NoticeItem[]>([])
   const unreadNotices = computed(() => notices.value.filter((item) => !item.read).length)
-
-  watch(
-    notices,
-    (list) => {
-      try {
-        window.localStorage.setItem(NOTICES_KEY, JSON.stringify(list.slice(0, 20)))
-      } catch {
-        /* localStorage 不可用时忽略 */
-      }
-    },
-    { deep: true },
-  )
+  /** 网络失败暂未入库的通知，下次同步时重试（仅本次页面会话有效） */
+  const pendingNotices: NoticeItem[] = []
 
   /**
    * 通知中心同步：服务端为准。
    *
-   * 历史版本通知只存在 localStorage：首次同步把本地条目补传后端，成功后打上
-   * 迁移标记，之后本地只作为离线缓存，不再回传（避免已删除的通知被“复活”）。
+   * 首次升级会把旧版 localStorage 里的通知补传数据库，全部成功后删除本地键；
+   * 之后通知只在数据库与当前页面内存中流转。
    */
   async function syncNoticesFromServer(): Promise<void> {
     let server: NoticeItem[] = []
     try {
       server = (await getNotices(50)).map((item) => ({ ...item })) as NoticeItem[]
     } catch {
-      // 后端不可达时继续用本地缓存，不阻塞页面
+      // 后端不可达时先用旧版本地通知兜底展示，不阻塞页面
+      const legacy = readLegacyNotices()
+      if (legacy.length && !notices.value.length) notices.value = legacy
       return
     }
-    if (!readNoticesMigrated()) {
-      const serverIds = new Set(server.map((item) => item.id))
-      const pending = loadNotices()
-        .filter((item) => !serverIds.has(item.id))
-        .slice(0, 20)
+    const serverIds = new Set(server.map((item) => item.id))
+    // 1) 历史本地通知一次性迁移入库
+    const legacy = readLegacyNotices()
+    if (legacy.length) {
       let allOk = true
-      for (const item of pending) {
+      for (const item of legacy) {
+        if (serverIds.has(item.id)) continue
         try {
           await createNotice({
             id: item.id,
@@ -1235,11 +1053,34 @@ export const useChatStore = defineStore('chat', () => {
             ts: item.ts,
           })
           server.push(item)
+          serverIds.add(item.id)
         } catch {
           allOk = false
         }
       }
-      if (allOk) markNoticesMigrated()
+      if (allOk) clearLegacyNotices()
+    }
+    // 2) 本次页面会话中网络失败的通知重试入库
+    for (let index = pendingNotices.length - 1; index >= 0; index -= 1) {
+      const item = pendingNotices[index]
+      if (serverIds.has(item.id)) {
+        pendingNotices.splice(index, 1)
+        continue
+      }
+      try {
+        await createNotice({
+          id: item.id,
+          type: item.type,
+          title: item.title,
+          detail: item.detail,
+          ts: item.ts,
+        })
+        server.push(item)
+        serverIds.add(item.id)
+        pendingNotices.splice(index, 1)
+      } catch {
+        /* 下次同步继续重试 */
+      }
     }
     notices.value = server.sort((left, right) => right.ts - left.ts).slice(0, 20)
   }
@@ -1248,7 +1089,8 @@ export const useChatStore = defineStore('chat', () => {
     const item: NoticeItem = { id: newId(), ts: Date.now(), type, title, detail, read: false }
     notices.value = [item, ...notices.value].slice(0, 20)
     void createNotice({ id: item.id, type, title, detail, ts: item.ts }).catch(() => {
-      /* 后端不可用时先留本地缓存，下次同步会补传 */
+      // 后端不可用时暂存页面内存，下次同步重试入库
+      pendingNotices.push(item)
     })
   }
 
@@ -1296,6 +1138,13 @@ export const useChatStore = defineStore('chat', () => {
       if (!parsed.file_id) {
         throw new Error(`附件「${item.name}」上传失败，请重试`)
       }
+      if (parsed.credit) {
+        try {
+          useAuthStore().applyCreditUsage(parsed.credit)
+        } catch {
+          /* 非标准环境（无 pinia）下忽略 */
+        }
+      }
       item.file_id = parsed.file_id
       ids.push(parsed.file_id)
     }
@@ -1323,11 +1172,13 @@ export const useChatStore = defineStore('chat', () => {
     return error instanceof DOMException && error.name === 'AbortError'
   }
 
-  /** 后端开启 API_TOKEN 后 401：弹窗收集令牌，写入 localStorage 供后续请求自动携带 */
+  /** 单机模式开启 API_TOKEN 后 401：弹窗收集令牌，写入 sessionStorage（仅当前标签页） */
   async function promptApiToken(): Promise<string | null> {
+    // 账号体系开启时 401 表示登录失效，不应再让用户填 API_TOKEN
+    if (useAuthStore().authEnabled) return null
     try {
       const { value } = await ElMessageBox.prompt(
-        '后端已开启访问鉴权（API_TOKEN），请输入访问令牌后重试。令牌会保存在本机浏览器。',
+        '后端已开启访问鉴权（API_TOKEN），请输入访问令牌后重试。令牌仅保存在当前标签页，关闭后自动清除。',
         '需要访问令牌',
         { confirmButtonText: '确认', cancelButtonText: '取消', inputType: 'password' },
       )
@@ -1477,6 +1328,8 @@ export const useChatStore = defineStore('chat', () => {
 
     const finishSuccess = (): void => {
       flushStream()
+      // 本轮回答已由后端写入数据库：后续删除/重算/重新生成需要同步操作服务端记录
+      if (conversation) conversation.serverBacked = true
       target.reconnecting = false
       target.reconnectAttempt = undefined
       target.status = 'success'
@@ -1490,6 +1343,9 @@ export const useChatStore = defineStore('chat', () => {
       }
       // 思考正文留到会话结束：折叠后仍可点开回看，落盘前会剥掉
       const anomalies = target.response?.anomalies ?? []
+      if (target.response?.timed_out) {
+        pushNotice('error', '本轮处理超时', '已输出已完成与未完成步骤，回复「继续」可在下一轮接着处理')
+      }
       if (anomalies.length) {
         pushNotice(
           'anomaly',
@@ -1500,6 +1356,17 @@ export const useChatStore = defineStore('chat', () => {
             .slice(0, 80),
         )
       }
+      // 本轮扣费明细：即时刷新顶栏积分胶囊；余额用完时提示一次
+      try {
+        const auth = useAuthStore()
+        const usage = target.response?.credit
+        auth.applyCreditUsage(usage)
+        if (usage && !usage.exempt && usage.credits !== null && usage.credits <= 0) {
+          pushNotice('error', '积分已用完', '请联系超级管理员分配积分后再继续使用 AI')
+        }
+      } catch {
+        /* 非标准环境（无 pinia）下忽略 */
+      }
     }
 
     const fail = (message: string): void => {
@@ -1509,6 +1376,17 @@ export const useChatStore = defineStore('chat', () => {
       target.reconnecting = false
       target.reconnectAttempt = undefined
       pushNotice('error', '请求执行失败', message.slice(0, 80))
+    }
+
+    // 积分用完：本地直接拦截，不发起请求（后端仍以 402 兜底）
+    try {
+      const auth = useAuthStore()
+      if (auth.authEnabled && auth.loggedIn && !auth.hasCredits) {
+        fail('积分不足，请联系超级管理员分配积分')
+        return false
+      }
+    } catch {
+      /* 非标准环境（无 pinia）下忽略 */
     }
 
     let authRetried = false
@@ -1527,7 +1405,11 @@ export const useChatStore = defineStore('chat', () => {
           authRetried = true
           const token = await promptApiToken()
           if (!token) {
-            fail('需要 API 访问令牌：可在「设置 → 数据管理」填写后重试')
+            fail(
+              useAuthStore().authEnabled
+                ? '登录已过期，请重新登录后再试'
+                : '需要 API 访问令牌：可在「设置 → 数据管理」填写后重试',
+            )
           } else {
             setApiToken(token)
             try {
@@ -1543,6 +1425,14 @@ export const useChatStore = defineStore('chat', () => {
               )
             }
           }
+        } else if (error instanceof ApiError && error.status === 402) {
+          // 积分不足：刷新余额并给出明确提示，不再重试
+          try {
+            void useAuthStore().refreshCredits()
+          } catch {
+            /* 忽略 */
+          }
+          fail(error.message || '积分不足，请联系超级管理员分配积分')
         } else {
           fail(error instanceof Error ? error.message : '请求失败，请稍后重试')
         }
@@ -1601,6 +1491,10 @@ export const useChatStore = defineStore('chat', () => {
     const ts = Date.now()
     const conv = activeConversation.value ?? conversations.value[0]
     if (!conv) return false
+    // 数据库会话首次打开的消息是异步拉的：发送前先补齐历史，避免新消息覆盖/丢失旧上下文展示
+    if (conv.serverBacked && !conv.messages.length) {
+      await hydrateConversation(conv.id)
+    }
     // 仅附件消息给一个默认问题，后端 ChatRequest.question 要求非空
     const question = text || (attachments?.length ? '请分析附件内容' : '')
     const quote = options?.quote
@@ -1797,6 +1691,27 @@ export const useChatStore = defineStore('chat', () => {
     const thinkingMode = target.thinkingMode ?? previousUser?.thinkingMode
     // 优先复用原始发送时的 context_seed；没有则按引用和任务续开重建
     const contextSeed = target.contextSeed ?? composeContextSeed(quote, conv.contextSeed)
+    // 数据库会话重新生成前先删掉旧轮次，避免刷新后旧回答和新回答同时出现
+    if (conv.serverBacked) {
+      const oldRequestIds = [
+        ...new Set(
+          [target.requestId, target.response?.request_id || ''].filter(
+            (value): value is string => Boolean(value),
+          ),
+        ),
+      ]
+      const oldSeq = target.turnSeq
+      if (oldRequestIds.length || oldSeq) {
+        try {
+          await deleteSessionTurns(conv.id, {
+            request_ids: oldRequestIds,
+            seqs: oldSeq ? [oldSeq] : [],
+          })
+        } catch {
+          /* 旧记录删除失败不阻断重新生成，刷新后以数据库为准 */
+        }
+      }
+    }
     conv.messages.splice(index, 1)
     const assistantId = newId()
     // 原位插入新的 pending 气泡：重试历史消息时回答不会跑到对话末尾
@@ -1893,8 +1808,27 @@ export const useChatStore = defineStore('chat', () => {
         conv.messages[index].role === 'user' && conv.messages[index + 1]?.role === 'assistant'
           ? 2
           : 1
+      const pair = conv.messages.slice(index, index + count)
+      const requestIds = [
+        ...new Set(
+          pair
+            .map((message) => message.requestId || message.response?.request_id || '')
+            .filter(Boolean),
+        ),
+      ]
+      const seqs = [
+        ...new Set(
+          pair
+            .map((message) => message.turnSeq)
+            .filter((seq): seq is number => typeof seq === 'number' && seq > 0),
+        ),
+      ]
       conv.messages.splice(index, count)
       conv.updatedAt = Date.now()
+      // 数据库是会话权威来源：不清服务端轮次的话刷新后这组问答会重新出现
+      if (conv.serverBacked && (requestIds.length || seqs.length)) {
+        void deleteSessionTurns(conv.id, { request_ids: requestIds, seqs }).catch(() => undefined)
+      }
       return true
     }
     return false
@@ -1947,22 +1881,28 @@ export const useChatStore = defineStore('chat', () => {
   // 本次页面会话中已尝试同步的删除记录，避免重复请求
   const flushedDeletedIds = new Set<string>()
 
-  /** 把浏览器里旧的删除记录补做服务端软删除，避免清缓存后这些会话重新出现。 */
+  /** 把浏览器里旧的删除记录补做服务端软删除，成功后清掉旧本地键。 */
   function flushDeletedSessionsToServer(): void {
+    if (!deletedSessionIds.value.length) return
     for (const id of deletedSessionIds.value) {
       if (flushedDeletedIds.has(id)) continue
       flushedDeletedIds.add(id)
-      void deleteSessionRemote(id).catch(() => flushedDeletedIds.delete(id))
+      void deleteSessionRemote(id)
+        .then(() => {
+          if (deletedSessionIds.value.every((entry) => flushedDeletedIds.has(entry))) {
+            clearLegacyDeletedIds()
+          }
+        })
+        .catch(() => flushedDeletedIds.delete(id))
     }
   }
 
   /**
    * 服务端会话同步：侧栏以数据库为准。
    *
-   * 后端 /sessions 列出 chat_session，本地只保留两类不在数据库里的会话：
-   * 刚创建还没提问的新对话、定时任务专属对话。服务端会话先以空消息占位进侧栏，
-   * 点开时再按需拉取 /sessions/{id}/turns，避免启动时把全部历史消息一次性灌进浏览器。
-   * 本地删掉的会话用 deletedSessionIds 记录，防止下次同步又“复活”。
+   * 后端 /sessions 列出 chat_session；服务端会话先以空消息占位进侧栏，
+   * 点开时再按需拉取 /sessions/{id}/turns（含完整回答响应），不再把消息缓存到浏览器。
+   * 本地只保留刚创建还没提问的新对话、定时任务专属对话。
    */
   async function syncSessionsFromServer(): Promise<number> {
     if (syncingSessions.value) return 0
@@ -2007,24 +1947,36 @@ export const useChatStore = defineStore('chat', () => {
         })
         added += 1
       }
-      if (!added) return 0
 
-      conversations.value = pruneEmptyConversations(conversations.value)
-      if (conversations.value.length > MAX_CONVERSATIONS) {
-        const active = activeConversation.value
-        const kept = [...conversations.value]
+      // 服务端空会话不保留，但保留当前会话，避免“新建对话”按钮失灵
+      const active = activeConversation.value
+      let kept = conversations.value.filter(
+        (conv) => conv.serverBacked || conv.messages.length > 0 || conv.id === active?.id,
+      )
+      if (kept.length > MAX_CONVERSATIONS) {
+        kept = [...kept]
           .sort((a, b) => b.updatedAt - a.updatedAt)
           .slice(0, MAX_CONVERSATIONS)
         if (active && !kept.some((item) => item.id === active.id)) kept.push(active)
-        conversations.value = kept
       }
-      if (!conversations.value.some((item) => item.id === activeId.value)) {
-        activeId.value = conversations.value[0]?.id ?? ''
+      const changed = added > 0 || kept.length !== conversations.value.length
+      conversations.value = kept
+
+      // 刷新后同一标签页恢复上次打开的数据库会话；如果用户已经开始新提问则不打扰
+      if (
+        rememberedActiveId &&
+        activeId.value !== rememberedActiveId &&
+        !activeConversation.value?.messages.length
+      ) {
+        const target = conversations.value.find((item) => item.id === rememberedActiveId)
+        if (target?.serverBacked) {
+          activeId.value = target.id
+          void hydrateConversation(target.id)
+        }
       }
-      persistConversations()
-      return added
+      return changed ? added : 0
     } catch {
-      // 后端不可用时保持本地视图，不清空已有对话
+      // 后端不可用时保持当前页面已有视图，不清空
       return 0
     } finally {
       syncingSessions.value = false
@@ -2037,25 +1989,36 @@ export const useChatStore = defineStore('chat', () => {
     if (!conv || !conv.serverBacked) return false
     if (conv.messages.some((message) => message.status === 'pending')) return false
     if (conv.messages.length) return true
-    try {
-      const { turns } = await getSessionTurns(id, 100)
-      if (!turns.length) return false
-      // 请求期间用户可能已开始提问：出现 pending 消息就不覆盖
-      if (conv.messages.some((message) => message.status === 'pending')) return false
-      const messages = turnsToMessages(id, turns)
-      conv.messages = messages
-      if (!conv.title || conv.title === '新对话' || conv.title === '对话') {
-        conv.title = title?.trim() || titleFromMessages(messages)
+    const inflight = hydratePromises.get(id)
+    if (inflight) return inflight
+    hydratingIds.value = { ...hydratingIds.value, [id]: true }
+    const task = (async () => {
+      try {
+        const { turns } = await getSessionTurns(id, 100)
+        if (!turns.length) return false
+        // 请求期间用户可能已开始提问：出现 pending 消息就不覆盖
+        if (conv.messages.some((message) => message.status === 'pending')) return false
+        const messages = turnsToMessages(id, turns)
+        conv.messages = messages
+        if (!conv.title || conv.title === '新对话' || conv.title === '对话') {
+          conv.title = title?.trim() || titleFromMessages(messages)
+        }
+        const firstTs = messages[0]?.ts
+        if (firstTs) conv.createdAt = Math.min(conv.createdAt, firstTs)
+        conv.serverBacked = true
+        return true
+      } catch {
+        // 网络失败时保留占位会话，下次点开可重试
+        return false
+      } finally {
+        const next = { ...hydratingIds.value }
+        delete next[id]
+        hydratingIds.value = next
+        hydratePromises.delete(id)
       }
-      const firstTs = messages[0]?.ts
-      if (firstTs) conv.createdAt = Math.min(conv.createdAt, firstTs)
-      conv.serverBacked = true
-      persistConversations()
-      return true
-    } catch {
-      // 网络失败时保留占位会话，下次点开可重试
-      return false
-    }
+    })()
+    hydratePromises.set(id, task)
+    return task
   }
 
   /** 保证 id 对应的会话存在：服务端搜索结果、历史点击都能直接打开数据库里的会话。 */
@@ -2076,6 +2039,7 @@ export const useChatStore = defineStore('chat', () => {
   }
   function clearNotices(): void {
     notices.value = []
+    pendingNotices.splice(0, pendingNotices.length)
     void clearNoticesRemote().catch(() => {
       /* 失败时下次同步会从服务端拉回，避免“假清空” */
     })
@@ -2083,6 +2047,7 @@ export const useChatStore = defineStore('chat', () => {
 
   return {
     messages,
+    activeHydrating,
     conversations,
     sortedConversations,
     activeConversationId,

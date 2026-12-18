@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 from sqlalchemy import text
 
 from app.core import db
+from app.core.anomalies import to_float
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,16 @@ _ensure_lock = threading.Lock()
 _ensured = False
 
 _PREVIEW_NOISE = ("**", "#", "---", "```", "|")
+
+# prompt_sections 短期缓存（30 秒）：同问句短时间内重复生成报告不重复查库；任何写操作立即失效
+_PROMPT_TTL_SEC = 30.0
+_prompt_cache: dict[str, tuple[float, tuple[str, str]]] = {}
+_prompt_lock = threading.Lock()
+
+
+def _invalidate_prompt_cache() -> None:
+    with _prompt_lock:
+        _prompt_cache.clear()
 
 
 def _ensure_table() -> bool:
@@ -52,11 +64,14 @@ def _ensure_table() -> bool:
                         "suggestions JSON NULL, "
                         "rating VARCHAR(8) NOT NULL, "
                         "reason VARCHAR(200) NOT NULL DEFAULT '', "
+                        "advice_quality VARCHAR(16) NOT NULL DEFAULT '', "
+                        "adopted VARCHAR(16) NOT NULL DEFAULT '', "
+                        "outcome VARCHAR(16) NOT NULL DEFAULT '', "
                         "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                         "INDEX idx_rating_created (rating, created_at))"
                     )
                 )
-                # 老库补 owner_id：撤回答反馈时按账号隔离，避免越权删除他人记录
+                # 老库补列：owner_id（账号隔离）、建议评价/采纳/效果回填
                 exists = conn.execute(
                     text(
                         "SELECT column_name FROM information_schema.columns "
@@ -70,6 +85,45 @@ def _ensure_table() -> bool:
                         text(
                             f"ALTER TABLE {_TABLE} "
                             "ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT '' AFTER request_id"
+                        )
+                    )
+                for column, ddl in (
+                    ("advice_quality", "VARCHAR(16) NOT NULL DEFAULT '' AFTER reason"),
+                    ("adopted", "VARCHAR(16) NOT NULL DEFAULT '' AFTER advice_quality"),
+                    ("outcome", "VARCHAR(16) NOT NULL DEFAULT '' AFTER adopted"),
+                ):
+                    found = conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = DATABASE() AND table_name = :table "
+                            "AND column_name = :column"
+                        ),
+                        {"table": _TABLE, "column": column},
+                    ).fetchall()
+                    if not found:
+                        conn.execute(
+                            text(f"ALTER TABLE {_TABLE} ADD COLUMN {column} {ddl}")
+                        )
+                # 老库/迁移脚本里 rating 曾是 TINYINT(1=好 0=差)，本模块按 good/bad 存，统一成字符串
+                rating_type = conn.execute(
+                    text(
+                        "SELECT data_type FROM information_schema.columns "
+                        "WHERE table_schema = DATABASE() AND table_name = :table "
+                        "AND column_name = 'rating'"
+                    ),
+                    {"table": _TABLE},
+                ).scalar()
+                if rating_type and str(rating_type).lower() not in {"varchar", "char"}:
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE {_TABLE} "
+                            "MODIFY COLUMN rating VARCHAR(8) NOT NULL DEFAULT 'good'"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            f"UPDATE {_TABLE} SET rating = CASE rating "
+                            "WHEN '1' THEN 'good' WHEN '0' THEN 'bad' ELSE 'good' END"
                         )
                     )
             _ensured = True
@@ -125,6 +179,7 @@ def save_feedback(
                     "reason": (reason or "")[:200],
                 },
             )
+        _invalidate_prompt_cache()
         return True
     except Exception as exc:
         logger.warning("反馈写入失败：%s", exc)
@@ -139,7 +194,7 @@ def _fetch(rating: str, limit: int) -> list[dict[str, Any]]:
             rows = (
                 conn.execute(
                     text(  # noqa: S608 - 常量表名与白名单 rating
-                        f"SELECT question, suggestions, reason FROM {_TABLE} "
+                        f"SELECT question, suggestions, reason, advice_quality, adopted, outcome FROM {_TABLE} "
                         "WHERE rating = :rating ORDER BY id DESC LIMIT :n"
                     ),
                     {"rating": rating, "n": limit * 4},
@@ -160,6 +215,9 @@ def _fetch(rating: str, limit: int) -> list[dict[str, Any]]:
                 "question": str(row["question"] or ""),
                 "suggestions": [str(item) for item in suggestions if str(item).strip()],
                 "reason": str(row["reason"] or ""),
+                "advice_quality": str(row["advice_quality"] or ""),
+                "adopted": str(row["adopted"] or ""),
+                "outcome": str(row["outcome"] or ""),
             }
         )
     return out
@@ -173,9 +231,25 @@ def _overlap(question: str, entry: dict[str, Any]) -> int:
 
 
 def select_examples(question: str) -> list[str]:
-    """挑与当前问题最相关的历史好评建议，作为生成 few-shot。"""
-    entries = [e for e in _fetch("good", MAX_EXAMPLES) if e["suggestions"]]
-    entries.sort(key=lambda e: _overlap(question, e), reverse=True)
+    """挑与当前问题最相关的历史好评建议，作为生成 few-shot。
+
+    「已照做且效果变好」的优先，「照做后变差」的直接不进正例（避免把坏建议当范本）；
+    被标注「太空泛/不适用」的也降权，保证 few-shot 越用越准。
+    """
+    entries = [
+        e
+        for e in _fetch("good", MAX_EXAMPLES)
+        if e["suggestions"] and e.get("outcome") != "worse"
+    ]
+    def _score(entry: dict[str, Any]) -> int:
+        score = _overlap(question, entry)
+        if entry.get("adopted") == "yes" and entry.get("outcome") == "better":
+            score += 50
+        if entry.get("advice_quality") in {"vague", "irrelevant"}:
+            score -= 30
+        return score
+
+    entries.sort(key=_score, reverse=True)
     picked: list[str] = []
     for entry in entries:
         for suggestion in entry["suggestions"]:
@@ -187,9 +261,11 @@ def select_examples(question: str) -> list[str]:
 
 
 def recent_negatives() -> list[str]:
-    """最近的点踩建议原文（去重），作为"避免雷同"负例。"""
+    """最近的点踩建议原文（去重）；被标注「太空泛/不适用」的优先当负例。"""
     picked: list[str] = []
-    for entry in _fetch("bad", MAX_NEGATIVES):
+    entries = _fetch("bad", MAX_NEGATIVES)
+    entries.sort(key=lambda entry: 0 if entry.get("advice_quality") in {"vague", "irrelevant"} else 1)
+    for entry in entries:
         for suggestion in entry["suggestions"]:
             if suggestion not in picked:
                 picked.append(suggestion)
@@ -199,21 +275,43 @@ def recent_negatives() -> list[str]:
 
 
 def prompt_sections(question: str) -> tuple[str, str]:
-    """返回 (好评示例段, 负例段)，无内容时均为空字符串（不进提示词）。"""
+    """返回 (好评示例段, 负例段)；30 秒内相同问句直接复用上次结果。"""
+    key = (question or "").strip()[:200]
+    now = time.time()
+    with _prompt_lock:
+        hit = _prompt_cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    value = _prompt_sections_uncached(question)
+    with _prompt_lock:
+        if len(_prompt_cache) > 256:
+            _prompt_cache.clear()
+        _prompt_cache[key] = (now + _PROMPT_TTL_SEC, value)
+    return value
+
+
+def _prompt_sections_uncached(question: str) -> tuple[str, str]:
     examples = select_examples(question)
     negatives = recent_negatives()
+    # 照做后效果变差的建议：不是"表述雷同"问题，而是方向错了，单独提示不要重复
+    harmful = [
+        suggestion
+        for entry in _fetch("good", MAX_NEGATIVES)
+        if entry.get("outcome") == "worse"
+        for suggestion in entry["suggestions"]
+        if suggestion and suggestion not in negatives
+    ][:MAX_NEGATIVES]
     good = (
         "用户好评的历史建议（风格参考，不要照抄）：\n"
         + "\n".join(f"- {item}" for item in examples)
         if examples
         else ""
     )
-    bad = (
-        "以下表述曾被用户点踩，不要给出雷同建议：\n"
-        + "\n".join(f"- {item}" for item in negatives)
-        if negatives
-        else ""
-    )
+    bad_lines = [f"- {item}" for item in negatives]
+    bad_lines += [f"- {item}" for item in harmful]
+    bad = ""
+    if bad_lines:
+        bad = "以下表述曾被用户点踩或执行后效果变差，不要给出雷同建议：\n" + "\n".join(bad_lines)
     if len(good) > MAX_SECTION_CHARS:
         good = good[:MAX_SECTION_CHARS]
     if len(bad) > MAX_SECTION_CHARS:
@@ -237,23 +335,103 @@ def _clean_preview(answer: str, limit: int = 120) -> str:
     return text_out[:limit]
 
 
+ADVICE_QUALITIES = ("actionable", "vague", "irrelevant")
+ADOPTED_VALUES = ("yes", "no")
+OUTCOME_VALUES = ("better", "flat", "worse")
+
+
 def stats() -> dict[str, Any]:
-    """反馈统计（设置页/看板可用）。"""
+    """反馈统计（设置页/看板可用）：好评率 + 建议可执行率。"""
+    empty = {
+        "enabled": False,
+        "good": 0,
+        "bad": 0,
+        "advice_total": 0,
+        "actionable": 0,
+        "vague": 0,
+        "irrelevant": 0,
+        "actionable_rate": None,
+        "adopted": 0,
+        "better": 0,
+    }
     if not _ensure_table():
-        return {"enabled": False, "good": 0, "bad": 0}
+        return empty
     try:
         with db.get_read_engine().connect() as conn:
-            rows = conn.execute(
-                text(f"SELECT rating, COUNT(*) AS n FROM {_TABLE} GROUP BY rating")
-            ).mappings().all()
+            row = (
+                conn.execute(
+                    text(
+                        f"SELECT SUM(rating = 'good') AS good, SUM(rating = 'bad') AS bad, "
+                        "SUM(advice_quality = 'actionable') AS actionable, "
+                        "SUM(advice_quality = 'vague') AS vague, "
+                        "SUM(advice_quality = 'irrelevant') AS irrelevant, "
+                        "SUM(advice_quality <> '') AS advice_total, "
+                        "SUM(adopted = 'yes') AS adopted, "
+                        "SUM(outcome = 'better') AS better "
+                        f"FROM {_TABLE}"
+                    )
+                )
+                .mappings()
+                .first()
+            )
     except Exception:
-        return {"enabled": False, "good": 0, "bad": 0}
-    counts = {str(row["rating"]): int(row["n"]) for row in rows}
+        return empty
+    if not row:
+        return {**empty, "enabled": True}
+    def _n(key: str) -> int:
+        return int(to_float(row[key]) or 0)
+
+    advice_total = _n("advice_total")
+    actionable = _n("actionable")
     return {
         "enabled": True,
-        "good": counts.get("good", 0),
-        "bad": counts.get("bad", 0),
+        "good": _n("good"),
+        "bad": _n("bad"),
+        "advice_total": advice_total,
+        "actionable": actionable,
+        "vague": _n("vague"),
+        "irrelevant": _n("irrelevant"),
+        "actionable_rate": round(actionable / advice_total, 4) if advice_total else None,
+        "adopted": _n("adopted"),
+        "better": _n("better"),
     }
+
+
+def update_record(
+    record_id: int,
+    advice_quality: str | None = None,
+    adopted: str | None = None,
+    outcome: str | None = None,
+) -> bool:
+    """回填单条反馈的「建议评价 / 是否照做 / 实际效果」，空串表示清除。"""
+    if not _ensure_table():
+        return False
+    fields: dict[str, str] = {}
+    for name, value, allowed in (
+        ("advice_quality", advice_quality, ADVICE_QUALITIES),
+        ("adopted", adopted, ADOPTED_VALUES),
+        ("outcome", outcome, OUTCOME_VALUES),
+    ):
+        if value is None:
+            continue
+        clean = str(value).strip()
+        if clean and clean not in allowed:
+            raise ValueError(f"{name} 取值非法：{clean}")
+        fields[name] = clean
+    if not fields:
+        return False
+    assignments = ", ".join(f"{name} = :{name}" for name in fields)
+    try:
+        with db.get_rw_engine().begin() as conn:
+            result = conn.execute(
+                text(f"UPDATE {_TABLE} SET {assignments} WHERE id = :record_id"),
+                {**fields, "record_id": int(record_id)},
+            )
+            _invalidate_prompt_cache()
+            return bool(result.rowcount)
+    except Exception as exc:
+        logger.warning("反馈回填失败：%s", exc)
+        return False
 
 
 def list_records(
@@ -304,8 +482,9 @@ def list_records(
             rows = (
                 conn.execute(
                     text(  # noqa: S608 - 常量表名，rating 走白名单
-                        "SELECT id, request_id, question, answer, suggestions, rating, "
-                        f"reason, created_at FROM {_TABLE} {where}"
+                        "SELECT id, request_id, owner_id, question, answer, suggestions, rating, "
+                        "reason, advice_quality, adopted, outcome, created_at "
+                        f"FROM {_TABLE} {where}"
                         "ORDER BY id DESC LIMIT :limit OFFSET :offset"
                     ),
                     params,
@@ -315,6 +494,14 @@ def list_records(
             )
     except Exception:
         return {**empty, **totals, "items": []}
+    # 把提交反馈的账号 ID 翻成用户名，设置页直接展示「谁点的踩」
+    users: dict[str, Any] = {}
+    try:
+        from app.core import auth as auth_store
+
+        users = {str(user.id): user for user in auth_store.list_users()}
+    except Exception:
+        users = {}
     items: list[dict[str, Any]] = []
     # 多取一条用于判断是否还有下一页，避免额外 count 查询
     for row in rows[:limit]:
@@ -323,15 +510,35 @@ def list_records(
         except (TypeError, ValueError):
             suggestions = []
         created = row["created_at"]
+        owner_id = str(row.get("owner_id") or "")
+        owner = users.get(owner_id)
+        if owner_id == "local":
+            owner_name = "本地用户"
+            owner_role = ""
+        elif owner is not None:
+            owner_name = str(owner.username)
+            owner_role = str(owner.role or "")
+        elif owner_id:
+            owner_name = "已删除账号"
+            owner_role = ""
+        else:
+            owner_name = ""
+            owner_role = ""
         items.append(
             {
                 "id": int(row["id"]),
                 "request_id": str(row["request_id"] or ""),
+                "owner_id": owner_id,
+                "owner_name": owner_name,
+                "owner_role": owner_role,
                 "question": str(row["question"] or ""),
                 "answer": _clean_preview(str(row["answer"] or "")),
                 "suggestions": [str(item) for item in suggestions if str(item).strip()][:4],
                 "rating": str(row["rating"] or ""),
                 "reason": str(row["reason"] or ""),
+                "advice_quality": str(row["advice_quality"] or ""),
+                "adopted": str(row["adopted"] or ""),
+                "outcome": str(row["outcome"] or ""),
                 "created_at": created.strftime("%Y-%m-%d %H:%M:%S")
                 if hasattr(created, "strftime")
                 else str(created or ""),
@@ -357,6 +564,7 @@ def delete_record(record_id: int) -> bool:
             result = conn.execute(
                 text(f"DELETE FROM {_TABLE} WHERE id = :id"), {"id": int(record_id)}
             )
+            _invalidate_prompt_cache()
             return int(result.rowcount or 0) > 0
     except Exception:
         logger.warning("删除反馈失败 id=%s", record_id, exc_info=True)
@@ -379,6 +587,7 @@ def delete_by_request(request_id: str, owner_id: str = "") -> int:
             params["owner"] = owner_id
         with db.get_rw_engine().begin() as conn:
             result = conn.execute(text(sql), params)
+            _invalidate_prompt_cache()
             return int(result.rowcount or 0)
     except Exception:
         logger.warning("撤回答反馈失败 request_id=%s", key, exc_info=True)
@@ -394,6 +603,7 @@ def clear_records(rating: str) -> int:
             result = conn.execute(
                 text(f"DELETE FROM {_TABLE} WHERE rating = :rating"), {"rating": rating}
             )
+            _invalidate_prompt_cache()
             return int(result.rowcount or 0)
     except Exception:
         logger.warning("清空反馈失败 rating=%s", rating, exc_info=True)

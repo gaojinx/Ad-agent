@@ -9,6 +9,9 @@ metrics:
     threshold_op: lt
     level: low
     table_name: ad_stat
+    # 小样本闸门：曝光不足 1000 时不判 CTR 异常（避免个别曝光抖动被当成素材问题）
+    min_sample_field: impression
+    min_sample: 1000
 
   cpl:
     display_name: 线索成本
@@ -20,6 +23,8 @@ metrics:
     threshold_op: gt
     level: high
     table_name: ad_stat
+    min_sample_field: leads
+    min_sample: 3
 
   cvr:
     display_name: 转化率
@@ -31,6 +36,8 @@ metrics:
     threshold_op: lt
     level: low
     table_name: ad_stat
+    min_sample_field: click
+    min_sample: 30
 
   cpm:
     display_name: 千次曝光成本
@@ -42,6 +49,8 @@ metrics:
     threshold_op: gt
     level: high
     table_name: ad_stat
+    min_sample_field: impression
+    min_sample: 1000
 
   roi:
     display_name: 投产比
@@ -53,6 +62,8 @@ metrics:
     threshold_op: lt
     level: low
     table_name: ad_stat
+    min_sample_field: cost
+    min_sample: 300
 
   cost:
     display_name: 消耗

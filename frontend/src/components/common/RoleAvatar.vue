@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
+import type { AuthRole } from '@/api/types'
+import { ROLE_LABELS } from '@/utils/credits'
+
 /**
- * 账号头像：管理员与普通用户用两套明确不同的视觉。
- * - 管理员：靛紫渐变圆角方块 + 金色描边 + 皇冠图形（权重感，紫色为管理员专属）
+ * 账号头像：三种身份用三套明确不同的视觉。
+ * - 超级管理员：金橙渐变圆角方块 + 金色描边 + 加冕皇冠（最高权限）
+ * - 管理员：靛紫渐变圆角方块 + 金色描边 + 皇冠
  * - 普通用户：圆形，按用户名稳定取一组冷/暖渐变（蓝 / 青 / 绿 / 橙 / 玫红），白色首字母
  * 同一个人换页面颜色不变；只依赖用户名与角色，任何列表里都能直接复用。
  */
 const props = withDefaults(
   defineProps<{
     name?: string
-    role?: 'admin' | 'user'
+    role?: AuthRole
     size?: number
   }>(),
   { name: '', role: 'user', size: 26 },
@@ -25,8 +29,11 @@ const USER_GRADIENTS: Array<[string, string]> = [
   ['#f43f5e', '#be123c'],
 ]
 
-const isAdmin = computed(() => props.role === 'admin')
-const title = computed(() => `${props.name || '未命名账号'} · ${isAdmin.value ? '管理员' : '普通用户'}`)
+const isSuper = computed(() => props.role === 'super_admin')
+const isAdmin = computed(() => props.role === 'admin' || isSuper.value)
+const title = computed(
+  () => `${props.name || '未命名账号'} · ${ROLE_LABELS[props.role] ?? ROLE_LABELS.user}`,
+)
 
 /** 用户名稳定映射到一档配色，同账号在各页面保持一致 */
 const userGradient = computed(() => {
@@ -42,18 +49,26 @@ const sizeStyle = computed(
   () =>
     ({
       '--avatar-size': `${props.size}px`,
-      ...(isAdmin.value
-        ? { '--avatar-from': '#4f46e5', '--avatar-to': '#a855f7' }
-        : { '--avatar-from': userGradient.value[0], '--avatar-to': userGradient.value[1] }),
+      ...(isSuper.value
+        ? { '--avatar-from': '#f59e0b', '--avatar-to': '#b45309' }
+        : isAdmin.value
+          ? { '--avatar-from': '#4f46e5', '--avatar-to': '#a855f7' }
+          : { '--avatar-from': userGradient.value[0], '--avatar-to': userGradient.value[1] }),
     }) as Record<string, string>,
 )
 </script>
 
 <template>
-  <span class="role-avatar" :class="isAdmin ? 'role-admin' : 'role-user'" :style="sizeStyle" :title="title">
+  <span
+    class="role-avatar"
+    :class="isSuper ? 'role-super' : isAdmin ? 'role-admin' : 'role-user'"
+    :style="sizeStyle"
+    :title="title"
+  >
     <svg v-if="isAdmin" class="role-avatar-glyph" viewBox="0 0 24 24" aria-hidden="true">
       <path d="M4.6 18.4h14.8l-1.3-9.6-4.55 3.35L12 4.6l-1.55 7.55L5.9 8.8z" />
       <rect x="4.6" y="19.6" width="14.8" height="1.9" rx="0.95" />
+      <circle v-if="isSuper" cx="12" cy="11.4" r="1.5" fill="#7c2d12" />
     </svg>
     <svg v-else class="role-avatar-glyph is-user" viewBox="0 0 24 24" aria-hidden="true">
       <circle cx="12" cy="8.5" r="3.95" />
@@ -111,6 +126,20 @@ const sizeStyle = computed(
   box-shadow:
     inset 0 0 0 1px rgba(251, 191, 36, 0.62),
     0 3px 9px rgba(79, 70, 229, 0.34);
+}
+
+/* 超级管理员：同款圆角方块，金色高光更亮，便于和普通管理员区分 */
+.role-super {
+  border-radius: calc(var(--avatar-size) * 0.36);
+  box-shadow:
+    inset 0 0 0 1.5px rgba(254, 243, 199, 0.85),
+    0 1px 3px rgba(180, 83, 9, 0.45);
+}
+
+.role-super:hover {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(254, 243, 199, 1),
+    0 3px 10px rgba(180, 83, 9, 0.42);
 }
 
 /* 普通用户：正圆 + 白色内描边 */

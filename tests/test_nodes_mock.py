@@ -667,8 +667,8 @@ def test_anomaly_probe_uses_deterministic_query(monkeypatch):
                 {
                     "plan_id": 1003,
                     "plan_name": "抖音-线索-03",
-                    "cost": 150.0,
-                    "leads": 1,
+                    "cost": 450.0,
+                    "leads": 3,
                     "cpl": 150.0,
                 }
             ],
@@ -847,14 +847,14 @@ def test_anomaly_probe_merges_anomalies_only(monkeypatch):
                 {
                     "plan_id": 1003,
                     "plan_name": "抖音-线索-03",
-                    "cost": 150.0,
-                    "leads": 1,
+                    "cost": 450.0,
+                    "leads": 3,
                     "cpl": 150.0,
                 }
             ],
         ),
     )
-    user_rows = [{"plan_name": "抖音-线索-03", "cost": 150.0}]
+    user_rows = [{"plan_name": "抖音-线索-03", "cost": 450.0}]
     state = {
         "question": "昨天有没有线索成本异常的计划",
         "original_question": "昨天有没有线索成本异常的计划",

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from app.config import context_budget, get_settings
 from app.core import db, nodes
@@ -130,6 +130,36 @@ def _rw_engine():
 
 # chat_turn 是否已补上 request_id 列（历史追踪码需要落库才能回看）
 _request_id_column_ready: bool | None = None
+# chat_turn 是否已补上 response_json 列（完整回答响应落库，历史回看还原结果表格/追问）
+_response_json_ready: bool | None = None
+
+
+def ensure_turn_response_column() -> bool:
+    """确保 chat_turn 有 response_json 列（老库自动 ALTER，失败则降级为只存文本）。"""
+    global _response_json_ready
+    if _response_json_ready is not None:
+        return _response_json_ready
+    try:
+        with _rw_engine().begin() as conn:
+            exists = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chat_turn' "
+                    "AND COLUMN_NAME = 'response_json'"
+                )
+            ).scalar()
+            if not exists:
+                conn.execute(
+                    text(
+                        "ALTER TABLE chat_turn ADD COLUMN response_json MEDIUMTEXT NULL "
+                        "COMMENT '完整回答响应 JSON（历史回看还原卡片）'"
+                    )
+                )
+        _response_json_ready = True
+    except Exception as exc:  # 数据库不可用/无 ALTER 权限：不影响主流程
+        logger.warning("chat_turn 响应 JSON 列检查失败，历史回看暂只存文本：%s", exc)
+        _response_json_ready = False
+    return _response_json_ready
 
 
 def ensure_turn_request_id_column() -> bool:
@@ -534,32 +564,60 @@ def _aged_turns(context: SessionContext, keep: int) -> list[Turn]:
     ]
 
 
-def _summarize_turns(context: SessionContext, aged: list[Turn]) -> tuple[str, str]:
-    """旧轮次压缩：优先当前模型，失败时用抽取式摘要兜底。"""
+def _summarize_turns(
+    context: SessionContext, aged: list[Turn], user_id: str = ""
+) -> tuple[str, str]:
+    """旧轮次压缩：优先当前模型，失败时用抽取式摘要兜底。
+
+    user_id 非空时按归属账号计费：调用前确认仍有可用额度（余额不足直接退回抽取式摘要，
+    不发起免费模型调用），调用后把本次 usage 按模型权重记入用户流水。
+    """
     limits = context_budget()
     max_chars = limits["summary_chars"]
     turns_text = "\n".join(
         f"问:{turn.question[:300]} 答:{(turn.answer or turn.sql or '')[:500]}"
         for turn in aged[-40:]
     )[:16000]
+    owner = (user_id or "").strip()
     if llm_client.available:
-        try:
-            raw = llm_client.chat(
-                "你是会话摘要助手，只输出纯文本摘要。",
-                render_prompt(
-                    "summarize_session",
-                    old_summary=(context.summary or "无")[:max_chars],
-                    turns=turns_text or "无",
-                    max_chars=str(max_chars),
-                ),
-                temperature=0.1,
-                max_tokens=min(4000, max(300, max_chars)),
-            )
-            summary = (raw or "").strip()[:max_chars]
-            if summary:
-                return summary, "llm"
-        except Exception:
-            pass
+        allowed = True
+        if owner:
+            try:
+                from app.core import credits
+
+                credits.ensure_can_use(owner)
+            except Exception:  # noqa: BLE001 - 余额不足/存储不可用：跳过模型摘要，改用抽取式
+                allowed = False
+        if allowed:
+            try:
+                raw = llm_client.chat(
+                    "你是会话摘要助手，只输出纯文本摘要。",
+                    render_prompt(
+                        "summarize_session",
+                        old_summary=(context.summary or "无")[:max_chars],
+                        turns=turns_text or "无",
+                        max_chars=str(max_chars),
+                    ),
+                    temperature=0.1,
+                    max_tokens=min(4000, max(300, max_chars)),
+                )
+                if owner:
+                    try:
+                        from app.core import credits
+
+                        credits.bill_ai_usage(
+                            owner,
+                            getattr(llm_client, "last_usage", None),
+                            model_info=getattr(llm_client, "last_call_model", None),
+                            note="后台会话摘要压缩",
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 计费失败不打断摘要
+                        logger.warning("后台会话摘要压缩计费失败 user=%s：%s", owner, exc)
+                summary = (raw or "").strip()[:max_chars]
+                if summary:
+                    return summary, "llm"
+            except Exception:
+                pass
     lines = [
         f"{turn.question[:80]} → {(turn.answer or turn.sql or '')[:120]}"
         for turn in aged[-12:]
@@ -581,7 +639,9 @@ def _apply_summary(context: SessionContext, summary: str, cutoff: int) -> None:
     _memory_put(context.session_id, context)
 
 
-def compact_context(session_id: str | None, *, keep: int = 4) -> bool:
+def compact_context(
+    session_id: str | None, *, keep: int = 4, owner_id: str = ""
+) -> bool:
     """同步压缩一个会话的旧轮次；返回是否产生了新摘要。"""
     context = load(session_id)
     if context is None:
@@ -589,7 +649,7 @@ def compact_context(session_id: str | None, *, keep: int = 4) -> bool:
     aged = _aged_turns(context, max(2, keep))
     if not aged:
         return False
-    summary, _source = _summarize_turns(context, aged)
+    summary, _source = _summarize_turns(context, aged, owner_id)
     if not summary:
         return False
     _apply_summary(context, summary, aged[-1].seq)
@@ -599,7 +659,7 @@ def compact_context(session_id: str | None, *, keep: int = 4) -> bool:
 _compacting: set[str] = set()
 
 
-def _compact_async(context: SessionContext) -> bool:
+def _compact_async(context: SessionContext, *, owner_id: str = "") -> bool:
     """超过模型窗口预算时后台压缩；同一会话只允许一个压缩任务。"""
     if not _needs_compaction(context):
         return False
@@ -620,7 +680,7 @@ def _compact_async(context: SessionContext) -> bool:
             batch = _aged_turns(current, 4)
             if not batch:
                 return
-            summary, _source = _summarize_turns(current, batch)
+            summary, _source = _summarize_turns(current, batch, owner_id)
             if summary:
                 _apply_summary(current, summary, batch[-1].seq)
         finally:
@@ -644,13 +704,14 @@ def prepare_for_prompt(
     context = load(session_id, owner_id)
     compacted = False
     compacting = False
+    billing_owner = (owner_id or "").strip()
     if context is not None:
         if _over_budget(context) and _aged_turns(context, 4):
             # 已经硬溢出：先同步压缩，避免本轮直接丢掉旧轮次。
-            compacted = compact_context(session_id, keep=4)
+            compacted = compact_context(session_id, keep=4, owner_id=billing_owner)
             context = load(session_id, owner_id) or context
         else:
-            compacting = _compact_async(context)
+            compacting = _compact_async(context, owner_id=billing_owner)
     history, summary = build_history(context)
     meta = _context_meta(context, compressed=compacted)
     meta["compacting"] = compacting
@@ -714,7 +775,21 @@ def compact_messages(
 
 
 # ---------------------------------------------------------------- 内存 L1
+def _l1_cache_enabled() -> bool:
+    """L1 进程内会话缓存只适合单 worker。
+
+    配置 REDIS_URL（多 worker 模式）时禁用 L1：不同 worker 的写入彼此不可见，
+    保留缓存会出现「A 缓存了旧上下文、B 追加了新轮次、A 继续读旧值」的串轮次问题，
+    此时统一读穿透到 MySQL（上下文本身有持久化，性能可接受）。
+    """
+    from app.core import shared_state
+
+    return shared_state.get_redis() is None
+
+
 def _memory_get(session_id: str) -> SessionContext | None:
+    if not _l1_cache_enabled():
+        return None
     with _lock:
         item = _memory.get(session_id)
         if not item:
@@ -727,6 +802,8 @@ def _memory_get(session_id: str) -> SessionContext | None:
 
 
 def _memory_put(session_id: str, context: SessionContext) -> None:
+    if not _l1_cache_enabled():
+        return
     with _lock:
         now = time.time()
         expired = [key for key, (stamp, _) in _memory.items() if now - stamp > _TTL_SECONDS]
@@ -740,6 +817,13 @@ def _memory_put(session_id: str, context: SessionContext) -> None:
 def clear_memory() -> None:
     with _lock:
         _memory.clear()
+
+
+def _memory_drop(session_id: str) -> None:
+    """丢弃单个会话的进程内上下文缓存（删除/重算轮次后重新从数据库加载）。"""
+    with _lock:
+        _memory.pop(session_id, None)
+        _attachment_memory.pop(session_id, None)
 
 
 # ---------------------------------------------------------------- MySQL L2
@@ -841,6 +925,29 @@ def _db_upsert_session(context: SessionContext, *, engine=None) -> None:
         )
 
 
+def _compact_response_json(response: dict[str, Any] | None) -> str:
+    """把完整回答响应压成可落库 JSON；超过字节上限时丢弃大字段但保持 JSON 有效。"""
+    if not isinstance(response, dict):
+        return ""
+    try:
+        payload = json.dumps(response, ensure_ascii=False, default=str)
+    except Exception:
+        return ""
+    if len(payload.encode("utf-8")) <= 900_000:
+        return payload
+    slim = {
+        key: value
+        for key, value in response.items()
+        if key not in {"trace", "reasoning", "rows", "column_meta", "period_changes"}
+    }
+    slim["rows"] = []
+    slim["truncated"] = True
+    try:
+        return json.dumps(slim, ensure_ascii=False, default=str)
+    except Exception:
+        return ""
+
+
 def _db_save_turn(
     session_id: str,
     turn: Turn,
@@ -848,15 +955,19 @@ def _db_save_turn(
     engine=None,
     raw_answer: str | None = None,
     request_id: str = "",
+    response: dict[str, Any] | None = None,
 ) -> None:
     """落库一轮问答。
 
     ``turn.answer`` 是给上下文预算用的 600 字摘要；页面回看历史读的是数据库，
     因此用 ``raw_answer`` 存完整报告（上限 8000 字，避免超过 TEXT 字节上限）。
     ``request_id`` 一并落库，历史对话才能继续显示追踪码。
+    ``response`` 是公开回答响应（表格行、异常、追问、思考过程等），
+    存入 response_json 后浏览器清缓存/换设备也能完整还原回答卡片。
     """
     stored_answer = (raw_answer if raw_answer is not None else turn.answer) or ""
     has_request_id = _request_id_column_ready is True
+    has_response = _response_json_ready is True
     columns = "(session_id, seq, question, rewritten, answer, sql_text, intent, created_at)"
     values = (
         "(:session_id, :seq, :question, :rewritten, :answer, :sql_text, :intent, :created_at)"
@@ -875,6 +986,10 @@ def _db_save_turn(
         columns = columns[:-1] + ", request_id)"
         values = values[:-1] + ", :request_id)"
         params["request_id"] = (request_id or "")[:64]
+    if has_response:
+        columns = columns[:-1] + ", response_json)"
+        values = values[:-1] + ", :response_json)"
+        params["response_json"] = _compact_response_json(response) or None
     conn_engine = engine or _rw_engine()
     with conn_engine.begin() as conn:
         conn.execute(
@@ -912,8 +1027,20 @@ def claim_legacy_sessions(owner_id: str) -> int:
         return int(result.rowcount or 0)
 
 
-def list_sessions(limit: int = 50, owner_id: str | None = None) -> list[dict[str, Any]]:
-    """会话列表（数据库失败时抛异常，由接口层转 503）；owner_id 非空只看自己的。"""
+def list_sessions(
+    limit: int = 50,
+    owner_id: str | None = None,
+    owner_ids: set[str] | list[str] | None = None,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """会话列表（数据库失败时抛异常，由接口层转 503）；owner_id 非空只看自己的。
+
+    owner_ids 用于组织维度：直接在 SQL 里按归属人集合过滤，避免先取固定条数再在内存筛选导致截断。
+    """
+    if owner_ids is not None:
+        ids = sorted({str(item).strip() for item in owner_ids if str(item).strip()})[:500]
+        if not ids:
+            return []
     has_meta = _session_meta_ready is True
     has_owner = ensure_session_owner_column()
     owner = (owner_id or "").strip()[:64]
@@ -925,11 +1052,15 @@ def list_sessions(limit: int = 50, owner_id: str | None = None) -> list[dict[str
     sql = f"SELECT {columns} FROM chat_session"
     if has_meta:
         sql += " WHERE deleted_at IS NULL"
-    params: dict[str, Any] = {"n": limit}
-    if has_owner and owner:
+    params: dict[str, Any] = {"n": limit, "o": max(0, int(offset or 0))}
+    if has_owner and owner_ids is not None:
+        sql += (" AND" if has_meta else " WHERE") + " owner_id IN :owners"
+        sql = sql.bindparams(bindparam("owners", expanding=True))
+        params["owners"] = [str(item).strip() for item in owner_ids if str(item).strip()][:500]
+    elif has_owner and owner:
         sql += (" AND" if has_meta else " WHERE") + " owner_id = :owner"
         params["owner"] = owner
-    sql += " ORDER BY updated_at DESC LIMIT :n"
+    sql += " ORDER BY updated_at DESC LIMIT :n OFFSET :o"
     with _ro_engine().connect() as conn:
         rows = conn.execute(text(sql), params).mappings().all()
     return [
@@ -1110,6 +1241,76 @@ def purge_session(session_id: str, owner_id: str | None = None) -> bool:
         return bool(result.rowcount)
 
 
+def delete_turns(
+    session_id: str,
+    *,
+    request_ids: list[str] | None = None,
+    seqs: list[int] | None = None,
+    owner_id: str | None = None,
+) -> int:
+    """删除会话中的指定轮次（编辑重发 / 删除问答 / 重新生成时保持数据库与页面一致）。
+
+    按 request_id 或 seq 命中，校验会话归属；删完把聊天会话的 turn_count 回退为
+    当前最大 seq（避免后续新轮次序号冲突），并清掉该会话的进程内上下文缓存。
+    """
+    clean_rids = [str(item).strip()[:64] for item in (request_ids or []) if str(item).strip()]
+    clean_rids = list(dict.fromkeys(clean_rids))[:20]
+    clean_seqs: list[int] = []
+    for item in seqs or []:
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            clean_seqs.append(value)
+    clean_seqs = sorted(set(clean_seqs))[:20]
+    if not clean_rids and not clean_seqs:
+        return 0
+    has_request = _request_id_column_ready is True or ensure_turn_request_id_column()
+    clauses: list[str] = []
+    delete_params: dict[str, Any] = {"sid": session_id}
+    if clean_seqs:
+        clauses.append("seq IN :seqs")
+        delete_params["seqs"] = clean_seqs
+    if clean_rids and has_request:
+        clauses.append("request_id IN :rids")
+        delete_params["rids"] = clean_rids
+    if not clauses:
+        return 0
+    where, owner_params = _owner_where(session_id, owner_id)
+    removed = 0
+    with _rw_engine().begin() as conn:
+        exists = conn.execute(
+            text(f"SELECT 1 FROM chat_session WHERE {where}"), owner_params
+        ).scalar()
+        if not exists:
+            return 0
+        stmt = text(
+            "DELETE FROM chat_turn WHERE session_id = :sid AND (" + " OR ".join(clauses) + ")"
+        )
+        if clean_seqs:
+            stmt = stmt.bindparams(bindparam("seqs", expanding=True))
+        if clean_rids and has_request:
+            stmt = stmt.bindparams(bindparam("rids", expanding=True))
+        result = conn.execute(stmt, delete_params)
+        removed = int(result.rowcount or 0)
+        if removed:
+            max_seq = conn.execute(
+                text("SELECT COALESCE(MAX(seq), 0) FROM chat_turn WHERE session_id = :sid"),
+                {"sid": session_id},
+            ).scalar()
+            conn.execute(
+                text(
+                    "UPDATE chat_session SET turn_count = :count, updated_at = NOW() "
+                    "WHERE session_id = :sid"
+                ),
+                {"count": int(max_seq or 0), "sid": session_id},
+            )
+    if removed:
+        _memory_drop(session_id)
+    return removed
+
+
 def empty_trash_sessions(owner_id: str | None = None) -> int:
     """清空回收站：删除已标记删除的会话及其消息；owner 非空时只清自己的。"""
     if _session_meta_ready is not True:
@@ -1134,14 +1335,45 @@ def empty_trash_sessions(owner_id: str | None = None) -> int:
         return int(result.rowcount or 0)
 
 
+def _load_turn_feedback(request_ids: list[str]) -> dict[str, tuple[str, str]]:
+    """按 request_id 取每轮最新的点赞/点踩状态，刷新或换设备后仍保持高亮。
+
+    反馈表由 feedback 模块懒建，老库可能不存在；任何查询失败都静默忽略，
+    不能因为反馈状态影响历史消息加载。
+    """
+    ids = [str(item)[:64] for item in request_ids if item]
+    if not ids:
+        return {}
+    try:
+        stmt = text(
+            "SELECT request_id, rating, reason FROM suggestion_feedback "
+            "WHERE request_id IN :rids ORDER BY id DESC"
+        ).bindparams(bindparam("rids", expanding=True))
+        with _ro_engine().connect() as conn:
+            rows = conn.execute(stmt, {"rids": ids}).mappings().all()
+    except Exception:  # noqa: BLE001
+        return {}
+    result: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        rid = str(row.get("request_id") or "")
+        rating = str(row.get("rating") or "")
+        if not rid or rid in result or rating not in {"good", "bad"}:
+            continue
+        result[rid] = ("up" if rating == "good" else "down", str(row.get("reason") or ""))
+    return result
+
+
 def load_turns(
     session_id: str, limit: int = 50, owner_id: str | None = None
 ) -> list[dict[str, Any]] | None:
     """按会话取轮次（数据库为准）；会话不存在或不属于当前用户返回 None。"""
     has_request_id = _request_id_column_ready is True
+    has_response = _response_json_ready is True
     columns = "seq, question, rewritten, answer, sql_text, intent, created_at"
     if has_request_id:
         columns = f"{columns}, request_id"
+    if has_response:
+        columns = f"{columns}, response_json"
     where, params = _owner_where(session_id, owner_id)
     with _ro_engine().connect() as conn:
         exists = conn.execute(
@@ -1160,8 +1392,9 @@ def load_turns(
             .mappings()
             .all()
         )
-    return [
-        {
+    result: list[dict[str, Any]] = []
+    for item in reversed(rows):
+        turn: dict[str, Any] = {
             "seq": int(item["seq"]),
             "question": str(item["question"] or ""),
             "rewritten": str(item["rewritten"] or ""),
@@ -1171,8 +1404,24 @@ def load_turns(
             "created_at": str(item["created_at"] or ""),
             "request_id": str(item["request_id"] or "") if has_request_id else "",
         }
-        for item in reversed(rows)
-    ]
+        if has_response:
+            raw_response = item.get("response_json")
+            if raw_response:
+                try:
+                    parsed = json.loads(str(raw_response))
+                    if isinstance(parsed, dict):
+                        turn["response"] = parsed
+                except (TypeError, ValueError):
+                    pass
+        result.append(turn)
+    if has_request_id and result:
+        feedback = _load_turn_feedback([str(turn.get("request_id") or "") for turn in result])
+        for turn in result:
+            hit = feedback.get(str(turn.get("request_id") or ""))
+            if hit:
+                turn["feedback"] = hit[0]
+                turn["feedback_reason"] = hit[1]
+    return result
 
 
 # ---------------------------------------------------------------- 对外入口
@@ -1247,6 +1496,7 @@ def record_turn(
     preserve_slots: bool = False,
     request_id: str = "",
     owner_id: str = "",
+    response: dict[str, Any] | None = None,
 ) -> None:
     """请求结束后记录一轮；DB 不可用时降级纯内存，不阻断主流程。"""
     if not session_id or not get_settings().context_enabled:
@@ -1291,7 +1541,13 @@ def record_turn(
         context.turn_count = seq
         try:
             _db_upsert_session(context)
-            _db_save_turn(session_id, turn, raw_answer=answer, request_id=request_id)
+            _db_save_turn(
+                session_id,
+                turn,
+                raw_answer=answer,
+                request_id=request_id,
+                response=response,
+            )
         except Exception:  # 数据库不可用：降级为纯内存，下次请求仍可续上下文
             pass
         _summarize_maybe(context)

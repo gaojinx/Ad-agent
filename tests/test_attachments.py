@@ -28,12 +28,43 @@ def test_parse_csv_table():
 
 
 def test_table_preview_marks_truncation():
-    lines = ["plan,cost"] + [f"P{i},100" for i in range(600)]
+    lines = ["plan,cost"] + [f"P{i},100" for i in range(1200)]
     record = parse_upload("big.csv", "\n".join(lines).encode("utf-8"), "text/csv")
-    assert record["row_count"] == 600
-    assert "仅包含前 500 行，共 600 行" in record["text"]
+    assert record["row_count"] == 1200
+    assert "本次提供前 1000 行（默认每次最多读取前 1000 行），共 1200 行" in record["text"]
     assert record["truncated"] is True
     assert len(record["rows"]) == 50
+
+
+def test_table_rows_default_and_on_demand_more():
+    lines = ["plan,cost"] + [f"P{i},100" for i in range(1200)]
+    record = parse_upload("big.csv", "\n".join(lines).encode("utf-8"), "text/csv")
+    file_id = record["file_id"]
+
+    # 默认：只带前 1000 行，并提示如何读更多
+    context, _ = build_attachment_context([file_id], question="消耗最高的是哪个计划")
+    assert "本次提供前 1000 行" in context
+    assert "共 1200 行" in context
+    assert "读取全部" in context
+    assert "P999,100" in context
+    assert "P1199,100" not in context
+
+    # 用户要求全部：1200 行小表全部带出
+    context_all, _ = build_attachment_context([file_id], question="读取全部数据再分析")
+    assert "本次提供全部 1200 行" in context_all
+    assert "P1199,100" in context_all
+
+    # 用户指定行号区间：按偏移读取
+    context_range, _ = build_attachment_context([file_id], question="请读取 1100-1200 行")
+    assert "本次提供第 1100-1200 行" in context_range
+    assert "P1099,100" in context_range
+    assert "P0,100" not in context_range
+
+    # 普通提问里出现“全部计划”不应误判为读取全部行
+    assert attachments._requested_row_window("消耗最高的全部计划是哪个") == (0, None, False)
+    assert attachments._requested_row_window("读取全部") == (0, attachments.MAX_TABLE_ROWS, True)
+    assert attachments._requested_row_window("读取 3000 行") == (0, 3000, True)
+    assert attachments._requested_row_window("读取 1001-2000 行") == (1000, 1000, True)
 
 
 def test_parse_text_and_cache():
@@ -214,3 +245,65 @@ def test_chat_with_attachment_marks_sql_valid(monkeypatch):
     assert result["intent"] == "in_scope"
     assert result["sql"] == ""
     assert result["sql_valid"] is True
+
+def test_promote_table_attachment_to_sql_table(monkeypatch):
+    lines = ["计划,消耗,线索"] + [f"P{i},100,2" for i in range(1200)]
+    record = parse_upload("投放周报.csv", "\n".join(lines).encode("utf-8"), "text/csv", owner_id="u1")
+    captured: dict = {}
+
+    def fake_import(filename, content, **kwargs):
+        captured.update({"filename": filename, "content": content, **kwargs})
+        return {
+            "table_name": kwargs["table_name"],
+            "display_name": kwargs["display_name"],
+            "row_count": 1200,
+            "columns": [{"name": "cost", "type": "INT", "original": "消耗"}],
+        }
+
+    from app.core import data_import
+
+    monkeypatch.setattr(data_import, "import_table", fake_import)
+    result = attachments.promote_to_table(record["file_id"], owner_id="u1")
+    assert result["table_name"].startswith("imp_att_f_")
+    assert result["row_count"] == 1200
+    assert captured["replace"] is True
+    # 传入的是全量旁路 CSV，不是前 1000 行预览
+    assert "P1199".encode("utf-8") in captured["content"]
+
+    with pytest.raises(AttachmentError, match="无权"):
+        attachments.promote_to_table(record["file_id"], owner_id="u2")
+
+    text_record = parse_upload("note.txt", b"hello", "text/plain", owner_id="u1")
+    with pytest.raises(AttachmentError, match="仅表格附件"):
+        attachments.promote_to_table(text_record["file_id"], owner_id="u1")
+
+
+def test_live_file_ids_reads_cache_and_store(tmp_path, monkeypatch):
+    import json
+    import time
+    from datetime import datetime
+
+    store = tmp_path / "att_store"
+    store.mkdir()
+    monkeypatch.setattr(attachments, "STORE_DIR", store)
+    now = time.time()
+
+    def write_record(fid: str, age_days: int) -> None:
+        created = datetime.fromtimestamp(now - age_days * 86400).isoformat(timespec="seconds")
+        (store / f"{fid}.json").write_text(
+            json.dumps({"file_id": fid, "created_at": created}), encoding="utf-8"
+        )
+
+    write_record("f_fresh", 1)
+    write_record("f_old", 10)
+    attachments._cache["f_cached"] = (now - 60, {"file_id": "f_cached"})
+    attachments._cache["f_stale_cache"] = (
+        now - max(attachments.ATTACHMENT_TTL_SEC, 1) - 10,
+        {"file_id": "f_stale_cache"},
+    )
+
+    live = attachments.live_file_ids(now)
+    assert "f_fresh" in live and "f_cached" in live
+    assert "f_old" not in live
+    if attachments.ATTACHMENT_TTL_SEC > 0:
+        assert "f_stale_cache" not in live

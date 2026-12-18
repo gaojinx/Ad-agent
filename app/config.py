@@ -30,9 +30,10 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "LongCat-2.5"
     llm_timeout_sec: int = 60
-    # 多模型配置：[{name, base_url, model, api_key, timeout_sec, thinking, context_window}]；
+    # 多模型配置：[{name, base_url, model, api_key, timeout_sec, thinking, context_window, credit_weight}]；
     # thinking 取 "enabled"/"disabled" 控制思考模型（如 LongCat），缺省不传该参数
     # context_window 为该模型的上下文窗口（tokens），自动压缩按当前模型预算执行
+    # credit_weight 为计费权重（默认 1.0，越高同样 tokens 扣的积分越多）
     llm_models: list[dict[str, Any]] = []
     llm_active_model: str = ""
     # 当前模型未单独配置 context_window 时的兜底窗口（tokens）
@@ -78,13 +79,36 @@ class Settings(BaseSettings):
     auth_enabled: bool = True
     # 令牌签名密钥；留空会自动生成并保存到 config/.auth_secret
     auth_secret: str = ""
-    auth_token_ttl_hours: int = 12
+    # 登录态缓存：令牌 / Cookie 有效期（滑动窗口）。默认 30 天，超过一个月未使用才需重新登录
+    auth_token_ttl_hours: int = 720
+    # 使用中自动续期周期：登录态有效期间被访问时，每隔 7 天重新签发一次令牌并顺延 Cookie（滑动续期）
+    auth_token_renew_hours: int = 168
     auth_captcha_ttl_sec: int = 180
     auth_max_login_fail: int = 5
-    auth_lock_minutes: int = 10
+    # 连续失败达到上限后首次锁定分钟数；之后每再失败一次，锁定时间额外增加 auth_lock_extra_minutes
+    auth_lock_minutes: int = 5
+    auth_lock_extra_minutes: int = 10
     # 空库时自动创建的管理员（生产环境请改密码）
     auth_bootstrap_admin: str = "admin"
     auth_bootstrap_password: str = "admin123456"
+    # 是否开放登录页自助注册（注册即普通用户，赠送注册积分）
+    auth_register_enabled: bool = True
+    # 注册赠送积分（0 表示不赠送；1 积分 = 10,000 tokens）
+    auth_register_bonus_credits: float = 10.0
+    # 注册邀请码：非空时注册必须填写正确邀请码（对外部署建议设置，防止批量注册刷积分）
+    auth_register_invite_code: str = ""
+    # 同一 IP 每日最多成功注册账号数（0 表示不限制）
+    auth_register_daily_limit_per_ip: int = 5
+    # 每轮 AI 对话开工前预扣（冻结）的 token 预算基数：按激活模型权重/思考模式估算单轮预算上限，
+    # 结束时按实际用量多退少补；余额不足时按余额截断本轮 LLM max_tokens，杜绝超额白用
+    credit_turn_reserve_tokens: int = 20_000
+    # 数据库不可用时是否允许积分账本降级到进程内存：仅测试/显式单机模式可置 true；
+    # 生产默认 false（直接返回 503，避免多 worker 账实分裂）
+    credit_memory_fallback: bool = False
+    # 历史已结算/已释放预扣记录的保留天数（定期清理）
+    credit_hold_retention_days: int = 7
+    # 低余额提醒阈值（积分）：低于该值时在余额接口标记 low_balance
+    credit_low_balance_threshold_credits: float = 2.0
 
     # 图片解析视觉模型（OpenAI 兼容，留空表示未启用）
     vision_base_url: str = ""
@@ -147,6 +171,11 @@ class Settings(BaseSettings):
     # 数据源同步（拉式通道）：模拟巨量引擎契约服务的地址与令牌
     mock_oe_base_url: str = "http://127.0.0.1:8021"
     mock_oe_token: str = "demo-token"
+    # 真实巨量引擎 Marketing API（OAuth 访问令牌 + 广告主 ID；申请到企业资质后填入 .env 即可切真）
+    oceanengine_base_url: str = "https://ad.oceanengine.com"
+    oceanengine_access_token: str = ""
+    oceanengine_advertiser_id: str = ""
+    oceanengine_timeout_sec: int = 30
 
     # 文件夹半自动通道（推式）：后台导出的 CSV 丢进目录即自动入库
     folder_watch_enabled: bool = True
@@ -159,11 +188,32 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ""
     langfuse_host: str = "https://cloud.langfuse.com"
     log_dir: str = "logs"
+    # trace-*.jsonl 保留天数，超过的启动时清理；0 = 不清理
+    log_retention_days: int = 30
 
     # 交付保障
     # 默认只放行本地开发前端；跨域部署时在 .env 里显式列出来源，生产不要写 *
     cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
-    rate_limit_per_min: int = 30  # 每客户端每分钟请求上限，0 表示关闭
+    rate_limit_per_min: int = 30  # 敏感接口每客户端每分钟请求上限，0 表示关闭
+    # 登录/验证码专用的每 IP 每分钟上限（防爆破与验证码刷取），0 表示关闭
+    auth_login_rate_per_min: int = 12
+    # 其余写操作（非 GET）每 IP 每分钟上限，防止批量刷接口；0 表示关闭
+    write_rate_limit_per_min: int = 240
+    # 全局同时运行的 Agent 轮数上限（超出返回 429），控制线程池占用与 LLM 并发成本
+    agent_max_concurrency: int = 8
+    # 是否开放 /docs、/redoc、/openapi.json（默认关闭，公网部署不暴露接口文档）
+    docs_enabled: bool = False
+    # /prometheus/metrics 是否允许匿名抓取；默认 false，需登录或携带 API_TOKEN
+    metrics_public: bool = False
+    # 可选 Redis（如 redis://redis:6379/0）：配置后限流、登录锁定、验证码、通知去重、
+    # Agent 并发计数改走 Redis，支持跨进程/跨 worker 共享；留空则使用进程内实现
+    redis_url: str = ""
+    # 报告结果缓存：归一化问句 + 数据指纹 + 模型一致时复用上一次 LLM 报告（数据查询仍实时执行）
+    report_cache_enabled: bool = True
+    report_cache_ttl_sec: int = 600
+    report_cache_max: int = 256
+    # 定时任务调度是否随 Web 进程启动；false 时由独立调度进程（scripts/run_scheduler.py）负责
+    scheduler_in_web: bool = True
     # 仅在反向代理（Nginx/Traefik）已覆盖 X-Real-IP / X-Forwarded-For 时开启；
     # 直连暴露时开启会让客户端伪造该头绕过限流
     trust_proxy_headers: bool = False
@@ -175,9 +225,20 @@ class Settings(BaseSettings):
     # 请求体上限（字节）：挡住超大的 JSON 导出/反馈请求，附件导入本身限 10MB
     max_request_bytes: int = 12 * 1024 * 1024
     data_max_lag_days: int = 2  # 数据截止日落后自然日超过该值即告警
+    # 单轮回复硬超时（秒）：到时未完成则停止等待，返回已完成/未完成/预计耗时说明，
+    # 并在回复末尾引导用户回复「继续」在下一轮接着处理
+    reply_timeout_sec: int = 1800
     task_webhook_url: str = ""  # 定时任务结果推送地址（飞书群机器人或通用 webhook）
     # 通知中心外发地址：站内通知写库后同步推一份（企业微信/飞书/钉钉群机器人或通用 webhook）
     notify_webhook_url: str = ""
+    # 通知外发总开关：关闭后站内通知照常落库，仅停止向 webhook 外发（地址保留，可随时重新启用）
+    notify_webhook_enabled: bool = True
+    # IM 双向机器人（设置 → 数据管理 → 通知推送 中配置，也可用 env 初始化）
+    im_bot_enabled: bool = False
+    im_bot_verify_token: str = ""
+    im_bot_reply_webhook: str = ""
+    im_bot_allowed_users: str = ""
+    im_bot_account_username: str = ""
 
     @property
     def llm_configured(self) -> bool:
@@ -203,6 +264,10 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    if os.environ.get("AD_AGENT_SCRIPT_CHILD") == "1":
+        # 定时任务脚本子进程：只认父进程显式传入的最小环境变量，不读 .env 与
+        # runtime_settings.json，避免 LLM Key / 写库密码 / 签名密钥进入脚本沙箱
+        return Settings(_env_file=None)
     settings = Settings()
     try:
         runtime = json.loads(RUNTIME_SETTINGS_FILE.read_text(encoding="utf-8"))
@@ -234,8 +299,17 @@ def model_profiles(settings: Settings) -> list[dict[str, Any]]:
                 "api_key": settings.llm_api_key,
                 "timeout_sec": settings.llm_timeout_sec,
                 "context_window": settings.llm_context_window,
+                "credit_weight": 1.0,
             }
         ]
+    for item in profiles:
+        try:
+            weight = float(item.get("credit_weight", 1.0))
+        except (TypeError, ValueError):
+            weight = 1.0
+        if weight != weight:  # NaN
+            weight = 1.0
+        item["credit_weight"] = round(max(0.1, min(weight, 20.0)), 2)
     return profiles
 
 
@@ -271,6 +345,7 @@ def vision_model_profile(settings: Settings) -> dict[str, Any] | None:
             "model": model,
             "timeout_sec": getattr(settings, "vision_timeout_sec", None)
             or getattr(settings, "llm_timeout_sec", 60),
+            "credit_weight": 1.0,
         }
 
     if not getattr(settings, "llm_configured", False):

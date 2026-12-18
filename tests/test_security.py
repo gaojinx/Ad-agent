@@ -150,7 +150,8 @@ def test_oversized_body_is_rejected(monkeypatch):
     with TestClient(app) as client:
         response = client.post("/chat", json={"question": "长" * 600})
     assert response.status_code == 413
-    assert response.json()["code"] == "payload_too_large"
+    assert "请求体超过" in response.json()["code"]
+    assert response.json()["code"] == response.json()["detail"]
 
 
 def test_error_message_redacts_db_password(monkeypatch):

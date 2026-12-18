@@ -1,4 +1,4 @@
-"""导入数据并入分析主表：平台映射、模拟源跳过、计划ID稳定。"""
+"""导入数据并入分析主表：平台映射、模拟源照常并入、计划ID稳定。"""
 
 from app.core import fact_sync
 
@@ -11,11 +11,20 @@ def test_channel_mapping_covers_import_platforms():
     assert fact_sync.channel_for("知乎") == "unknown"
 
 
-def test_demo_sources_are_skipped_by_default():
-    # 演示 / 模拟数据不混进真实大盘
-    assert fact_sync.should_skip("巨量引擎（模拟）")
-    assert fact_sync.should_skip("Mock Ocean Engine")
-    assert not fact_sync.should_skip("哔哩哔哩")
+def test_simulated_platform_is_no_longer_skipped():
+    # 内置 mock 数据源同步后必须进入 ad_stat，不能再被平台名里的「模拟」拦掉
+    assert not hasattr(fact_sync, "should_skip")
+
+
+def test_invalidate_analysis_caches_clears_date_caches(monkeypatch):
+    from app.core import coverage, freshness
+
+    coverage._cache["douyin"] = (9e18, None, None)
+    freshness._cache["at"] = 9e18
+    freshness._cache["value"] = None
+    fact_sync.invalidate_analysis_caches()
+    assert "douyin" not in coverage._cache
+    assert freshness._cache["at"] == 0.0
 
 
 def test_plan_id_is_stable_for_same_plan_name():

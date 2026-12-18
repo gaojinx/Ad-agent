@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { Check, Close, Document, Loading, Paperclip, Picture, Plus, Search, Top } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -7,6 +7,7 @@ import { ElMessage } from 'element-plus'
 import { formatSize } from '@/utils/format'
 
 import { getImportedTables, getKnowledge, getSkills } from '@/api'
+import { parseFile, promoteAttachment } from '@/api/chat'
 import type {
   AttachmentKind,
   AttachmentMeta,
@@ -19,6 +20,7 @@ import type {
   ThinkingMode,
 } from '@/api/types'
 import { useHealthStore } from '@/stores/health'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useTasksStore } from '@/stores/tasks'
 
 const props = defineProps<{
@@ -51,26 +53,23 @@ const inputRef = ref<{ focus: () => void } | null>(null)
 const dragging = ref(false)
 const healthStore = useHealthStore()
 
-/* ---------- 回答模式：快速 / 深度思考 / 自动（记住上次选择） ---------- */
-const THINKING_MODE_KEY = 'ad-agent:thinking-mode'
+/* ---------- 回答模式：快速 / 深度思考 / 自动（按账号存入数据库） ---------- */
+const preferences = usePreferencesStore()
 const THINKING_MODES: { value: ThinkingMode; label: string; hint: string }[] = [
-  { value: 'fast', label: '快速', hint: '直接作答，不产生思考 token，速度最快' },
+  { value: 'fast', label: '快速', hint: '不开启深度思考，直接按常规流程作答，响应更快' },
   { value: 'deep', label: '深度思考', hint: '先推理再作答，归因和对比更充分，耗时更长' },
   { value: 'auto', label: '自动', hint: '由模型按问题难度与数据复杂度决定，必要时中途升级' },
 ]
 // 归因、对比、诊断类问题开深度思考收益最大，命中时在快速模式下给一次轻提示
 const DEEP_HINT_PATTERN = /归因|原因|为什么|咋回事|对比|诊断|异常|排查|哪个计划|决策|策略|优化建议/
 
-function loadThinkingMode(): ThinkingMode {
-  try {
-    const saved = window.localStorage.getItem(THINKING_MODE_KEY)
-    return saved === 'deep' || saved === 'auto' ? saved : 'fast'
-  } catch {
-    return 'fast'
-  }
-}
-
-const thinkingMode = ref<ThinkingMode>(loadThinkingMode())
+const thinkingMode = computed<ThinkingMode>({
+  get: () => {
+    const saved = preferences.prefs.thinking_mode
+    return saved === 'deep' || saved === 'auto' || saved === 'fast' ? saved : 'fast'
+  },
+  set: (mode) => preferences.set({ thinking_mode: mode }),
+})
 const deepSuggested = computed(
   () => thinkingMode.value === 'fast' && DEEP_HINT_PATTERN.test(text.value),
 )
@@ -84,12 +83,53 @@ const thinkingHint = computed(() => {
 function setThinkingMode(mode: ThinkingMode): void {
   if (thinkingMode.value === mode) return
   thinkingMode.value = mode
-  try {
-    window.localStorage.setItem(THINKING_MODE_KEY, mode)
-  } catch {
-    /* 隐私模式下写不进去，仅本次会话生效 */
-  }
+  nextTick(() => {
+    measureModeIndicator()
+    pulseModeIndicator()
+  })
   focusInput()
+}
+
+/* 回答模式滑块：按当前选中按钮的实际位置和宽度平移，切换时平滑滑动 */
+const modeCapsule = ref<HTMLElement | null>(null)
+const modeIndicator = ref({ left: 0, top: 0, width: 0, height: 0, ready: false })
+const modePulse = ref(false)
+let modeResizeObserver: ResizeObserver | null = null
+let modePulseTimer: number | undefined
+
+function pulseModeIndicator(): void {
+  modePulse.value = false
+  window.requestAnimationFrame(() => {
+    modePulse.value = true
+    window.clearTimeout(modePulseTimer)
+    modePulseTimer = window.setTimeout(() => {
+      modePulse.value = false
+    }, 420)
+  })
+}
+
+function measureModeIndicator(): void {
+  const capsule = modeCapsule.value
+  if (!capsule) return
+  const active = capsule.querySelector<HTMLElement>('.mode-btn.active')
+  if (!active) return
+  const capsuleRect = capsule.getBoundingClientRect()
+  const activeRect = active.getBoundingClientRect()
+  const style = window.getComputedStyle(capsule)
+  const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0
+  const borderTop = Number.parseFloat(style.borderTopWidth) || 0
+  const board = {
+    left: activeRect.left - capsuleRect.left - borderLeft,
+    top: activeRect.top - capsuleRect.top - borderTop,
+    width: activeRect.width,
+    height: activeRect.height,
+  }
+  modeIndicator.value = { ...board, ready: modeIndicator.value.ready }
+  if (!modeIndicator.value.ready) {
+    window.requestAnimationFrame(() => {
+      modeIndicator.value = { ...board, ready: true }
+    })
+  }
 }
 
 /* ---------- 引用：技能 / 知识 / 指标口径 / 数据表 / 定时任务 ---------- */
@@ -131,7 +171,9 @@ const TABLES: TableOption[] = [
 ]
 const importedTables = ref<ImportedTableItem[]>([])
 const importedTablesLoading = ref(false)
+// 数据源导入后的临时跨页传递：只放 sessionStorage，用完即删，不进长期存储
 const PENDING_IMPORTED_TABLE_KEY = 'ad-agent:pending-imported-table'
+const pendingTableStorage = () => window.sessionStorage
 const TIME_OPTIONS = ['今天', '近 7 天', '近 30 天', '本月']
 
 const kindLabel: Record<ChatReference['type'], string> = {
@@ -312,7 +354,7 @@ function focusInput(): void {
 /** 数据源导入成功后，下一条问题自动带上刚导入的数据表引用。 */
 function consumePendingImportedTable(): void {
   try {
-    const raw = window.localStorage.getItem(PENDING_IMPORTED_TABLE_KEY)
+    const raw = pendingTableStorage().getItem(PENDING_IMPORTED_TABLE_KEY)
     if (!raw) return
     const item = JSON.parse(raw) as {
       table_name?: string
@@ -330,7 +372,7 @@ function consumePendingImportedTable(): void {
       }
       ElMessage({ message: `已带入刚导入的数据表：${reference.label}`, type: 'info', duration: 2200 })
     }
-    window.localStorage.removeItem(PENDING_IMPORTED_TABLE_KEY)
+    pendingTableStorage().removeItem(PENDING_IMPORTED_TABLE_KEY)
   } catch {
     /* 损坏的本地缓存直接忽略 */
   }
@@ -339,6 +381,20 @@ function consumePendingImportedTable(): void {
 onMounted(() => {
   focusInput()
   consumePendingImportedTable()
+  nextTick(() => {
+    measureModeIndicator()
+    if (modeCapsule.value && typeof ResizeObserver !== 'undefined') {
+      modeResizeObserver = new ResizeObserver(() => measureModeIndicator())
+      modeResizeObserver.observe(modeCapsule.value)
+    }
+    document.fonts?.ready.then(() => measureModeIndicator()).catch(() => {})
+  })
+})
+
+onBeforeUnmount(() => {
+  modeResizeObserver?.disconnect()
+  modeResizeObserver = null
+  window.clearTimeout(modePulseTimer)
 })
 
 watch(
@@ -403,6 +459,51 @@ function addFiles(files: Iterable<File>): void {
       kind,
       preview_url: kind === 'image' ? URL.createObjectURL(file) : undefined,
       file,
+    })
+  }
+}
+
+/* ---------- 表格附件一键转数据表（全量 SQL 分析） ---------- */
+const TABLE_ATTACHMENT_RE = /\.(xlsx|xls|csv|tsv)$/i
+const promotingId = ref('')
+
+function isTableAttachment(item: AttachmentMeta): boolean {
+  return TABLE_ATTACHMENT_RE.test(item.name)
+}
+
+async function promoteToTable(item: AttachmentMeta): Promise<void> {
+  if (promotingId.value) return
+  if (!item.table_name) {
+    promotingId.value = item.id
+    try {
+      if (!item.file_id) {
+        if (!item.file) throw new Error('请先选择文件')
+        const parsed = await parseFile(item.file)
+        if (!parsed.file_id) throw new Error('附件解析失败')
+        item.file_id = parsed.file_id
+      }
+      const res = await promoteAttachment(item.file_id)
+      item.table_name = res.table_name
+      item.table_rows = res.row_count
+      ElMessage.success(`已导入数据表 ${res.table_name}（${res.row_count} 行），可直接提问分析全量数据`)
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : '导入为数据表失败')
+      promotingId.value = ''
+      return
+    }
+    promotingId.value = ''
+  }
+  const value = item.table_name
+  if (!value) return
+  if (!references.value.some((ref) => ref.type === 'table' && ref.value === value)) {
+    if (references.value.length >= MAX_REFS) {
+      ElMessage.warning(`最多引用 ${MAX_REFS} 个上下文`)
+      return
+    }
+    references.value.push({
+      type: 'table',
+      label: `${item.name.replace(/\.[^.]+$/, '')}${item.table_rows ? `（${item.table_rows} 行）` : ''}`,
+      value,
     })
   }
 }
@@ -479,6 +580,22 @@ function onKeydown(event: KeyboardEvent): void {
         </el-icon>
         <span class="attach-name" :title="item.name">{{ item.name }}</span>
         <span class="attach-size">{{ formatSize(item.size) }}</span>
+        <button
+          v-if="isTableAttachment(item)"
+          type="button"
+          class="attach-promote"
+          :class="{ done: !!item.table_name }"
+          :disabled="promotingId === item.id"
+          :title="
+            item.table_name
+              ? `已导入为 ${item.table_name}，点击可重新引用该数据表`
+              : '导入为可 SQL 查询的数据表，对全量数据做精确统计'
+          "
+          @click="promoteToTable(item)"
+        >
+          <el-icon v-if="promotingId === item.id" :size="11" class="is-loading"><Loading /></el-icon>
+          {{ promotingId === item.id ? '导入中' : item.table_name ? '已转表' : '转数据表' }}
+        </button>
         <el-icon class="attach-remove" title="移除" @click="removeAttachment(item.id)">
           <Close />
         </el-icon>
@@ -519,9 +636,9 @@ function onKeydown(event: KeyboardEvent): void {
 
     <div class="composer-toolbar">
       <el-tooltip
-        content="支持图片 / PDF / Word / Excel / CSV / TXT / MD / JSON，单个 10MB 内"
+        content="支持图片 / PDF / Word / Excel / CSV / TXT / MD / JSON，单个 10MB 内；表格默认读取前 1000 行，可回复「读取全部」或「读取 3000 行」按需展开；点附件上的「转数据表」可导入全量数据表做精确 SQL 统计"
         placement="top"
-        :show-after="150"
+        :show-after="0"
         :hide-after="0"
       >
         <el-button text class="attach-btn" aria-label="添加图片或文档" @click="pickFiles">
@@ -700,10 +817,20 @@ function onKeydown(event: KeyboardEvent): void {
       <el-tooltip
         :content="thinkingHint"
         placement="top"
-        :show-after="200"
+        :show-after="0"
         :hide-after="0"
       >
-        <div class="mode-capsule" role="group" aria-label="回答模式">
+        <div ref="modeCapsule" class="mode-capsule" role="group" aria-label="回答模式">
+          <span
+            class="mode-indicator"
+            :class="{ ready: modeIndicator.ready, moving: modePulse }"
+            aria-hidden="true"
+            :style="{
+              width: `${modeIndicator.width}px`,
+              height: `${modeIndicator.height}px`,
+              transform: `translate(${modeIndicator.left}px, ${modeIndicator.top}px)`,
+            }"
+          ></span>
           <button
             v-for="item in THINKING_MODES"
             :key="item.value"
@@ -713,12 +840,12 @@ function onKeydown(event: KeyboardEvent): void {
             :aria-pressed="thinkingMode === item.value"
             @click="setThinkingMode(item.value)"
           >
-            {{ item.label }}
+            <span class="mode-btn-label">{{ item.label }}</span>
           </button>
         </div>
       </el-tooltip>
 
-      <el-tooltip content="发送" placement="top" :show-after="150" :hide-after="0">
+      <el-tooltip content="发送" placement="top" :show-after="0" :hide-after="0">
         <button
           class="send-btn"
           :class="{ busy: loading }"

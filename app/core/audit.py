@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import threading
@@ -135,6 +137,8 @@ def query_logs(
     limit: int = 50,
     user_id: str = "",
     path_prefix: str = "",
+    action: str = "",
+    keyword: str = "",
 ) -> list[dict[str, Any]]:
     """查询审计记录（新到旧）。"""
     if not _ensure_table():
@@ -147,6 +151,14 @@ def query_logs(
     if path_prefix:
         conditions.append("path LIKE :p")
         params["p"] = f"{path_prefix}%"
+    if action:
+        conditions.append("action = :a")
+        params["a"] = action
+    if keyword:
+        conditions.append(
+            "(username LIKE :k OR path LIKE :k OR request_id LIKE :k OR action LIKE :k)"
+        )
+        params["k"] = f"%{keyword}%"
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     try:
         engine = db.get_read_engine()
@@ -181,3 +193,42 @@ def query_logs(
     except Exception as exc:
         logger.warning("audit query failed: %s", exc)
         return []
+
+
+def _csv_safe(value: Any) -> str:
+    """防 CSV 公式注入：以 = + - @ 等开头的单元格前置单引号，避免被表格软件当公式执行。"""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def export_csv(rows: list[dict[str, Any]]) -> str:
+    """把审计记录导出为带 BOM 的 CSV 文本（UTF-8，Excel 直接打开不乱码）。"""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(["时间", "用户", "账号ID", "动作", "方法", "路径", "状态码", "追踪码", "详情"])
+    for row in rows:
+        detail = row.get("detail")
+        if detail is None:
+            detail_text = ""
+        elif isinstance(detail, str):
+            detail_text = detail
+        else:
+            detail_text = json.dumps(detail, ensure_ascii=False, default=str)
+        writer.writerow(
+            [
+                _csv_safe(row.get("created_at", "")),
+                _csv_safe(row.get("username", "")),
+                _csv_safe(row.get("user_id", "")),
+                _csv_safe(row.get("action", "")),
+                _csv_safe(row.get("method", "")),
+                _csv_safe(row.get("path", "")),
+                _csv_safe(row.get("status_code", "")),
+                _csv_safe(row.get("request_id", "")),
+                _csv_safe(detail_text),
+            ]
+        )
+    return "\ufeff" + buffer.getvalue()

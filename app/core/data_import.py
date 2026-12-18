@@ -873,9 +873,12 @@ def _import_merge(
     fact_result: dict[str, Any] = {}
     try:
         fact_result = fact_sync.sync_table(target)
-    except Exception as exc:  # 并入失败不影响本次导入本身
+    except Exception as exc:
         logger.warning("fact sync after import failed for %s: %s", target, exc)
         fact_result = {"table": target, "rows": 0, "skipped": True, "reason": str(exc)[:120]}
+    finally:
+        # 无论并入是否成功，导入表本身日期已变化（可能被相对时间/新鲜度使用）
+        fact_sync.invalidate_analysis_caches()
     return {
         "fact": fact_result,
         "table_name": target,
@@ -1033,10 +1036,8 @@ def import_table(
             },
         )
 
-    # 失效缓存：白名单 + information_schema 字段缓存 + 相对时间基准
-    sql_guard.reset_allowed_cache()
-    _nodes.reset_schema_cache()
-    _nodes.reset_date_cache()
+    # 失效缓存：白名单 + information_schema 字段缓存 + 相对时间基准 + 日期覆盖/新鲜度
+    fact_sync.invalidate_analysis_caches()
     return {
         "table_name": target,
         "display_name": display_name or Path(filename or target).stem,
@@ -1049,12 +1050,20 @@ def import_table(
     }
 
 
+ATTACHMENT_TABLE_PREFIX = "imp_att_"
+
+
 def list_imported(engine=None) -> list[dict[str, Any]]:
     if engine is None:
         _ensure_registry()
-    # 机会性过期清理：设置保留天数后每次列表（页面加载）顺带清掉到期表
+    # 机会性过期清理：设置保留天数后每次列表（页面加载）顺带清掉到期表；
+    # 同时删除原附件已过期/被清理的 imp_att_ 临时表，避免长期堆积
     try:
         purge_expired_imported()
+    except Exception:  # 清理失败不阻塞列表
+        pass
+    try:
+        purge_orphan_attachment_tables(engine=engine)
     except Exception:  # 清理失败不阻塞列表
         pass
     conn_engine = engine or db.get_rw_engine()
@@ -1080,9 +1089,50 @@ def list_imported(engine=None) -> list[dict[str, Any]]:
             "platform": str(row["platform"] or ""),
             "last_import_at": str(row["last_import_at"] or ""),
             "created_at": str(row["created_at"] or ""),
+            "is_attachment": str(row["table_name"]).lower().startswith(ATTACHMENT_TABLE_PREFIX),
         }
         for row in rows
     ]
+
+
+def purge_orphan_attachment_tables(
+    engine=None, live_ids: set[str] | None = None
+) -> list[str]:
+    """清理原附件已过期的 imp_att_ 临时表与登记信息。
+
+    未传 live_ids 时读取附件存储中仍在有效期内的 id；只在明确判定为孤儿时删除，
+    任何查询/删除失败都跳过，不影响正常列表加载。
+    """
+    if live_ids is None:
+        from app.core import attachments
+
+        live_ids = attachments.live_file_ids()
+    conn_engine = engine or db.get_rw_engine()
+    try:
+        with conn_engine.connect() as conn:
+            names = [
+                str(item)
+                for item in conn.execute(
+                    text(
+                        "SELECT table_name FROM imported_table "
+                        "WHERE table_name LIKE 'imp\\_att\\_%'"
+                    )
+                ).scalars()
+            ]
+    except Exception:
+        return []
+    dropped: list[str] = []
+    for name in names:
+        if name.lower().removeprefix(ATTACHMENT_TABLE_PREFIX) in live_ids:
+            continue
+        try:
+            if drop_imported(name, engine=engine):
+                dropped.append(name)
+        except Exception:
+            continue
+    if dropped:
+        logger.info("purged orphan attachment tables: %s", ", ".join(dropped))
+    return dropped
 
 
 def drop_imported(table_name: str, engine=None) -> bool:
@@ -1106,6 +1156,7 @@ def drop_imported(table_name: str, engine=None) -> bool:
     sql_guard.reset_allowed_cache()
     _nodes.reset_schema_cache()
     _nodes.reset_date_cache()
+    fact_sync.invalidate_analysis_caches()
     return True
 
 

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   AlarmClock,
   ChatDotRound,
+  Close,
   DataAnalysis,
   Delete,
   Document,
@@ -15,19 +16,31 @@ import {
   Plus,
   Search,
   Setting,
+  Share,
   Star,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { SessionSearchItem } from '@/api/types'
 import { useRoute, useRouter } from 'vue-router'
 
-import { getPendingKnowledge } from '@/api'
+import ShareManagerDialog from '@/components/ShareManagerDialog.vue'
+import BrandMark from '@/components/common/BrandMark.vue'
+import { getPendingKnowledge, searchSessions } from '@/api'
+import { useIsMobile } from '@/composables/useIsMobile'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
 import { useTasksStore } from '@/stores/tasks'
 
-defineProps<{ collapsed: boolean }>()
-const emit = defineEmits<{ (event: 'toggle'): void }>()
+defineProps<{ collapsed: boolean; mobileOpen?: boolean }>()
+const emit = defineEmits<{ (event: 'toggle'): void; (event: 'close'): void }>()
+
+const isMobile = useIsMobile()
+
+/** 移动端点击菜单项后收起抽屉；桌面端保持原行为 */
+function closeDrawerIfMobile(): void {
+  if (isMobile.value) emit('close')
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -37,12 +50,22 @@ const tasksStore = useTasksStore()
 const skillsStore = useSkillsStore()
 const active = computed(() => route.path)
 const pendingKnowledgeCount = ref(0)
+const shareDialogVisible = ref(false)
+const shareSessionId = ref('')
+const shareSessionTitle = ref('')
+
+function openSessionShare(conv: { id: string; title: string }): void {
+  shareSessionId.value = conv.id
+  shareSessionTitle.value = conv.title || '未命名会话'
+  shareDialogVisible.value = true
+}
 /** 刚点开的会话：短暂上浮（阴影/轻微放大），配合排序位移动画 */
 const liftingId = ref('')
 let liftTimer: number | undefined
 
 onBeforeUnmount(() => {
   if (liftTimer) window.clearTimeout(liftTimer)
+  if (searchTimer) window.clearTimeout(searchTimer)
   window.removeEventListener('knowledge-pending-changed', refreshPendingKnowledge)
 })
 const trashCount = computed(
@@ -66,6 +89,7 @@ onMounted(() => {
   if (authStore.isAdmin || !authStore.authEnabled) {
     void tasksStore.loadTrash()
     void skillsStore.loadTrash()
+    void chatStore.syncTrashFromServer()
     refreshPendingKnowledge()
   }
   // 侧栏对话列表以服务端数据库为准：启动时同步一次（只拉列表，消息点开再加载）
@@ -81,7 +105,55 @@ onMounted(() => {
 /** 批量管理态：显示搜索框、复选框与批量删除栏 */
 const managing = ref(false)
 const keyword = ref('')
+const searchFocused = ref(false)
+// 浏览器密码管理器偶尔会把保存的登录用户名（如 admin）自动填到第一个文本输入框；
+// 搜索框未聚焦时出现非空值只能是外部自动填充，直接丢弃，避免污染对话筛选。
+watch(keyword, (value) => {
+  if (value && !searchFocused.value) keyword.value = ''
+})
 const selected = ref<string[]>([])
+
+/* ---------- 历史消息全文搜索（后端 chat_turn LIKE，覆盖未加载到本地的早期会话） ---------- */
+const messageHits = ref<SessionSearchItem[]>([])
+const searchingMessages = ref(false)
+let searchSeq = 0
+let searchTimer: number | undefined
+
+function clearMessageSearch(): void {
+  searchSeq += 1
+  if (searchTimer) window.clearTimeout(searchTimer)
+  searchTimer = undefined
+  searchingMessages.value = false
+  messageHits.value = []
+}
+
+watch(keyword, (value) => {
+  const q = value.trim()
+  if (searchTimer) window.clearTimeout(searchTimer)
+  if (q.length < 2) {
+    clearMessageSearch()
+    return
+  }
+  searchTimer = window.setTimeout(() => {
+    const seq = ++searchSeq
+    searchingMessages.value = true
+    void searchSessions(q, 20)
+      .then((result) => {
+        if (seq !== searchSeq) return
+        messageHits.value = result.items
+      })
+      .catch(() => {
+        if (seq === searchSeq) messageHits.value = []
+      })
+      .finally(() => {
+        if (seq === searchSeq) searchingMessages.value = false
+      })
+  }, 280)
+})
+
+function openSearchHit(item: SessionSearchItem): void {
+  void openConversation(item.session_id, item.title || '未命名会话')
+}
 
 const filteredConversations = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -146,6 +218,7 @@ async function openConversation(id: string, title?: string): Promise<void> {
     liftingId.value = ''
   }, 500)
   if (route.path !== '/chat') void router.push('/chat')
+  closeDrawerIfMobile()
 
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
   // FLIP：点击项快速上浮（先快后慢），其余被挤开的会话同步下滑
@@ -178,8 +251,13 @@ function newConversation(): void {
     ElMessage({ message: '当前已是新对话，直接输入即可', type: 'info', duration: 1600 })
   }
   if (route.path !== '/chat') void router.push('/chat')
+  closeDrawerIfMobile()
   // 路由切换后把焦点交给输入框
   window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus(), 80)
+}
+
+function onMenuSelect(): void {
+  closeDrawerIfMobile()
 }
 
 /** 悬停即预取目标页 chunk，点击时无需等待网络，也不在后台空转解析大依赖 */
@@ -190,13 +268,11 @@ const PREFETCH_VIEWS: Record<string, () => Promise<unknown>> = {
   '/skills': () => import('@/views/SkillsView.vue'),
   '/knowledge': () => import('@/views/KnowledgeView.vue'),
   '/trash': () => import('@/views/TrashView.vue'),
-  '/settings/model': () => import('@/views/SettingsView.vue'),
-  '/settings/datasource': () => import('@/views/DataSourceView.vue'),
-  '/settings/appearance': () => import('@/views/AppearanceView.vue'),
-  '/settings/data': () => import('@/views/DataView.vue'),
-  '/settings/feedback': () => import('@/views/FeedbackView.vue'),
-  '/settings/users': () => import('@/views/UsersView.vue'),
-  '/settings/sessions': () => import('@/views/SessionsView.vue'),
+  '/settings/personal': () => import('@/views/SettingsHubView.vue'),
+  '/settings/ai-data': () => import('@/views/SettingsHubView.vue'),
+  '/settings/users': () => import('@/views/SettingsHubView.vue'),
+  '/settings/conversations': () => import('@/views/SettingsHubView.vue'),
+  '/settings/ops': () => import('@/views/OpsView.vue'),
 }
 
 function prefetchView(path: string): void {
@@ -265,19 +341,21 @@ async function deleteSelected(): Promise<void> {
 </script>
 
 <template>
-  <aside class="app-sider" :class="{ collapsed }">
+  <aside class="app-sider" :class="{ collapsed, 'mobile-open': mobileOpen }">
     <div class="sider-head" :class="{ collapsed }">
-      <div class="brand-mark" aria-label="Ad Agent">
-        <svg viewBox="0 0 32 32" width="32" height="32" role="img" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="#21262d" stroke="#30363d" />
-          <rect x="7" y="17" width="4" height="8" rx="1.5" fill="#e6edf3" />
-          <rect x="14" y="12" width="4" height="13" rx="1.5" fill="#e6edf3" />
-          <rect x="21" y="7" width="4" height="18" rx="1.5" fill="#4493f8" />
-        </svg>
+      <div class="brand-mark">
+        <BrandMark :size="32" />
       </div>
       <span v-if="!collapsed" class="sider-brand">Ad Agent</span>
-      <el-button v-if="!collapsed" text class="sider-toggle" title="收起侧栏" @click="emit('toggle')">
-        <el-icon><Fold /></el-icon>
+      <el-button
+        v-if="!collapsed"
+        text
+        class="sider-toggle"
+        :title="isMobile ? '关闭菜单' : '收起侧栏'"
+        :aria-label="isMobile ? '关闭菜单' : '收起侧栏'"
+        @click="emit('toggle')"
+      >
+        <el-icon><Close v-if="isMobile" /><Fold v-else /></el-icon>
       </el-button>
     </div>
 
@@ -291,8 +369,10 @@ async function deleteSelected(): Promise<void> {
       :collapse-transition="false"
       router
       class="sider-menu sider-main-menu"
+      data-tour="nav-menu"
+      @select="onMenuSelect"
     >
-      <el-menu-item index="/chat" @mouseenter="prefetchView('/chat')">
+      <el-menu-item index="/chat" data-tour="nav-chat" @mouseenter="prefetchView('/chat')">
         <el-icon><ChatDotRound /></el-icon>
         <template #title>
           <span class="menu-title">智能问数</span>
@@ -307,7 +387,7 @@ async function deleteSelected(): Promise<void> {
           </button>
         </template>
       </el-menu-item>
-      <el-menu-item index="/dashboard" @mouseenter="prefetchView('/dashboard')">
+      <el-menu-item index="/dashboard" data-tour="nav-dashboard" @mouseenter="prefetchView('/dashboard')">
         <el-icon><DataAnalysis /></el-icon>
         <template #title>
           <span class="menu-title">数据看板</span>
@@ -362,9 +442,19 @@ async function deleteSelected(): Promise<void> {
         <el-input
           v-model="keyword"
           size="small"
+          type="search"
+          name="conversation-filter"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          data-lpignore="true"
+          data-1p-ignore="true"
+          data-form-type="other"
           clearable
           placeholder="筛选"
           class="sider-search"
+          @focus="searchFocused = true"
+          @blur="searchFocused = false"
         >
           <template #prefix>
             <el-icon><Search /></el-icon>
@@ -410,6 +500,15 @@ async function deleteSelected(): Promise<void> {
             <el-button
               text
               size="small"
+              class="sider-conv-share"
+              title="分享对话"
+              @click.stop="openSessionShare(conv)"
+            >
+              <el-icon :size="13"><Share /></el-icon>
+            </el-button>
+            <el-button
+              text
+              size="small"
               class="sider-conv-pin"
               :class="{ pinned: conv.pinned }"
               :title="conv.pinned ? '取消置顶' : '置顶'"
@@ -442,6 +541,35 @@ async function deleteSelected(): Promise<void> {
         {{ chatStore.syncingSessions ? '正在加载对话…' : keyword ? '没有匹配的对话' : '暂无对话' }}
       </p>
 
+      <div v-if="keyword.trim().length >= 2 && !managing" class="sider-msg-hits">
+        <div class="sider-msg-head">
+          <span>历史消息命中</span>
+          <span class="sider-msg-count">
+            {{ searchingMessages ? '搜索中…' : `${messageHits.length} 条` }}
+          </span>
+        </div>
+        <p v-if="!searchingMessages && !messageHits.length" class="sider-msg-empty">
+          没有在历史问答内容中找到「{{ keyword.trim() }}」
+        </p>
+        <button
+          v-for="hit in messageHits.slice(0, 8)"
+          :key="`${hit.session_id}-${hit.seq}`"
+          type="button"
+          class="sider-msg-item"
+          :title="hit.question"
+          @click="openSearchHit(hit)"
+        >
+          <span class="sider-msg-meta">
+            {{ hit.title || '未命名会话' }} · 第 {{ hit.seq }} 轮
+          </span>
+          <span class="sider-msg-question">{{ hit.question }}</span>
+          <span v-if="hit.answer" class="sider-msg-answer">{{ hit.answer }}</span>
+        </button>
+        <p v-if="messageHits.length > 8" class="sider-msg-more">
+          共 {{ messageHits.length }} 条，仅显示前 8 条
+        </p>
+      </div>
+
       <div v-if="managing" class="sider-batch-bar">
         <el-checkbox :model-value="allSelected" @change="toggleAll">全选</el-checkbox>
         <el-button
@@ -463,6 +591,7 @@ async function deleteSelected(): Promise<void> {
       :collapse-transition="false"
       router
       class="sider-menu sider-settings"
+      @select="onMenuSelect"
     >
       <el-sub-menu index="settings-group">
         <template #title>
@@ -470,50 +599,47 @@ async function deleteSelected(): Promise<void> {
           <span>设置</span>
         </template>
         <el-menu-item
-          v-if="authStore.isAdmin || !authStore.authEnabled"
-          index="/settings/model"
-          @mouseenter="prefetchView('/settings/model')"
+          index="/settings/personal"
+          @mouseenter="prefetchView('/settings/personal')"
         >
-          AI 模型
+          个人设置
         </el-menu-item>
         <el-menu-item
-          v-if="authStore.isAdmin || !authStore.authEnabled"
-          index="/settings/datasource"
-          @mouseenter="prefetchView('/settings/datasource')"
+          v-if="authStore.isSuperAdmin || !authStore.authEnabled"
+          index="/settings/ai-data"
+          @mouseenter="prefetchView('/settings/ai-data')"
         >
-          数据源
-        </el-menu-item>
-        <el-menu-item index="/settings/appearance" @mouseenter="prefetchView('/settings/appearance')">外观设置</el-menu-item>
-        <el-menu-item
-          v-if="authStore.isAdmin || !authStore.authEnabled"
-          index="/settings/data"
-          @mouseenter="prefetchView('/settings/data')"
-        >
-          数据管理
+          AI 与数据
         </el-menu-item>
         <el-menu-item
-          v-if="authStore.isAdmin || !authStore.authEnabled"
-          index="/settings/feedback"
-          @mouseenter="prefetchView('/settings/feedback')"
-        >
-          回答反馈
-        </el-menu-item>
-        <el-menu-item
-          v-if="authStore.isAdmin"
+          v-if="authStore.isSuperAdmin || !authStore.authEnabled"
           index="/settings/users"
           @mouseenter="prefetchView('/settings/users')"
         >
-          用户管理
+          用户与积分
         </el-menu-item>
         <el-menu-item
-          v-if="authStore.isAdmin"
-          index="/settings/sessions"
-          @mouseenter="prefetchView('/settings/sessions')"
+          v-if="authStore.isAdmin || !authStore.authEnabled"
+          index="/settings/conversations"
+          @mouseenter="prefetchView('/settings/conversations')"
         >
-          全部会话
+          对话与反馈
+        </el-menu-item>
+        <el-menu-item
+          v-if="authStore.isAdmin || !authStore.authEnabled"
+          index="/settings/ops"
+          @mouseenter="prefetchView('/settings/ops')"
+        >
+          运营看板
         </el-menu-item>
       </el-sub-menu>
     </el-menu>
+
+    <ShareManagerDialog
+      v-model="shareDialogVisible"
+      :session-id="shareSessionId"
+      :session-title="shareSessionTitle"
+    />
   </aside>
 </template>
 

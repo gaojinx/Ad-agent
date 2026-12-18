@@ -6,30 +6,65 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { ApiError } from '@/api/http'
 import type { CaptchaResponse } from '@/api/types'
+import BrandMark from '@/components/common/BrandMark.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
 const router = useRouter()
 const route = useRoute()
 
-const form = reactive({ username: '', password: '', code: '' })
+const form = reactive({ username: '', password: '', confirmPassword: '', code: '', inviteCode: '', mfaCode: '' })
 const captcha = ref<CaptchaResponse | null>(null)
 const loading = ref(false)
 const captchaLoading = ref(false)
+/** 当前验证码的本地过期时间（毫秒）：有效期内登录/注册切换复用同一张，不再重复请求 */
+const captchaExpiresAt = ref(0)
 const errorText = ref('')
+const mfaRequired = ref(false)
 const cardRef = ref<HTMLElement | null>(null)
+/** 登录 / 注册 两种模式共用同一张表单卡片 */
+const mode = ref<'login' | 'register'>('login')
 
 const capsid = computed(() => captcha.value?.captcha_id ?? '')
-const submitDisabled = computed(
-  () => loading.value || !form.username.trim() || !form.password || form.code.trim().length < 4,
+const isRegister = computed(() => mode.value === 'register')
+const canRegister = computed(() => authStore.registerEnabled)
+const inviteRequired = computed(() => authStore.registerInviteRequired)
+const bonusCredits = computed(() => authStore.registerBonusCredits)
+const noticeText = computed(() =>
+  route.query.reason === 'password-changed' ? '密码已修改，请使用新密码重新登录' : '',
 )
+const registerHint = computed(() =>
+  bonusCredits.value > 0 ? `注册即赠送 ${bonusCredits.value} 积分` : '',
+)
+const submitDisabled = computed(() => {
+  if (loading.value || !form.username.trim() || !form.password || form.code.trim().length < 4) {
+    return true
+  }
+  if (isRegister.value) {
+    if (inviteRequired.value && !form.inviteCode.trim()) return true
+    return form.password.length < 6 || form.password !== form.confirmPassword
+  }
+  if (mfaRequired.value && !/^\d{6}$/.test(form.mfaCode.trim())) return true
+  return false
+})
 
-async function loadCaptcha(): Promise<void> {
+async function loadCaptcha(force = false): Promise<void> {
+  if (captchaLoading.value) return
+  const now = Date.now()
+  // 未强制刷新且当前验证码仍在有效期内：直接复用，避免登录/注册来回切换刷爆验证码接口
+  if (!force && captcha.value && now < captchaExpiresAt.value) return
   captchaLoading.value = true
+  if (force || !captcha.value || now >= captchaExpiresAt.value) {
+    form.code = ''
+  }
   try {
-    captcha.value = await authStore.fetchCaptcha()
+    const next = await authStore.fetchCaptcha()
+    captcha.value = next
+    const ttlSec = Number(next.expires_in)
+    captchaExpiresAt.value = Date.now() + (Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : 180) * 1000
   } catch (error) {
     captcha.value = null
+    captchaExpiresAt.value = 0
     errorText.value = error instanceof Error ? error.message : '验证码加载失败'
   } finally {
     captchaLoading.value = false
@@ -38,7 +73,7 @@ async function loadCaptcha(): Promise<void> {
 
 function refreshCaptcha(): void {
   form.code = ''
-  void loadCaptcha()
+  void loadCaptcha(true)
 }
 
 /** 指针位置写入 CSS 变量：卡片表面的高光跟随鼠标，形成玻璃反射的实时位移 */
@@ -50,25 +85,77 @@ function trackPointer(event: PointerEvent): void {
   card.style.setProperty('--gy', `${event.clientY - rect.top}px`)
 }
 
+/** 切换登录 / 注册：只切换表单形态，不消耗验证码；有效期内复用当前验证码，过期才换新 */
+function switchMode(next: 'login' | 'register'): void {
+  if (loading.value || mode.value === next) return
+  if (next === 'register' && !canRegister.value) return
+  mode.value = next
+  errorText.value = ''
+  form.confirmPassword = ''
+  if (next === 'register') {
+    mfaRequired.value = false
+    form.mfaCode = ''
+  }
+  if (captcha.value && Date.now() >= captchaExpiresAt.value) {
+    void loadCaptcha(true)
+  }
+}
+
 async function submit(): Promise<void> {
   if (submitDisabled.value || !captcha.value) return
-  loading.value = true
   errorText.value = ''
+  const username = form.username.trim()
+  const captchaCode = form.code.trim().toUpperCase()
+  if (isRegister.value) {
+    if (form.password.length < 6) {
+      errorText.value = '密码至少 6 位'
+      return
+    }
+    if (form.password !== form.confirmPassword) {
+      errorText.value = '两次输入的密码不一致'
+      return
+    }
+  }
+  loading.value = true
   try {
-    await authStore.login({
-      username: form.username.trim(),
-      password: form.password,
-      captcha_id: capsid.value,
-      captcha_code: form.code.trim().toUpperCase(),
-    })
+    if (isRegister.value) {
+      await authStore.register({
+        username,
+        password: form.password,
+        captcha_id: capsid.value,
+        captcha_code: captchaCode,
+        invite_code: form.inviteCode.trim(),
+      })
+    } else {
+      await authStore.login({
+        username,
+        password: form.password,
+        captcha_id: capsid.value,
+        captcha_code: captchaCode,
+        ...(mfaRequired.value ? { mfa_code: form.mfaCode.trim() } : {}),
+      })
+    }
+    // 默认/弱口令只提醒不强制：登录后由顶栏的「建议改密」提示引导自行修改
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/chat'
     // 整页重载而不是路由跳转：Pinia 里上一个账号的对话状态必须彻底丢弃
     window.location.replace(redirect.startsWith('/') ? redirect : '/chat')
   } catch (error) {
-    // 验证码一次性消费：失败后必须换一张，否则重试必然报“验证码错误”
-    refreshCaptcha()
+    // 验证码一次性消费：业务失败后必须换一张，否则重试必然报“验证码错误”；
+    // 若是 429 限流，请求尚未进入登录逻辑、验证码未被消费，不再追加验证码请求
+    if (!(error instanceof ApiError && error.status === 429)) {
+      refreshCaptcha()
+    }
     errorText.value =
-      error instanceof ApiError ? error.message : error instanceof Error ? error.message : '登录失败'
+      error instanceof ApiError
+        ? error.message
+        : error instanceof Error
+          ? error.message
+          : isRegister.value
+            ? '注册失败，请稍后重试'
+            : '登录失败'
+    if (!isRegister.value && /二次验证|动态验证码/.test(errorText.value)) {
+      mfaRequired.value = true
+    }
   } finally {
     loading.value = false
   }
@@ -128,39 +215,7 @@ onMounted(async () => {
 
       <header class="login-brand">
         <span class="login-mark" aria-hidden="true">
-          <svg viewBox="0 0 40 40" role="presentation">
-            <defs>
-              <linearGradient id="mark-fill" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="rgba(125,211,252,0.42)" />
-                <stop offset="55%" stop-color="rgba(129,140,248,0.34)" />
-                <stop offset="100%" stop-color="rgba(196,181,253,0.4)" />
-              </linearGradient>
-              <linearGradient id="mark-line" x1="0" y1="1" x2="1" y2="0">
-                <stop offset="0%" stop-color="#7dd3fc" />
-                <stop offset="58%" stop-color="#93b4ff" />
-                <stop offset="100%" stop-color="#d8b4fe" />
-              </linearGradient>
-            </defs>
-            <rect
-              x="1"
-              y="1"
-              width="38"
-              height="38"
-              rx="12"
-              fill="url(#mark-fill)"
-              stroke="rgba(255,255,255,0.4)"
-              stroke-width="1"
-            />
-            <path
-              d="M9.5 26.5 16 19.4l5.1 4.2 8.9-10.4"
-              fill="none"
-              stroke="url(#mark-line)"
-              stroke-width="2.4"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-            <circle cx="30" cy="13.2" r="2.6" fill="#bae6fd" />
-          </svg>
+          <BrandMark :size="44" decorative />
         </span>
         <div class="brand-text">
           <h1>Ad Agent</h1>
@@ -176,12 +231,38 @@ onMounted(async () => {
       <span class="login-rule" aria-hidden="true" />
 
       <form class="login-form" @submit.prevent="submit">
+        <div v-if="canRegister" class="mode-tabs" role="tablist" aria-label="登录或注册">
+          <button
+            type="button"
+            role="tab"
+            class="mode-tab"
+            :class="{ active: !isRegister }"
+            :aria-selected="!isRegister"
+            :disabled="loading"
+            @click="switchMode('login')"
+          >
+            登录
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="mode-tab"
+            :class="{ active: isRegister }"
+            :aria-selected="isRegister"
+            :disabled="loading"
+            @click="switchMode('register')"
+          >
+            注册
+          </button>
+          <span class="mode-thumb" :class="{ right: isRegister }" aria-hidden="true" />
+        </div>
+
         <label class="field">
           <span class="field-label">用户名</span>
           <el-input
             v-model="form.username"
             size="large"
-            placeholder="请输入用户名"
+            :placeholder="isRegister ? '2-64 个字符，支持中文、字母、数字' : '请输入用户名'"
             autocomplete="username"
             :prefix-icon="UserFilled"
           />
@@ -194,9 +275,56 @@ onMounted(async () => {
             type="password"
             size="large"
             show-password
-            placeholder="请输入密码"
-            autocomplete="current-password"
+            :placeholder="isRegister ? '至少 6 位' : '请输入密码'"
+            :autocomplete="isRegister ? 'new-password' : 'current-password'"
             :prefix-icon="Key"
+            @keyup.enter="!isRegister && submit()"
+          />
+        </label>
+
+        <!-- 注册模式下展开的字段：grid 0fr → 1fr 平滑展开/收起，卡片高度随之过渡 -->
+        <div
+          class="mode-extra"
+          :class="{ open: isRegister }"
+          :inert="!isRegister"
+          :aria-hidden="!isRegister"
+        >
+          <div class="mode-extra-inner">
+            <label class="field">
+              <span class="field-label">确认密码</span>
+              <el-input
+                v-model="form.confirmPassword"
+                type="password"
+                size="large"
+                show-password
+                placeholder="请再次输入密码"
+                autocomplete="new-password"
+                :prefix-icon="Key"
+                @keyup.enter="submit"
+              />
+            </label>
+            <label v-if="inviteRequired" class="field">
+              <span class="field-label">邀请码</span>
+              <el-input
+                v-model="form.inviteCode"
+                size="large"
+                placeholder="请输入管理员提供的邀请码"
+                autocomplete="off"
+                maxlength="64"
+              />
+            </label>
+          </div>
+        </div>
+
+        <label v-if="!isRegister && mfaRequired" class="field mfa-field">
+          <span class="field-label">动态验证码（手机验证器）</span>
+          <el-input
+            v-model="form.mfaCode"
+            size="large"
+            maxlength="6"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            placeholder="请输入 6 位动态验证码"
             @keyup.enter="submit"
           />
         </label>
@@ -226,6 +354,17 @@ onMounted(async () => {
           </div>
         </label>
 
+        <div
+          class="mode-extra mode-extra-tip"
+          :class="{ open: isRegister && !!registerHint }"
+          :inert="!isRegister || !registerHint"
+          :aria-hidden="!isRegister || !registerHint"
+        >
+          <div class="mode-extra-inner">
+            <p class="login-register-tip">{{ registerHint }}</p>
+          </div>
+        </div>
+        <p v-if="!isRegister && noticeText" class="login-notice">{{ noticeText }}</p>
         <p v-if="errorText" class="login-error">{{ errorText }}</p>
 
         <el-button
@@ -236,18 +375,44 @@ onMounted(async () => {
           :loading="loading"
           :disabled="submitDisabled"
         >
-          登录
+          <Transition name="label-swap" mode="out-in">
+            <span :key="isRegister ? 'register' : 'login'">
+              {{ isRegister ? '注册并登录' : '登录' }}
+            </span>
+          </Transition>
         </el-button>
       </form>
 
       <footer class="login-foot">
-        <span>账号由管理员分配，忘记密码请联系管理员重置</span>
+        <Transition name="foot-swap" mode="out-in">
+          <span v-if="canRegister" :key="isRegister ? 'register' : 'login'">
+            {{ isRegister ? '已有账号？' : '还没有账号？' }}
+            <button
+              type="button"
+              class="login-link"
+              :disabled="loading"
+              @click="switchMode(isRegister ? 'login' : 'register')"
+            >
+              {{ isRegister ? '返回登录' : '免费注册' }}
+            </button>
+            <template v-if="!isRegister && bonusCredits > 0">，注册即送 {{ bonusCredits }} 积分</template>
+          </span>
+          <span v-else key="closed">账号由管理员分配，忘记密码请联系管理员重置</span>
+        </Transition>
       </footer>
     </section>
   </div>
 </template>
 
 <style scoped>
+.mfa-field {
+  animation: mfa-in 0.28s ease both;
+}
+@keyframes mfa-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 .login-page {
   position: relative;
   display: flex;
@@ -764,6 +929,23 @@ onMounted(async () => {
   color: rgba(210, 228, 255, 0.38);
 }
 
+/* 浏览器自动填充会把输入框刷成浅蓝白底、黑字（Chrome :-webkit-autofill）：
+   用超长过渡延迟压住 UA 注入的背景色，文字与光标恢复为深色玻璃主题配色。
+   登录 / 注册共用同一表单，四个输入框一并生效。 */
+.login-card :deep(.el-input__inner:-webkit-autofill),
+.login-card :deep(.el-input__inner:-webkit-autofill:hover),
+.login-card :deep(.el-input__inner:-webkit-autofill:focus),
+.login-card :deep(.el-input__inner:-webkit-autofill:active) {
+  -webkit-text-fill-color: #eef5ff !important;
+  caret-color: #eef5ff;
+  background-color: transparent !important;
+  background-clip: text;
+  -webkit-box-shadow: 0 0 0 1000px transparent inset !important;
+  transition:
+    background-color 9999999s ease-out 0s,
+    color 9999999s ease-out 0s;
+}
+
 .login-card :deep(.el-input__prefix-inner),
 .login-card :deep(.el-input__suffix-inner) {
   color: rgba(198, 222, 255, 0.62);
@@ -818,6 +1000,180 @@ onMounted(async () => {
   color: #64748b;
 }
 
+.mode-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 4px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.mode-tab {
+  position: relative;
+  z-index: 2;
+  height: 34px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(206, 226, 255, 0.62);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  cursor: pointer;
+  transition: color 0.2s ease;
+}
+
+.mode-tab.active {
+  color: #f4f8ff;
+}
+
+.mode-tab:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.mode-tab:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.mode-thumb {
+  position: absolute;
+  z-index: 1;
+  top: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.58), rgba(139, 92, 246, 0.58));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 6px 16px rgba(59, 130, 246, 0.25);
+  transition: transform 0.42s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.mode-thumb.right {
+  transform: translateX(100%);
+}
+
+/* 登录 / 注册切换时展开的字段区：0fr → 1fr 过渡高度，卡片整体随之平滑伸缩 */
+.mode-extra {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin: -7.5px 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.26s ease,
+    margin 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.4s;
+}
+
+.mode-extra.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.26s ease,
+    margin 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
+
+.mode-extra-inner {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+.mode-extra-inner > * {
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    opacity 0.24s ease,
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mode-extra-inner > :first-child {
+  margin-top: 7.5px;
+}
+
+.mode-extra-inner > :last-child {
+  margin-bottom: 7.5px;
+}
+
+.mode-extra.open .mode-extra-inner > * {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.mode-extra.open .mode-extra-inner > :nth-child(2) {
+  transition-delay: 0.05s;
+}
+
+.mode-extra.open .mode-extra-inner > :nth-child(3) {
+  transition-delay: 0.09s;
+}
+
+/* 按钮文案与底部提示切换时淡入上移 / 淡出上移 */
+.label-swap-enter-active,
+.label-swap-leave-active,
+.foot-swap-enter-active,
+.foot-swap-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.label-swap-enter-from,
+.label-swap-leave-to {
+  opacity: 0;
+  transform: translateY(5px) scale(0.98);
+}
+
+.foot-swap-enter-from,
+.foot-swap-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+.foot-swap-enter-active,
+.foot-swap-leave-active {
+  display: inline-block;
+}
+
+.login-register-tip {
+  margin: -2px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+}
+
+.login-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #93c5fd;
+  font-size: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.login-link:hover {
+  color: #bfdbfe;
+}
+
 .login-error {
   margin: -2px 0 0;
   padding: 8px 10px;
@@ -827,6 +1183,17 @@ onMounted(async () => {
   color: #fecaca;
   background: rgba(248, 113, 113, 0.14);
   border: 1px solid rgba(248, 113, 113, 0.28);
+}
+
+.login-notice {
+  margin: -2px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #bbf7d0;
+  background: rgba(74, 222, 128, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.28);
 }
 
 .login-submit {
@@ -889,6 +1256,13 @@ onMounted(async () => {
   .glass-caustic,
   .login-card {
     animation: none;
+  }
+
+  .mode-extra,
+  .mode-extra-inner > *,
+  .mode-thumb {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
   }
 }
 

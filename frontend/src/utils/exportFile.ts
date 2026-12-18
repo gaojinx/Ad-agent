@@ -19,6 +19,8 @@ export interface ExportTableOptions {
   report?: string
   dateStart?: string
   dateEnd?: string
+  /** 数据来源与口径说明，写入导出文件的元信息 */
+  sourceNote?: string
   columns: ExportColumn[]
   rows: Record<string, unknown>[]
 }
@@ -106,6 +108,7 @@ export async function exportTable(options: ExportTableOptions): Promise<void> {
       report: options.report ?? '',
       date_start: options.dateStart ?? '',
       date_end: options.dateEnd ?? '',
+      source_note: options.sourceNote ?? '',
       columns: options.columns,
       rows: options.rows,
     },

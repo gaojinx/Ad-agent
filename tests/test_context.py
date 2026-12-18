@@ -1,8 +1,8 @@
 """上下文管理测试：槽位抽取、追问改写、历史构建、持久化降级、LLM history 注入。"""
 
+import time
 from types import SimpleNamespace
 
-from app.config import get_settings
 from app.core import context as context_store
 from app.core.llm import llm_client
 
@@ -225,6 +225,7 @@ class FakeEngine:
 def test_record_turn_dual_write_to_engine(monkeypatch):
     engine = FakeEngine()
     monkeypatch.setattr(context_store, "_rw_engine", lambda: engine)
+    monkeypatch.setattr(context_store, "_response_json_ready", True)
     context_store.clear_memory()
 
     context_store.record_turn(
@@ -236,6 +237,8 @@ def test_record_turn_dual_write_to_engine(monkeypatch):
         intent="in_scope",
         slots={"channel": "douyin"},
         mode="standalone",
+        request_id="req-9",
+        response={"report": "消耗 100 元", "rows": [{"cost": 100}], "request_id": "req-9"},
     )
 
     upserts = [item for item in engine.statements if "chat_session" in item[0]]
@@ -243,10 +246,191 @@ def test_record_turn_dual_write_to_engine(monkeypatch):
     assert len(upserts) == 1 and len(inserts) == 1
     assert inserts[0][1]["seq"] == 1
     assert '"channel": "douyin"' in upserts[0][1]["slots"]
+    assert "response_json" in inserts[0][0]
+    assert '"report": "消耗 100 元"' in inserts[0][1]["response_json"]
 
     context = context_store.load("s9")
     assert context is not None and context.turn_count == 1
     assert context.turns[0].question == "最近7天抖音的消耗"
+
+
+def test_compact_response_json_truncates_heavy_payload():
+    raw = context_store._compact_response_json(
+        {
+            "report": "报告",
+            "rows": [{"x": "a" * 1_000_000}],
+            "trace": [{"detail": "b" * 100_000}],
+            "follow_up": "继续",
+        }
+    )
+    parsed = context_store.json.loads(raw)
+    assert parsed["report"] == "报告"
+    assert parsed["follow_up"] == "继续"
+    assert parsed["truncated"] is True
+    assert parsed["rows"] == []
+
+
+def test_load_turns_restores_response_json(monkeypatch):
+    class FakeTurnResult:
+        def scalar(self):
+            return 1
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return [
+                {
+                    "seq": 1,
+                    "question": "最近7天消耗",
+                    "rewritten": "最近7天消耗",
+                    "answer": "消耗 100 元",
+                    "sql_text": "SELECT 1",
+                    "intent": "in_scope",
+                    "created_at": "2026-12-17T10:00:00",
+                    "request_id": "req-1",
+                    "response_json": '{"report":"消耗 100 元","rows":[{"cost":100}],"request_id":"req-1"}',
+                }
+            ]
+
+    class FakeReadConn:
+        def execute(self, sql, params=None):
+            return FakeTurnResult()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeReadEngine:
+        def connect(self):
+            return FakeReadConn()
+
+    monkeypatch.setattr(context_store, "_ro_engine", lambda: FakeReadEngine())
+    monkeypatch.setattr(context_store, "_request_id_column_ready", True)
+    monkeypatch.setattr(context_store, "_response_json_ready", True)
+
+    turns = context_store.load_turns("s1", owner_id="u1")
+    assert turns and len(turns) == 1
+    assert turns[0]["request_id"] == "req-1"
+    assert turns[0]["response"]["rows"] == [{"cost": 100}]
+
+
+def test_load_turns_restores_feedback_state(monkeypatch):
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def scalar(self):
+            return 1
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class FakeReadConn:
+        def execute(self, sql, params=None):
+            text_sql = str(sql)
+            if "FROM suggestion_feedback" in text_sql:
+                return FakeResult(
+                    [
+                        {"request_id": "req-1", "rating": "bad", "reason": "口径不对"},
+                        {"request_id": "req-1", "rating": "good", "reason": "旧反馈"},
+                    ]
+                )
+            if "FROM chat_turn" in text_sql:
+                return FakeResult(
+                    [
+                        {
+                            "seq": 1,
+                            "question": "最近7天消耗",
+                            "rewritten": "最近7天消耗",
+                            "answer": "消耗 100 元",
+                            "sql_text": "SELECT 1",
+                            "intent": "in_scope",
+                            "created_at": "2026-12-17T10:00:00",
+                            "request_id": "req-1",
+                            "response_json": '{"report":"消耗 100 元","request_id":"req-1"}',
+                        }
+                    ]
+                )
+            return FakeResult([])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeReadEngine:
+        def connect(self):
+            return FakeReadConn()
+
+    monkeypatch.setattr(context_store, "_ro_engine", lambda: FakeReadEngine())
+    monkeypatch.setattr(context_store, "_request_id_column_ready", True)
+    monkeypatch.setattr(context_store, "_response_json_ready", True)
+
+    turns = context_store.load_turns("s1", owner_id="u1")
+    assert turns and len(turns) == 1
+    assert turns[0]["feedback"] == "down"
+    assert turns[0]["feedback_reason"] == "口径不对"
+
+
+def test_delete_turns_updates_count_and_drops_memory(monkeypatch):
+    statements: list[tuple[str, dict | None]] = []
+
+    class FakeResult:
+        def __init__(self, *, scalar=None, rowcount=0):
+            self._scalar = scalar
+            self.rowcount = rowcount
+
+        def scalar(self):
+            return self._scalar
+
+    class FakeConn:
+        def execute(self, sql, params=None):
+            text_sql = str(sql)
+            statements.append((text_sql, params))
+            if text_sql.startswith("SELECT 1 FROM chat_session"):
+                return FakeResult(scalar=1)
+            if text_sql.startswith("DELETE FROM chat_turn"):
+                return FakeResult(rowcount=2)
+            if "SELECT COALESCE(MAX(seq), 0)" in text_sql:
+                return FakeResult(scalar=5)
+            return FakeResult(rowcount=1)
+
+    class FakeBegin:
+        def __enter__(self):
+            return FakeConn()
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeEngine:
+        def begin(self):
+            return FakeBegin()
+
+    monkeypatch.setattr(context_store, "_rw_engine", lambda: FakeEngine())
+    monkeypatch.setattr(context_store, "_request_id_column_ready", True)
+    monkeypatch.setattr(context_store, "_session_meta_ready", True)
+    monkeypatch.setattr(context_store, "ensure_session_owner_column", lambda: True)
+    context_store._memory["s1"] = (time.time(), _make_context())
+
+    removed = context_store.delete_turns("s1", request_ids=["req-1"], seqs=[2], owner_id="u1")
+    assert removed == 2
+    delete_sql, delete_params = next(
+        (sql, params) for sql, params in statements if sql.startswith("DELETE FROM chat_turn")
+    )
+    assert "request_id IN" in delete_sql and "seq IN" in delete_sql
+    assert delete_params["rids"] == ["req-1"] and delete_params["seqs"] == [2]
+    update_sql, update_params = next(
+        (sql, params) for sql, params in statements if "UPDATE chat_session" in sql
+    )
+    assert update_params["count"] == 5
+    assert "s1" not in context_store._memory
 
 
 def test_record_turn_survives_db_failure(monkeypatch):
@@ -444,14 +628,6 @@ def test_llm_chat_injects_history_messages(monkeypatch):
         "_client",
         SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
     )
-    # 配置完整性检查在 API 调用前：桩一个可用配置，避免依赖真实 .env / 环境变量；
-    # chat() 走 _get_client(profile)（profile 非空时用 _alt_clients 真连网），
-    # 所以直接桩 _get_client 拦截所有取客户端路径
-    _settings = get_settings()
-    monkeypatch.setattr(_settings, "llm_base_url", "https://mock.local/v1")
-    monkeypatch.setattr(_settings, "llm_api_key", "test-key")
-    _fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
-    monkeypatch.setattr(llm_client, "_get_client", lambda profile=None: _fake_client)
     llm_client.chat(
         "system-prompt",
         "user-prompt",
@@ -483,14 +659,6 @@ def test_llm_chat_without_history_unchanged(monkeypatch):
         "_client",
         SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
     )
-    # 配置完整性检查在 API 调用前：桩一个可用配置，避免依赖真实 .env / 环境变量；
-    # chat() 走 _get_client(profile)（profile 非空时用 _alt_clients 真连网），
-    # 所以直接桩 _get_client 拦截所有取客户端路径
-    _settings = get_settings()
-    monkeypatch.setattr(_settings, "llm_base_url", "https://mock.local/v1")
-    monkeypatch.setattr(_settings, "llm_api_key", "test-key")
-    _fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
-    monkeypatch.setattr(llm_client, "_get_client", lambda profile=None: _fake_client)
     llm_client.chat("s", "u")
     assert [item["role"] for item in captured[0]["messages"]] == ["system", "user"]
 

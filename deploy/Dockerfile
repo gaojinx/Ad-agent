@@ -33,6 +33,6 @@ COPY deploy ./deploy
 
 EXPOSE 8000
 
-# 单 worker：SSE 会话缓存、通知去重、限流计数、鉴权缓存都在进程内存里，
-# 加 --workers 会导致前端丢事件、同一通知重复外发；要横向扩展需先把状态外置到 Redis。
+# 默认单 worker；compose 已接好 Redis（限流/锁定/验证码/去重/并发槽位/流式会话
+# 全部共享），需要横向扩展时由 compose 的 WEB_WORKERS 覆盖 --workers 参数。
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

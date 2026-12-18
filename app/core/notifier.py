@@ -7,7 +7,8 @@
 - 其余按通用 JSON 发送（自建接收端、n8n、Server酱 等中转）
 
 约束：外发是增强能力，始终在后台线程执行且吞掉异常，不允许影响站内通知落库，
-也不允许拖慢写入通知的请求。地址取 `settings.notify_webhook_url`（设置页可改）。
+也不允许拖慢写入通知的请求。地址取 `settings.notify_webhook_url`，总开关取
+`settings.notify_webhook_enabled`（设置页可改）；关闭开关时站内通知照常落库、仅不自动外发。
 """
 
 from __future__ import annotations
@@ -105,8 +106,30 @@ def build_payload(
     return {"event": event, "text": text, **(extra or {})}
 
 
+def _validate_target(url: str) -> None:
+    """外发前校验目标地址，阻断指向内网/回环/云元数据的 SSRF。"""
+    from app.core.security import validate_webhook_url
+
+    validate_webhook_url(url)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止跟随 3xx 重定向：公网地址 302 到内网/云元数据即可绕过前置 SSRF 校验。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+# 带禁用重定向的 opener；webhook 正常不会返回 3xx，3xx 一律按失败处理
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def send(url: str, payload: dict[str, Any], timeout: int = TIMEOUT_SEC) -> tuple[bool, str]:
     """同步 POST 一次；返回 (是否成功, 失败原因)。"""
+    try:
+        _validate_target(url)
+    except ValueError as exc:
+        return False, str(exc)[:200]
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -115,7 +138,7 @@ def send(url: str, payload: dict[str, Any], timeout: int = TIMEOUT_SEC) -> tuple
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        with _OPENER.open(request, timeout=timeout) as response:  # noqa: S310
             if response.status >= 400:
                 return False, f"HTTP {response.status}"
             # 企业微信/飞书失败时仍返回 200，错误码在响应体里
@@ -133,9 +156,21 @@ def send(url: str, payload: dict[str, Any], timeout: int = TIMEOUT_SEC) -> tuple
 
 
 def _claim(key: str) -> bool:
-    """抢占一个通知 id：返回 True 表示本次该推，False 表示已推过。"""
+    """抢占一个通知 id：返回 True 表示本次该推，False 表示已推过。
+
+    配置 Redis 后改用 SET NX EX 跨进程去重（Web 与调度进程不会重复外发）；
+    否则退回进程内集合。
+    """
     if not key:
         return True
+    from app.core import shared_state
+
+    client = shared_state.get_redis()
+    if client is not None:
+        try:
+            return bool(client.set(f"ad:notice:{key}", "1", nx=True, ex=7 * 24 * 3600))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Redis 通知去重失败，回退进程内：%s", exc)
     with _sent_lock:
         if key in _sent:
             return False
@@ -161,8 +196,11 @@ def push_notice(
     owner_id: str = "",
     notice_id: str = "",
 ) -> bool:
-    """站内通知旁路外发；返回是否真正发起了推送（未配置或已推过为 False）。"""
-    url = str(get_settings().notify_webhook_url or "").strip()
+    """站内通知旁路外发；返回是否真正发起了推送（未配置、已关闭或已推过为 False）。"""
+    settings = get_settings()
+    if not bool(getattr(settings, "notify_webhook_enabled", True)):
+        return False
+    url = str(settings.notify_webhook_url or "").strip()
     if not url:
         return False
     if not _claim(f"{owner_id}:{notice_id}" if notice_id else ""):

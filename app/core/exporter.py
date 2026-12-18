@@ -203,7 +203,9 @@ def _now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
-def _meta_lines(question: str, date_start: str, date_end: str) -> list[str]:
+def _meta_lines(
+    question: str, date_start: str, date_end: str, source_note: str = ""
+) -> list[str]:
     lines = []
     if question:
         lines.append(f"问题：{question}")
@@ -214,6 +216,9 @@ def _meta_lines(question: str, date_start: str, date_end: str) -> list[str]:
     )
     if period:
         lines.append(f"统计区间：{period}")
+    note = " ".join(str(source_note or "").split())
+    if note:
+        lines.append(f"数据说明：{note}")
     lines.append(f"导出时间：{_now_text()}")
     return lines
 
@@ -226,6 +231,7 @@ def build_csv(
     date_end: str,
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
+    source_note: str = "",
 ) -> bytes:
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
@@ -233,11 +239,16 @@ def build_csv(
         # 纯报告导出：用单列文本承载标题、元信息和结论，避免出现全空 CSV
         clean_report = clean_markdown(report)
         writer.writerow([_safe_text(title or "投放数据")])
-        for line in _meta_lines(question, date_start, date_end):
+        for line in _meta_lines(question, date_start, date_end, source_note):
             writer.writerow([_safe_text(line)])
         for line in clean_report.split("\n"):
             writer.writerow([_safe_text(line)])
         return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+    if source_note:
+        # 带数据说明的导出把问题/区间/来源/口径写在表头前，便于回看时核对口径
+        for line in _meta_lines(question, date_start, date_end, source_note):
+            writer.writerow([_safe_text(line)])
+        writer.writerow([])
     writer.writerow([column["label"] for column in columns])
     for row in rows:
         writer.writerow(
@@ -254,6 +265,7 @@ def build_xlsx(
     date_end: str,
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
+    source_note: str = "",
 ) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -278,7 +290,7 @@ def build_xlsx(
     sheet["A1"].font = title_font
     sheet["A1"].alignment = Alignment(vertical="center")
 
-    meta_lines = _meta_lines(question, date_start, date_end)
+    meta_lines = _meta_lines(question, date_start, date_end, source_note)
     for index, line in enumerate(meta_lines, start=2):
         sheet.merge_cells(f"A{index}:{last_letter}{index}")
         cell = sheet.cell(row=index, column=1, value=_safe_text(line))
@@ -366,6 +378,7 @@ def build_docx(
     date_end: str,
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
+    source_note: str = "",
 ) -> bytes:
     from docx import Document
     from docx.enum.section import WD_ORIENT
@@ -384,7 +397,7 @@ def build_docx(
     heading.alignment = WD_ALIGN_PARAGRAPH.LEFT
     _set_docx_font(heading.add_run(title or "投放数据"), 18, bold=True)
 
-    for line in _meta_lines(question, date_start, date_end):
+    for line in _meta_lines(question, date_start, date_end, source_note):
         paragraph = document.add_paragraph()
         _set_docx_font(paragraph.add_run(line), 9)
         paragraph.paragraph_format.space_after = Pt(2)
@@ -440,6 +453,7 @@ def build_pdf(
     date_end: str,
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
+    source_note: str = "",
 ) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT, TA_RIGHT
@@ -525,7 +539,7 @@ def build_pdf(
     )
 
     story: list[Any] = [Paragraph(escape(title or "投放数据"), title_style)]
-    for line in _meta_lines(question, date_start, date_end):
+    for line in _meta_lines(question, date_start, date_end, source_note):
         story.append(Paragraph(escape(line), meta_style))
     story.append(Spacer(1, 6))
 
@@ -615,6 +629,7 @@ def build_export(
     date_end: str,
     columns: list[Any] | None,
     rows: list[dict[str, Any]],
+    source_note: str = "",
 ) -> tuple[bytes, str, str]:
     """返回 (文件内容, media_type, 扩展名)。"""
     if fmt not in FORMATS:
@@ -628,10 +643,11 @@ def build_export(
         "date_end": date_end,
         "columns": metas,
         "rows": rows,
+        "source_note": source_note,
     }
     if fmt == "csv":
         payload = build_csv(
-            title, question, report, date_start, date_end, metas, rows
+            title, question, report, date_start, date_end, metas, rows, source_note
         )
     elif fmt == "xlsx":
         payload = build_xlsx(**kwargs)

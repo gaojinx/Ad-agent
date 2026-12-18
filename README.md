@@ -102,7 +102,7 @@ LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_MODEL=deepseek-chat
 ```
 
-**思考模型开关**：LongCat 系模型 API 默认开启思考，且 reasoning token 计入 `max_tokens`（延迟高、JSON 易被截断）。代码已内置默认：LongCat 系未显式配置时自动 `thinking: disabled`，其他网关不传该参数。优先级：单次请求覆盖（输入框「快速 / 深度思考 / 自动」）> 模型档位 `thinking` 字段 > 环境变量 `LLM_THINKING`（`enabled`/`disabled`，留空走上述默认）。输入框底部工具栏的三段胶囊控制本轮回答模式：快速显式关闭思考；深度思考只对最终作答阶段（日报生成、通用回答）开启，意图识别与 SQL 生成仍走快速，开启时 `max_tokens` 自动放大 4 倍；自动模式在作答节点内按「归因类问句、异常条数、环比变化、结果行数、SQL 重试、是否截断」打分，达到阈值才开思考，首轮判快速但回答不完整时会中途升级深度重试。回答卡会展示可折叠的推理摘要与实际耗时（实测同一归因问句 15s → 35s，思考 1300+ tokens），自动模式额外标明「自动 · 深度思考」或「自动判断本轮保持快速」及判断依据。
+**思考模型开关**：LongCat 系模型 API 默认开启思考，且 reasoning token 计入 `max_tokens`（延迟高、JSON 易被截断）。代码已内置默认：LongCat 系未显式配置时自动 `thinking: disabled`，其他网关不传该参数。优先级：单次请求覆盖（输入框「快速 / 深度思考 / 自动」）> 模型档位 `thinking` 字段 > 环境变量 `LLM_THINKING`（`enabled`/`disabled`，留空走上述默认）。输入框底部工具栏的三段胶囊控制本轮回答模式：快速（不开启深度思考，直接按常规流程作答，响应更快）显式关闭思考；深度思考只对最终作答阶段（日报生成、通用回答）开启，意图识别与 SQL 生成仍走快速，开启时 `max_tokens` 自动放大 4 倍；自动模式在作答节点内按「归因类问句、异常条数、环比变化、结果行数、SQL 重试、是否截断」打分，达到阈值才开思考，首轮判快速但回答不完整时会中途升级深度重试。回答卡会展示可折叠的推理摘要与实际耗时（实测同一归因问句 15s → 35s，思考 1300+ tokens），自动模式额外标明「自动 · 深度思考」或「自动判断本轮保持快速」及判断依据。
 
 图片解析使用 OpenAI 兼容视觉接口。`VISION_BASE_URL` / `VISION_API_KEY` 留空时复用 LLM 配置，只需填模型名：
 
@@ -155,6 +155,7 @@ docker compose up -d --build
 
 - 前端：<http://127.0.0.1:8501>；API 只绑 `127.0.0.1:8000`，对外统一走 nginx 的 `/api`，绕过反代直连后端会被系统防火墙/安全组挡住
 - MySQL 8.0 首次启动自动建表；只读账号由 `deploy/mysql/init/02_readonly_user.sh` 用 `.env` 里的 `MYSQL_USER_RO` / `MYSQL_PASSWORD_RO` 创建，不再把密码写死在 SQL 里（改密码只需改 `.env` + 重建数据卷）
+- **数据库自带 1000 条模拟数据**：首次初始化空数据卷时 `deploy/mysql/init/03_seed_demo.sql` 自动执行，写入 12 个投放计划、304 个创意、1000 行投放日统计（`ad_stat`，覆盖约 80 天，含当天与最近 7 天，保留 5 类可验证异常），部署完成登录即可直接体验问数、看板与异常诊断；日期按初始化当天（北京时间）动态偏移，不会过期。仅在空数据卷首次启动时执行、不会覆盖已有数据；已有数据卷可在「数据源 → 模拟数据 → 立即生成」重建为 90 天全量（约 1.9 万行），或调整行数后重新生成：`python scripts/gen_seed_sql.py --rows 1000`
 - 登录页初始管理员来自 `AUTH_BOOTSTRAP_ADMIN` / `AUTH_BOOTSTRAP_PASSWORD`，口令仍是默认值时 `/health.security.warnings` 会持续告警，首次登录后请立即改密
 - 上传上限 12MB：`frontend/nginx.conf` 的 `client_max_body_size` 与后端 `MAX_REQUEST_BYTES` 保持一致，只改一边会导致大文件 413
 - 镜像默认**不装** `sentence-transformers`（`WITH_EMBEDDING=0`，向量检索用内置字符 n-gram 哈希降级，镜像小、构建快）；需要真向量时 `docker compose build --build-arg WITH_EMBEDDING=1`，同时把 `EMBEDDING_ENABLED` 设为 `true`
@@ -165,7 +166,7 @@ docker compose up -d --build
 - `API_TOKEN` / `SETTINGS_TOKEN` / `MYSQL_*_PASSWORD` / `AUTH_BOOTSTRAP_PASSWORD` 任一项为空，compose 直接拒绝启动，避免裸奔上线
 - `agent_config` 卷持久化定时任务、执行历史、运行时设置；`agent_skills` 卷持久化自动生成的技能，容器重建不丢
 - `ad-agent` 带 `/health` 健康检查，`frontend` 等后端健康后再启动；各服务均 `restart: unless-stopped`
-- 定时任务结果推送配 `TASK_WEBHOOK_URL`，站内通知外发配 `NOTIFY_WEBHOOK_URL`（支持企业微信 / 飞书 / 钉钉群机器人与通用 JSON webhook，也可在设置页「数据管理 → 通知推送」里改）
+- 定时任务结果推送配 `TASK_WEBHOOK_URL`，站内通知外发配 `NOTIFY_WEBHOOK_URL`（支持企业微信 / 飞书 / 钉钉群机器人与通用 JSON webhook，也可在设置页「数据管理 → 通知推送」里改）；`NOTIFY_WEBHOOK_ENABLED=false` 可默认关闭自动外发，设置页的「启用/停用」开关可随时切换且保留地址（关闭后站内通知照常记录，测试推送仍可用）
 - 数据滞后阈值：`DATA_MAX_LAG_DAYS`（默认 2 天）
 - 接口限流：`RATE_LIMIT_PER_MIN`（默认 30，0 关闭）；CORS 用 `CORS_ORIGINS` 收紧
 
@@ -497,23 +498,33 @@ Docker 演示栈含 Prometheus + Grafana（`--profile demo` 启动，见部署�
 2. **AST 校验**：sqlglot 解析，拒绝非 SELECT、多语句、危险关键字、白名单外表。**表白名单 = 静态核心表（ad_plan/ad_creative/ad_stat/ad_metric_meta）∪ `imported_table` 登记的导入表（强制 `imp_` 前缀，60s 进程缓存）**；登记表不可达时回落静态集合（fail-closed）。
 3. **敏感字段**：禁止查询 `embedding`、`eval_` 等字段/表；导入 API 侧校验表名恒为 `imp_` 前缀，不可能创建/删除核心表。
 4. **字段校验**：执行前按表校验字段归属，能提前发现 `SELECT channel FROM ad_stat` 这类漏 JOIN；同时比对 `information_schema`（导入表建表后自动纳入）。
-5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数；导入限 10MB / 20 万行 / 64 列。
-6. **密钥隔离**：`.env` 与 `config/runtime_settings.json` 已加入 `.gitignore`。
+5. **资源约束**：自动补 `LIMIT`、查询超时、最大返回行数；导入限 10MB / 20 万行 / 64 列；附件解析限制表格 5 万行、PDF 200 页、Office(zip) 解压后 200MB。
+6. **密钥隔离**：`.env` 与 `config/runtime_settings.json` 已加入 `.gitignore`；任务脚本子进程只注入只读库连接与 SQL 约束的最小环境变量，不传 LLM Key、写库密码、`AUTH_SECRET`。
+7. **任务脚本通道**：脚本仅超级管理员可生成/启用（`/tasks/{id}/script`、`/tasks/{id}/mode=script` 返回 403），前端任务页的「脚本化/查看脚本/重新生成」入口对管理员与普通用户隐藏；执行侧三层防护——AST 白名单（禁 import/open/反射/`format`）、子进程最小环境 + 临时工作目录、运行时审计钩子（拦截文件读写、子进程、非数据库端口网络连接）。
+8. **SSRF 防护**：模型 Base URL 禁止云元数据与 link-local；通知 webhook（设置页、任务级、`TASK_WEBHOOK_URL`）在保存与外发时校验，仅允许 http/https 且解析结果全部为公网地址，拒绝回环/内网/保留地址；外发请求禁用 3xx 重定向跟随（防公网地址跳转到内网/云元数据绕过校验）。
+9. **匿名面收敛**：默认关闭 `/docs`、`/redoc`、`/openapi.json`（`DOCS_ENABLED=true` 才开启）；匿名 `/health` 只返回 `{status}`，完整健康详情（安全告警、数据日期、依赖状态）需登录或携带 `API_TOKEN`；`/prometheus/metrics` 默认需登录或 Bearer `API_TOKEN`（`METRICS_PUBLIC=true` 可显式放开）。
+10. **限流**：敏感写接口（问数、上传、设置、任务、用户、技能、知识、数据导入等）按 `RATE_LIMIT_PER_MIN`（默认 30/分钟）；登录/验证码按 IP 独立的 `AUTH_LOGIN_RATE_PER_MIN`（默认 12/分钟）；其余写操作按 `WRITE_RATE_LIMIT_PER_MIN`（默认 240/分钟）。
+11. **并发上限**：全局同时运行的 Agent 轮数上限 `AGENT_MAX_CONCURRENCY`（默认 8），超出立即返回 429，避免占满线程池与 LLM 并发费用失控。
+12. **登录失败锁定**：同一账号连续失败 5 次锁定 5 分钟；之后每再失败一次，锁定时间额外叠加 10 分钟（`AUTH_MAX_LOGIN_FAIL` / `AUTH_LOCK_MINUTES` / `AUTH_LOCK_EXTRA_MINUTES`），登录成功清零。
+13. **附件归属**：附件绑定上传者，只有上传者本人能在提问中引用；跨用户引用按「不存在或已过期」处理。
+14. **日志收敛**：入口日志不再打印问句原文；`logs/trace-*.jsonl` 按 `LOG_RETENTION_DAYS`（默认 30 天）在启动时清理。
+15. **前置反代**：`frontend/nginx.conf` 开启 realip 并透传 `X-Forwarded-Proto`，Caddy → nginx → 后端两跳后限流仍按真实客户端 IP 计数、Cookie `Secure` 标志正确。
+16. **共享状态后端**：`REDIS_URL` 可选启用，限流、登录锁定、验证码、通知去重、Agent 并发槽位、流式会话（断线续传/跨 worker 取消/超时收口）全部跨进程生效；Redis 异常自动降级进程内实现，不阻断业务。并发槽位用有序集合 + 租约时间（`reply_timeout + 120s`），进程崩溃不会永久占坑；流式会话完成后按 15 分钟 TTL 自动清理。
 
 ## 错误处理
 
-所有错误响应统一为三键包络 `{detail, code, request_id}`：
+所有错误响应统一为三键包络 `{detail, code, request_id}`，**`detail` 与 `code` 都是面向用户的中文报错文案**（不再返回英文机器码）：
 
-- **`detail`**：中文原文案（人可读，前端直接展示）
-- **`code`**：机器可读标识（12 种：`bad_request`/`unauthorized`/`forbidden`/`not_found`/`method_not_allowed`/`conflict`/`payload_too_large`/`validation_error`/`rate_limited`/`internal_error`/`bad_gateway`/`unavailable`）
+- **`detail`**：实际报错信息（人可读，前端直接展示；422 保持 FastAPI 字段数组格式）
+- **`code`**：与 `detail` 同口径的中文报错信息——业务 `HTTPException` 原样沿用 detail（如「用户名或密码错误」「积分不足，请联系超级管理员分配积分」）；框架/代理的英文默认文案（如 `Not Found`）替换为中文状态提示（如「请求的资源不存在」），不会向前端展示代码
 - **`request_id`**：追踪码，与 `X-Request-Id` 响应头一致——从错误定位到 trace 日志只需一个 ID
 
 ```bash
 curl -s http://127.0.0.1:8000/nonexistent
-# {"detail":"Not Found","code":"not_found","request_id":"abc123def456"}
+# {"detail":"请求的资源不存在","code":"请求的资源不存在","request_id":"abc123def456"}
 ```
 
-前端 `ApiError` 类已预留 `code` 字段读取（`http.ts`），可按 code 分支处理（如 401 + `unauthorized` 自动清令牌）。
+前端 `ApiError` 已读取 `code` 字段；401 统一按登录态失效处理（清本地令牌并广播跳转登录页），不再依赖英文 code 字符串。
 
 ## 建议的依据与可信度
 
@@ -527,18 +538,50 @@ curl -s http://127.0.0.1:8000/nonexistent
 
 ## 账号与权限
 
-登录采用「用户名 + 密码 + 图形验证码」，密码 scrypt 加盐存储，令牌为 HMAC 签名的无状态 token（改密/改角色/禁用后立即失效）。密码策略只卡长度：**6~64 位，字符不限，纯数字也允许**。默认管理员 `admin / admin123456`，首次登录后请在「用户管理」里改掉。
+登录采用「用户名 + 密码 + 图形验证码」，密码 scrypt 加盐存储，令牌为 HMAC 签名的无状态 token（改密/改角色/禁用后立即失效）。**登录态默认缓存 30 天（`AUTH_TOKEN_TTL_HOURS=720`），使用中每满 7 天自动滑动续期并顺延 30 天**，因此一周内继续使用无需重新登录，超过一个月完全未访问才会要求重新登录。密码策略只卡长度：**6~64 位，字符不限，纯数字也允许**。连续失败 5 次锁定 5 分钟，之后每再失败一次额外叠加 10 分钟。默认超级管理员 `admin / admin123456`，**使用默认/弱口令（`admin123456` / `admin` / `123456` / `password`）初始化或被超级管理员重置密码的账号会被标记 `must_change_password`（仅提醒，不强制）**：登录和所有接口照常可用，顶栏会显示「建议改密」提示，点击即可在「修改密码」弹窗自行更换；改密后标记清除（启动时也会扫描历史超管，仍在使用弱口令的自动打上提醒标记）。旧版本只有 `admin` 一种管理员，升级后首次启动会把旧 `admin` 自动迁移为 `super_admin`。
 
-| 能力 | 管理员 | 普通用户 |
-| --- | --- | --- |
-| 智能问数、数据看板 | ✅ | ✅ |
-| 定时任务 | ✅ 可看全部账号的任务 | ✅ 只看到并管理自己创建的任务 |
-| 技能 | ✅ 可启停/删除/重载 | ✅ 只读（查看指引） |
-| 回收站 / 知识库 / 评估报告 | ✅ | ❌ |
-| 设置类页面（模型、数据源、数据管理、回答反馈） | ✅ | 仅「外观设置」 |
-| 用户管理、全部会话 | ✅ | ❌ |
+三种身份：
 
-隔离规则：会话（`chat_session.owner_id`）、长期记忆（`user_memory.user_id`）、通知、定时任务（`owner_id`）全部按账号归属；跨账号读写直接 404，不暴露存在性。管理员在「设置 → 全部会话」可按账号筛选并只读查看所有人的对话。
+| 能力 | 超级管理员 | 管理员 | 普通用户 |
+| --- | --- | --- | --- |
+| 智能问数、数据看板 | ✅ | ✅ | ✅ |
+| 定时任务 | ✅ 可看全部账号的任务 | ✅ 可看全部账号的任务 | ✅ 只看到并管理自己创建的任务 |
+| 技能 | ✅ 可启停/删除/重载 | ✅ 可启停/删除/重载 | ✅ 只读（查看指引） |
+| 技能、知识库、回答反馈、评估报告、回收站 | ✅ | ✅ | 仅技能只读；其余 ❌ |
+| AI 模型配置、API Key、数据源连接、MCP、数据管理（含通知外发） | ✅ | ❌ | 仅「外观设置」 |
+| 任务脚本通道（生成脚本 / 切换脚本执行） | ✅ | ❌ | ❌ |
+| 全部会话 | ✅ | ✅ | ❌ |
+| 用户管理（新建/改角色/禁用/删除/重置密码） | ✅ | ❌ | ❌ |
+| 分配 / 扣回积分、查看任意用户积分流水 | ✅ | ❌ | 仅自己的流水 |
+| AI 积分额度 | 不限额度、不拦截，但用量照常记账（余额可为负，仅用于统计） | 消耗个人积分，用完停用 AI | 消耗个人积分，用完停用 AI |
+
+> 管理员定位为日常运营：知识库、技能、定时任务（智能模式）、回答反馈、全部会话查看；模型/API Key、数据库连接、MCP、任务脚本、通知 Webhook 等高敏感系统配置仅超级管理员可操作。超级管理员账号无需分配积分，超管尝试给自己或其它超管分配会被拒绝。
+
+### 积分（AI token 额度）
+
+- **换算口径**：1 积分 = 10,000 tokens，即 **100 万 token = 100 积分**；余额按 tokens 整数存储，界面按积分展示（保留两位小数）。
+- **注册**：登录页支持切换「注册」，开放开关 `AUTH_REGISTER_ENABLED`（本地开发示例默认 true；`deploy/.env.example` 默认 false，正式部署建议关闭公开注册或常态设置邀请码）。注册即普通用户（`user`），赠送注册积分（`AUTH_REGISTER_BONUS_CREDITS`，默认 10 积分 = 100,000 tokens，设 0 不赠送或按体验额度调整），注册成功自动登录。防刷：`AUTH_REGISTER_INVITE_CODE` 非空时注册必须填写正确邀请码（登录页自动出现邀请码输入框）；`AUTH_REGISTER_DAILY_LIMIT_PER_IP`（默认 5，0 不限制）限制同一 IP 每日**成功注册**账号数，失败尝试不占名额；注册接口同时受登录限流桶约束。
+- **计费权重**：每条模型配置可设 `credit_weight`（0.1~20，默认 1.0），结算时计费 tokens = 原始 tokens × 权重（例如高价/视觉模型设为 2，同样 10,000 tokens 实扣 20,000 额度）；前端模型卡片与编辑弹窗展示/可调；未记录模型名的旧 trace 按 1.0 计。
+- **分配**：只有超级管理员能在「设置 → 用户与积分」给普通用户/管理员分配或扣回积分（可填备注、有快捷档位），并查看每个用户的积分流水；新建用户时也可直接给初始积分。超级管理员不限额度且用量照常记账，界面不再显示「分配积分」按钮，后端也会拒绝对超管分配/扣回。
+- **超级管理员记账**：超管不预扣、不拦截，但每次 AI 调用仍写入扣费流水并累加已用积分，余额允许为负；顶栏积分弹层与用户管理页的「积分明细」可核对超管用量。单机模式（关闭登录）不记账。
+- **消耗与拦截**：余额为 0（或不足一次最小调用）时 `/chat`、`/chat/stream`、`/report`、`/context/compact`、定时任务 AI 执行、图片上传视觉解析 `/files/parse` 一律拦截（接口返回 `402`，`detail` 与 `code` 均为中文提示），对话页输入框上方给出提示并禁用发送。
+- **图片视觉解析计费**：`/files/parse` 上传图片时按视觉模型角色对应的模型 `credit_weight` 预估单轮预算并预扣，解析过程激活同一个 `llm_budget` 闸门（按指令文本 + 图片固定预估 tokens 截断 `max_tokens`，预算不足直接 402），完成后按网关实际 usage（缺失时按指令 + 图片预估 + 输出保守估算）结算并写入流水（`model` / `prompt_tokens` / `completion_tokens` / `weight` 齐全，`request_id` 以 `vision_` 开头与聊天请求隔离）；结算失败重试后写入待结算队列。低余额按余额截断仍可继续解析；TXT/CSV/PDF/Word 等纯本地解析不占用积分、不要求余额；前端上传成功后即时更新顶栏积分余额。
+- **预扣与结算（单轮预算制）**：每轮 AI 开工前按「单轮预算基数 `CREDIT_TURN_RESERVE_TOKENS`（默认 20,000）× 思考倍率（fast 1 / auto 1.5 / deep 2）× 当前模型权重」估算本轮预算，原子预扣 `min(可用余额, 本轮预算)`，余额不足该预算时按余额截断仍可继续使用；预扣额同时作为本轮 LLM 预算闸门，每次调用按 prompt 估算 + 剩余预算截断 `max_tokens`，避免超过预扣额/余额白用；余额低于最小可用额度（200 计费 tokens）直接 402 提示余额不足。结束后按本轮实际 usage 加权后的 tokens 多退少补，普通账号余额封底到 0；同一 `request_id` 结算幂等；流程异常/取消/零用量自动释放预扣。流水与累计消耗只记**实际扣减**金额（余额不足时 note 标注实扣/未计 tokens），账实一致。
+- **流水与月度统计**：扣费流水记录 `model`、`prompt_tokens`、`completion_tokens`、`weight`（加权平均），前端积分明细展示模型、输入/输出 tokens 与权重；`GET /auth/credits/summary?user_id=&month=YYYY-MM` 返回按模型拆分的月度用量汇总（超管可查全站/任意用户，普通用户仅自己），全站视角额外返回 `by_user`（消耗排行前 20）、`calls` 与每个模型的 `avg_weight`；`/auth/credits/me` 同步返回当月汇总与 `low_balance` 低余额标记（阈值 `CREDIT_LOW_BALANCE_THRESHOLD_CREDITS` 默认 2 积分），顶栏积分弹层展示本月已用与低余额提醒。超管可在「设置 → 月度积分报表」（`/settings/credits-report`）选择月份查看全站按模型拆分的调用次数、输入/输出 tokens、计费 tokens、消耗积分、平均权重、占比与用户消耗排行。
+- **后台系统级 AI 调用计费**：`credits.bill_ai_usage` 统一结算不属于用户单轮主链路的模型调用（按实际 usage × 模型权重折算计费 tokens）：后台自动沉淀技能、后台自动学习行业知识、会话摘要压缩（同步/后台线程）、显式「生成技能」、超管模型连通性测试、定时任务脚本生成（含草稿兜底问数）；普通用户与管理员从余额扣减、余额不足时后台沉淀/摘要直接跳过不发起免费模型调用，超级管理员照常写入流水与累计用量；`request_id` 幂等（`sys_` 前缀），单机/未登录模式不记账；计费失败不打断主业务（重试后写入待结算队列）。
+- **可靠扣费**：结算失败自动重试 3 次，仍失败写入 MySQL `app_credit_pending` 待结算队列（`request_id` 主键幂等、跨进程/容器共享，含模型与 token 明细），后续任一请求开工前自动补扣、幂等跳过已扣流水并释放残留预扣；数据库不可用时退回本地 `logs/credit_pending.jsonl` 应急，DB 恢复后自动迁回队列。数据库可用后的临时读写失败抛 `CreditStorageError`（接口 503「积分服务暂不可用，请稍后重试」），**生产环境默认禁止降级进程内存**（`CREDIT_MEMORY_FALLBACK=false`），只有测试或显式单机模式设 `true` 才走内存；历史已结算/已释放的 `app_credit_hold` 记录按 `CREDIT_HOLD_RETENTION_DAYS`（默认 7 天）机会式清理。
+- **数据表**：余额 `app_user_credit`、流水 `app_credit_log`（类型 `register` / `grant` / `deduct`，记录操作人、备注、请求追踪码、模型/输入输出 tokens/权重）、预扣 `app_credit_hold`（`held` / `settled` / `released`）、待结算 `app_credit_pending`；已纳入 Alembic 迁移 `0003` + `0004`（`alembic upgrade head` 建表/补列，运行时 ensure 幂等兜底并兼容旧库自动补列）。
+- **个人查询**：`GET /auth/credits/me`（本人余额 + 最近流水 + 当月汇总 + 低余额标记，顶栏「积分」胶囊弹层使用）；`GET /auth/credits/summary`（按模型月度汇总）；`GET /auth/credits/logs?user_id=`（超管可查任意/全部，普通用户只能看自己）；`POST /auth/users/{id}/credits`（超管分配/扣回，body `{credits, note}`，负数为扣回）。
+
+隔离规则：会话（`chat_session.owner_id`）、长期记忆（`user_memory.user_id`）、通知、定时任务（`owner_id`）全部按账号归属；跨账号读写直接 404，不暴露存在性。管理员及以上在「设置 → 全部会话」可按账号筛选并只读查看所有人的对话。
+
+**多用户边界（明确取舍）**：业务数据（`ad_plan` / `ad_creative` / `ad_stat` / `imp_` 导入表）、技能库、知识库、全局设置、LLM Key 与配额是**所有登录用户共享**的，没有按组织/数据集隔离。因此本系统定位是「可信内部成员共用的内部工具」，不要当作面向外部租户的 SaaS 使用；对外开放时请只给可信的人开账号，并给不同账号分别设密码。
+
+**进程与状态边界**：
+- **共享状态可外置到 Redis**：配置 `REDIS_URL` 后，限流计数、登录失败锁定、图形验证码、通知去重、Agent 全局并发槽位改存 Redis（未配置或不可用时自动回退进程内实现）。Web 与独立调度进程共享同一份状态，重启不再清零限流/锁定/并发计数。compose 内置 `redis` 服务并默认接好 `REDIS_URL=redis://redis:6379/0`。
+- **独立调度进程**：`deploy/docker-compose.yml` 新增 `scheduler` 服务（`python scripts/run_scheduler.py`），Web 容器设 `SCHEDULER_IN_WEB=false` 不再启动调度与文件夹监听，Web 重启/升级不影响定时任务；本地直接 `uvicorn` 开发时 `SCHEDULER_IN_WEB` 默认 true 行为不变。两者用 MySQL `GET_LOCK("ad_agent_scheduler")` 互斥，即便同时启动也只有一个实例真正执行任务。
+- **Web 可横向扩展到多 worker（Redis 模式下）**：配置 `REDIS_URL` 后，`/chat/stream` 的流式会话也落到 Redis（`ad:stream:{id}` 状态 Hash + `:events` 事件 List + `ad:streams:active` 运行集合 + 初始化互斥锁）：producer 线程仍固定跑在创建会话的 worker，任何 worker 都能消费/断线续传/取消；同进程消费端由本地 Condition 即时唤醒，跨 worker 消费端按 0.15 秒短轮询；创建者进程崩溃时，消费端在超过 `deadline + 3s` 后自动补发超时收口事件。多 worker 模式下会话上下文自动禁用进程内 L1 缓存（统一读 MySQL，避免跨 worker 串轮次），附件正文落盘 `config/attachments/` 跨 worker 共享。compose 中在 `deploy/.env` 设 `WEB_WORKERS=2` 即可以多 worker 运行；未配置 `REDIS_URL` 时仍自动回退进程内实现、保持单 worker。鉴权用户缓存同样落 Redis（`ad:auth:user:{id}`），账号变更时主动删除缓存键，禁用账号/改密跨 worker 立即生效。
+- 定时任务的历史执行记录仍写 `config/scheduled_tasks.json`（与 Web 共享 `agent_config` 卷），单机串行写入由调度锁保证。这是当前架构的已知取舍。
 
 关闭账号体系：`.env` 里 `AUTH_ENABLED=0` 即回到单用户模式（所有接口按本机放行）。
 
@@ -647,6 +690,7 @@ app/
 scripts/
   init_db.py        建库建表
   gen_data.py       生成模拟数据
+  gen_seed_sql.py   生成部署种子 SQL（默认 1000 行）
   build_meta.py     口径入库
   run_eval.py       Golden Set 评估
   daily_report.py   日报生成与企业微信推送
@@ -655,6 +699,8 @@ deploy/
   docker-compose.yml
   Dockerfile
   mysql/init/01_schema.sql
+  mysql/init/02_readonly_user.sh
+  mysql/init/03_seed_demo.sql   部署自带 1000 条模拟数据（由 gen_seed_sql.py 生成）
 frontend/
   Dockerfile        多阶段构建 + nginx
   nginx.conf

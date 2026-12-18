@@ -7,6 +7,70 @@ x-logging: &default-logging
     max-size: "20m"
     max-file: "5"
 
+# Web（ad-agent）与独立调度进程（scheduler）共用同一套环境变量与镜像
+x-ad-agent-env: &ad-agent-env
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.longcat.chat/openai/v1}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-LongCat-2.5}
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  MYSQL_DB: ${MYSQL_DB:-ad_agent}
+  MYSQL_USER_RO: ${MYSQL_USER_RO:-ad_ro}
+  MYSQL_PASSWORD_RO: ${MYSQL_PASSWORD_RO:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RO}
+  MYSQL_USER_RW: ${MYSQL_USER_RW:-root}
+  MYSQL_PASSWORD_RW: ${MYSQL_PASSWORD_RW:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RW}
+  SQL_TIMEOUT_SEC: ${SQL_TIMEOUT_SEC:-10}
+  SQL_MAX_ROWS: ${SQL_MAX_ROWS:-500}
+  # 未装 sentence-transformers 时置 false，避免每次启动都尝试加载模型
+  EMBEDDING_ENABLED: ${EMBEDDING_ENABLED:-false}
+  VISION_BASE_URL: ${VISION_BASE_URL:-}
+  VISION_API_KEY: ${VISION_API_KEY:-}
+  VISION_MODEL: ${VISION_MODEL:-LongCat-2.5}
+  LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+  LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+  LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+  LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+  LOG_DIR: /app/logs
+  # 交付必填：为空时 compose 直接拒绝启动，避免裸奔上线
+  API_TOKEN: ${API_TOKEN:?请先在 deploy/.env 配置 API_TOKEN}
+  SETTINGS_TOKEN: ${SETTINGS_TOKEN:?请先在 deploy/.env 配置 SETTINGS_TOKEN}
+  # 账号体系：登录页的初始管理员。口令必须自己设，不允许沿用代码里的默认值
+  AUTH_ENABLED: ${AUTH_ENABLED:-true}
+  AUTH_BOOTSTRAP_ADMIN: ${AUTH_BOOTSTRAP_ADMIN:-admin}
+  AUTH_BOOTSTRAP_PASSWORD: ${AUTH_BOOTSTRAP_PASSWORD:?请先在 deploy/.env 配置 AUTH_BOOTSTRAP_PASSWORD（不要用 admin123456）}
+  AUTH_SECRET: ${AUTH_SECRET:-}
+  AUTH_TOKEN_TTL_HOURS: ${AUTH_TOKEN_TTL_HOURS:-720}
+  AUTH_TOKEN_RENEW_HOURS: ${AUTH_TOKEN_RENEW_HOURS:-168}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
+  RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+  # 登录/验证码按 IP 限速、其余写操作总量上限、Agent 全局并发上限
+  AUTH_LOGIN_RATE_PER_MIN: ${AUTH_LOGIN_RATE_PER_MIN:-12}
+  WRITE_RATE_LIMIT_PER_MIN: ${WRITE_RATE_LIMIT_PER_MIN:-240}
+  AGENT_MAX_CONCURRENCY: ${AGENT_MAX_CONCURRENCY:-8}
+  # 登录失败：连续 5 次锁 5 分钟，之后每再错一次叠加 10 分钟
+  AUTH_LOCK_MINUTES: ${AUTH_LOCK_MINUTES:-5}
+  AUTH_LOCK_EXTRA_MINUTES: ${AUTH_LOCK_EXTRA_MINUTES:-10}
+  # 接口文档默认关闭；/prometheus/metrics 默认需要登录或 API_TOKEN
+  DOCS_ENABLED: ${DOCS_ENABLED:-false}
+  METRICS_PUBLIC: ${METRICS_PUBLIC:-false}
+  LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+  # 共享状态 Redis：限流/登录锁定/验证码/通知去重/并发槽位跨进程共享
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  # 调度由独立 scheduler 服务负责，Web 进程不再启动调度循环
+  SCHEDULER_IN_WEB: ${SCHEDULER_IN_WEB:-false}
+  # 前端 nginx 会写 X-Real-IP，容器内后端需信任它才能按真实客户端限流；
+  # 后端端口只绑回环，不直接对外，只经 nginx 访问
+  TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+  # 没有令牌时是否只允许回环访问（生产保持 true）
+  UNAUTH_LOCAL_ONLY: ${UNAUTH_LOCAL_ONLY:-true}
+  SECURITY_HEADERS_ENABLED: ${SECURITY_HEADERS_ENABLED:-true}
+  MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-12582912}
+  DATA_MAX_LAG_DAYS: ${DATA_MAX_LAG_DAYS:-2}
+  TASK_WEBHOOK_URL: ${TASK_WEBHOOK_URL:-}
+  # 站内通知外发（企业微信 / 飞书 / 钉钉群机器人或通用 webhook）
+  NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+  NOTIFY_WEBHOOK_ENABLED: ${NOTIFY_WEBHOOK_ENABLED:-true}
+
 services:
   mysql:
     image: mysql:8.0
@@ -43,56 +107,20 @@ services:
         # 0 = 不装 sentence-transformers（镜像小、启动快，用内置哈希向量）；
         # 1 = 装真向量模型（镜像会多出 GB 级 torch 依赖，构建明显变慢）
         WITH_EMBEDDING: ${WITH_EMBEDDING:-0}
-    environment:
-      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.longcat.chat/openai/v1}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-LongCat-2.5}
-      MYSQL_HOST: mysql
-      MYSQL_PORT: "3306"
-      MYSQL_DB: ${MYSQL_DB:-ad_agent}
-      MYSQL_USER_RO: ${MYSQL_USER_RO:-ad_ro}
-      MYSQL_PASSWORD_RO: ${MYSQL_PASSWORD_RO:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RO}
-      MYSQL_USER_RW: ${MYSQL_USER_RW:-root}
-      MYSQL_PASSWORD_RW: ${MYSQL_PASSWORD_RW:?请先在 deploy/.env 配置 MYSQL_PASSWORD_RW}
-      SQL_TIMEOUT_SEC: ${SQL_TIMEOUT_SEC:-10}
-      SQL_MAX_ROWS: ${SQL_MAX_ROWS:-500}
-      # 未装 sentence-transformers 时置 false，避免每次启动都尝试加载模型
-      EMBEDDING_ENABLED: ${EMBEDDING_ENABLED:-false}
-      VISION_BASE_URL: ${VISION_BASE_URL:-}
-      VISION_API_KEY: ${VISION_API_KEY:-}
-      VISION_MODEL: ${VISION_MODEL:-LongCat-2.5}
-      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
-      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
-      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
-      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
-      LOG_DIR: /app/logs
-      # 交付必填：为空时 compose 直接拒绝启动，避免裸奔上线
-      API_TOKEN: ${API_TOKEN:?请先在 deploy/.env 配置 API_TOKEN}
-      SETTINGS_TOKEN: ${SETTINGS_TOKEN:?请先在 deploy/.env 配置 SETTINGS_TOKEN}
-      # 账号体系：登录页的初始管理员。口令必须自己设，不允许沿用代码里的默认值
-      AUTH_ENABLED: ${AUTH_ENABLED:-true}
-      AUTH_BOOTSTRAP_ADMIN: ${AUTH_BOOTSTRAP_ADMIN:-admin}
-      AUTH_BOOTSTRAP_PASSWORD: ${AUTH_BOOTSTRAP_PASSWORD:?请先在 deploy/.env 配置 AUTH_BOOTSTRAP_PASSWORD（不要用 admin123456）}
-      AUTH_SECRET: ${AUTH_SECRET:-}
-      AUTH_TOKEN_TTL_HOURS: ${AUTH_TOKEN_TTL_HOURS:-12}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
-      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
-      # 前端 nginx 会写 X-Real-IP，容器内后端需信任它才能按真实客户端限流；
-      # 后端端口只绑回环，不直接对外，只经 nginx 访问
-      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
-      # 没有令牌时是否只允许回环访问（生产保持 true）
-      UNAUTH_LOCAL_ONLY: ${UNAUTH_LOCAL_ONLY:-true}
-      SECURITY_HEADERS_ENABLED: ${SECURITY_HEADERS_ENABLED:-true}
-      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-12582912}
-      DATA_MAX_LAG_DAYS: ${DATA_MAX_LAG_DAYS:-2}
-      TASK_WEBHOOK_URL: ${TASK_WEBHOOK_URL:-}
-      # 站内通知外发（企业微信 / 飞书 / 钉钉群机器人或通用 webhook）
-      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+    environment: *ad-agent-env
+    # 默认单 worker；compose 已接好 REDIS_URL（流式会话/限流/锁定/验证码/去重/并发槽位
+    # 全部共享），需要横向扩展时在 deploy/.env 设 WEB_WORKERS=2（或更多）即可
+    command:
+      - "sh"
+      - "-c"
+      - "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*' --workers ${WEB_WORKERS:-1}"
     ports:
       # 只绑回环：对外只经 nginx 的 /api，避免绕过限流与安全头
       - "127.0.0.1:8000:8000"
     depends_on:
       mysql:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     volumes:
       - agent_logs:/app/logs
@@ -100,8 +128,8 @@ services:
       - agent_config:/app/config
       - agent_skills:/app/app/skills/library
     restart: unless-stopped
-    # 单 worker：SSE 会话缓存、通知去重、限流计数、鉴权缓存都在进程内存里，
-    # 加 --workers 会导致前端丢事件、同一通知重复外发。要横向扩展需先把这些状态外置。
+    # 单 worker 保持 SSE 流式会话与图执行的进程内开销最小；配置 REDIS_URL 后
+    # 流式会话缓存已在 Redis 共享，可通过 WEB_WORKERS 调整 uvicorn worker 数
     healthcheck:
       test:
         [
@@ -114,6 +142,40 @@ services:
       timeout: 5s
       retries: 5
       start_period: 40s
+    logging: *default-logging
+
+  # 共享状态 Redis（仅容器网络内可达，不映射宿主机端口；状态丢失可重算故关闭持久化）
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    logging: *default-logging
+
+  # 独立调度进程：定时任务 + 文件夹监听，与 Web 服务生命周期解耦；
+  # 通过 MySQL GET_LOCK 与 Web 互斥，即使 Web 侧误开调度也不会重复执行
+  scheduler:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        WITH_EMBEDDING: ${WITH_EMBEDDING:-0}
+    command: ["python", "scripts/run_scheduler.py"]
+    environment: *ad-agent-env
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - agent_logs:/app/logs
+      - agent_config:/app/config
+      - agent_skills:/app/app/skills/library
+    restart: unless-stopped
     logging: *default-logging
 
   frontend:

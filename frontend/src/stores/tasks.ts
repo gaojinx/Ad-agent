@@ -28,6 +28,7 @@ export const useTasksStore = defineStore('tasks', () => {
   const scriptingId = ref('')
   const modeBusy = ref('')
   const loaded = ref(false)
+  const loadError = ref('')
   const trash = ref<TrashedTask[]>([])
   const trashLoading = ref(false)
   const trashBusy = ref('')
@@ -59,13 +60,27 @@ export const useTasksStore = defineStore('tasks', () => {
 
   async function load(): Promise<void> {
     loading.value = true
+    loadError.value = ''
     try {
       tasks.value = (await getTasks()).items
       loaded.value = true
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : '定时任务加载失败')
+      const message = error instanceof Error ? error.message : '定时任务加载失败'
+      loadError.value = message
     } finally {
       loading.value = false
+    }
+  }
+
+  /** 顶栏任务中心静默刷新：不打断当前页面、不弹错误提示，返回是否成功。 */
+  async function refreshQuiet(): Promise<boolean> {
+    try {
+      tasks.value = (await getTasks()).items
+      loaded.value = true
+      loadError.value = ''
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -78,6 +93,8 @@ export const useTasksStore = defineStore('tasks', () => {
     saving.value = true
     try {
       tasks.value = [await createTask({ ...draft }), ...tasks.value]
+      loaded.value = true
+      loadError.value = ''
       ElMessage.success('定时任务已创建')
       return true
     } catch (error) {
@@ -283,13 +300,14 @@ export const useTasksStore = defineStore('tasks', () => {
     }
   }
 
-  /** 立即执行，返回报告文本、最新任务与失败原因。 */
+  /** 立即执行，返回报告文本、最新任务与失败原因；可传区间对同步任务手动补数。 */
   async function run(
     task: ScheduledTask,
+    options?: { date_start: string; date_end: string },
   ): Promise<{ ok: boolean; report: string; name: string; error: string; task: ScheduledTask }> {
     runningId.value = task.id
     try {
-      const updated = await runTask(task.id)
+      const updated = await runTask(task.id, options)
       replace(updated)
       if (updated.last_status === 'success') {
         ElMessage.success('任务执行完成')
@@ -322,12 +340,14 @@ export const useTasksStore = defineStore('tasks', () => {
     scriptingId,
     modeBusy,
     loaded,
+    loadError,
     activeCount,
     trash,
     trashLoading,
     trashBusy,
     trashCount,
     load,
+    refreshQuiet,
     create,
     update,
     refreshTask,

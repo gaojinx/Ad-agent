@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import { Refresh } from '@element-plus/icons-vue'
 import type { EChartsCoreOption } from 'echarts/core'
@@ -11,11 +11,13 @@ import EChart from '@/components/charts/EChart.vue'
 import ExportMenu from '@/components/common/ExportMenu.vue'
 import RollingNumber from '@/components/common/RollingNumber.vue'
 import { useChatStore } from '@/stores/chat'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useThemeStore } from '@/stores/theme'
 import { tooltipAboveCursor } from '@/utils/chartTooltip'
 
 const themeStore = useThemeStore()
 const chatStore = useChatStore()
+const preferences = usePreferencesStore()
 const skin = computed(() => {
   const dark = themeStore.resolved === 'dark'
   return {
@@ -139,6 +141,10 @@ function formatUpdated(iso: string): string {
 }
 
 onMounted(() => {
+  restoreView()
+  void nextTick(() => {
+    viewRestoring = false
+  })
   void load()
 })
 
@@ -202,6 +208,53 @@ const TREND_METRICS = [
   { key: 'cpl', label: '线索成本' },
 ]
 const visibleTrend = ref(['cost', 'cpl'])
+
+/** 记住上次的区间与指标勾选（按账号存入数据库），下次进来直接还原 */
+interface DashboardViewState {
+  days?: number
+  custom?: boolean
+  custom_range?: [string, string] | null
+  metrics?: string[]
+}
+
+let viewRestoring = true
+
+function restoreView(): void {
+  const saved = preferences.prefs.dashboard_view as DashboardViewState | undefined
+  if (!saved || typeof saved !== 'object') return
+  if (typeof saved.days === 'number' && RANGES.some((item) => item.value === saved.days)) {
+    days.value = saved.days
+  }
+  if (
+    saved.custom &&
+    Array.isArray(saved.custom_range) &&
+    saved.custom_range.length === 2
+  ) {
+    const [start, end] = saved.custom_range
+    if (start && end) {
+      custom.value = true
+      customRange.value = [String(start), String(end)]
+    }
+  }
+  if (Array.isArray(saved.metrics) && saved.metrics.length) {
+    const valid = saved.metrics.filter((key) => TREND_METRICS.some((item) => item.key === key))
+    if (valid.length) visibleTrend.value = valid
+  }
+}
+
+function saveView(): void {
+  if (viewRestoring) return
+  preferences.set({
+    dashboard_view: {
+      days: days.value,
+      custom: custom.value,
+      custom_range: customRange.value,
+      metrics: [...visibleTrend.value],
+    },
+  })
+}
+
+watch([days, custom, customRange, visibleTrend], saveView, { deep: true })
 
 /** 计划明细筛选与导出 */
 const planSearch = ref('')
@@ -775,5 +828,84 @@ const planOption = computed<EChartsCoreOption>(() => ({
 
 .dash-body .anomaly-card {
   margin-top: 0;
+}
+
+@media (max-width: 768px) {
+  .page-actions.dash-actions {
+    align-items: stretch;
+  }
+
+  .dash-action-row {
+    width: 100%;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+
+  /* 窄屏把预设区间等分铺满，与刷新按钮保持同一行，避免刷新按钮单独换行 */
+  .dash-action-row :deep(.el-radio-group) {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .dash-action-row :deep(.el-radio-button) {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .dash-action-row :deep(.el-radio-button__inner) {
+    width: 100%;
+    padding-right: 4px;
+    padding-left: 4px;
+  }
+
+  .refresh-btn {
+    min-width: 64px;
+    padding-right: 10px;
+    padding-left: 10px;
+  }
+
+  /* 未选自定义区间时不再保留隐藏的日期选择器占位，收回 40px 空白 */
+  .dash-custom-row.is-placeholder {
+    display: none;
+  }
+
+  .dash-custom-row {
+    flex-wrap: wrap;
+  }
+
+  .dash-custom-label {
+    display: none;
+  }
+
+  .dash-body {
+    gap: 14px;
+  }
+
+  .dash-body .kpi-grid,
+  .dash-body .chart-grid {
+    gap: 10px;
+  }
+
+  .metric-toggles {
+    margin-left: 0;
+    white-space: normal;
+  }
+
+  .table-toolbar {
+    width: 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+
+  .toolbar-select {
+    flex: 1 1 110px;
+    width: auto;
+  }
+
+  .toolbar-input {
+    flex: 1 1 150px;
+    width: auto;
+  }
 }
 </style>

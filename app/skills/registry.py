@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from datetime import datetime, timedelta
@@ -23,6 +24,9 @@ LIBRARY_DIR = Path(__file__).parent / "library"
 SKILL_TRASH_DIR = BASE_DIR / "config" / "skill_trash"
 SKILL_TRASH_INDEX = BASE_DIR / "config" / "skill_trash_index.json"
 SKILL_TRASH_RETENTION_DAYS = 30
+SKILL_VERSIONS_DIR = BASE_DIR / "config" / "skill_versions"
+SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+SKILL_VERSION_KEEP = 20
 
 
 def _parse_skill(path: Path) -> Skill | None:
@@ -301,3 +305,163 @@ def empty_skill_trash() -> int:
         _remove_trash_files(entry)
     _write_trash_index([])
     return len(entries)
+
+
+def _skill_dir(name: str) -> Path:
+    """技能名必须符合白名单正则，避免路径穿越写库。"""
+    if not SKILL_NAME_RE.match(name or ""):
+        raise ValueError("技能标识只能包含小写字母、数字与下划线，且以字母开头（2~64 位）")
+    return LIBRARY_DIR / name
+
+
+def _render_skill_md(
+    *, name: str, title: str, description: str, keywords: list[str], priority: int,
+    guidance: str, auto: bool = False,
+) -> str:
+    meta: dict[str, object] = {
+        "name": name,
+        "title": (title or name).strip()[:80],
+        "description": (description or "").strip()[:500],
+        "keywords": [str(item).strip() for item in keywords if str(item).strip()][:30],
+        "priority": int(priority),
+    }
+    if auto:
+        meta["auto"] = True
+    front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
+    body = (guidance or "").strip()
+    return f"---\n{front}\n---\n\n{body}\n"
+
+
+def _backup_skill_version(name: str, raw: str) -> None:
+    if not raw.strip():
+        return
+    folder = SKILL_VERSIONS_DIR / name
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = _now().strftime("%Y%m%d_%H%M%S_%f")
+    (folder / f"{stamp}.md").write_text(raw, encoding="utf-8")
+    files = sorted(folder.glob("*.md"))
+    for old in files[:-SKILL_VERSION_KEEP]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def list_skill_versions(name: str) -> list[dict[str, object]]:
+    """技能历史版本（最新在前），仅管理员可查。"""
+    folder = SKILL_VERSIONS_DIR / name
+    if not folder.is_dir() or not SKILL_NAME_RE.match(name or ""):
+        return []
+    items: list[dict[str, object]] = []
+    for path in sorted(folder.glob("*.md"), reverse=True):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            stat = path.stat()
+        except OSError:
+            continue
+        items.append(
+            {
+                "version": path.stem,
+                "size": stat.st_size,
+                "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+                "preview": raw[:160],
+            }
+        )
+    return items
+
+
+def restore_skill_version(name: str, version: str) -> dict[str, object]:
+    """回滚到指定历史版本：先备份当前内容，再覆盖 SKILL.md 并重载。"""
+    if not SKILL_NAME_RE.match(name or ""):
+        raise ValueError("技能标识不合法")
+    if not re.match(r"^[0-9_]+$", version or ""):
+        raise ValueError("版本号格式不正确")
+    folder = SKILL_VERSIONS_DIR / name
+    source = folder / f"{version}.md"
+    if not source.is_file():
+        raise FileNotFoundError("该历史版本不存在")
+    target = _skill_dir(name) / "SKILL.md"
+    if not target.is_file():
+        raise FileNotFoundError("技能不存在")
+    current = target.read_text(encoding="utf-8")
+    restored = source.read_text(encoding="utf-8")
+    if not restored.lstrip().startswith("---"):
+        raise ValueError("历史版本内容无效，无法回滚")
+    _backup_skill_version(name, current)
+    target.write_text(restored, encoding="utf-8")
+    reload_skills()
+    skill = next((item for item in load_skills() if item.name == name), None)
+    if skill is None:
+        raise ValueError("回滚后的技能无法解析，请检查内容")
+    return _skill_payload(skill, enabled=name not in _disabled_names())
+
+
+def save_skill(
+    name: str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    keywords: list[str] | None = None,
+    priority: int | None = None,
+    guidance: str | None = None,
+    enabled: bool | None = None,
+    create: bool = False,
+) -> dict[str, object]:
+    """在线新建或编辑技能：写入 SKILL.md 并保留上一版本，支持启停。"""
+    dir_path = _skill_dir(name)
+    current = next((item for item in load_skills() if item.name == name), None)
+    if create and current is not None:
+        raise FileExistsError("同名技能已存在")
+    if not create and current is None:
+        raise FileNotFoundError("技能不存在")
+    if current is None and dir_path.exists():
+        raise FileExistsError("同名技能目录已存在")
+
+    if create or guidance is not None or title is not None or keywords is not None or description is not None or priority is not None:
+        base = (
+            {
+                "title": current.title,
+                "description": current.description,
+                "keywords": list(current.keywords),
+                "priority": current.priority,
+                "guidance": current.guidance,
+                "auto": current.auto,
+            }
+            if current is not None
+            else {"title": name, "description": "", "keywords": [], "priority": 0, "guidance": "", "auto": False}
+        )
+        new_title = base["title"] if title is None else title
+        new_desc = base["description"] if description is None else description
+        new_keywords = base["keywords"] if keywords is None else keywords
+        new_priority = base["priority"] if priority is None else priority
+        new_guidance = base["guidance"] if guidance is None else guidance
+        if not str(new_title).strip():
+            raise ValueError("技能标题不能为空")
+        if not [str(item).strip() for item in new_keywords if str(item).strip()]:
+            raise ValueError("至少填写一个触发关键词")
+        if not str(new_guidance).strip():
+            raise ValueError("技能指引正文不能为空")
+        raw = _render_skill_md(
+            name=name, title=str(new_title), description=str(new_desc),
+            keywords=[str(item) for item in new_keywords], priority=int(new_priority),
+            guidance=str(new_guidance), auto=bool(base["auto"]),
+        )
+        dir_path.mkdir(parents=True, exist_ok=True)
+        skill_file = dir_path / "SKILL.md"
+        if skill_file.is_file():
+            _backup_skill_version(name, skill_file.read_text(encoding="utf-8"))
+        skill_file.write_text(raw, encoding="utf-8")
+        reload_skills()
+
+    if enabled is not None:
+        disabled = _disabled_names()
+        if enabled:
+            disabled.discard(name)
+        else:
+            disabled.add(name)
+        update_runtime_settings({"disabled_skills": sorted(disabled)})
+
+    saved = next((item for item in load_skills() if item.name == name), None)
+    if saved is None:
+        raise ValueError("技能保存后解析失败，请检查 front matter 与关键词")
+    return _skill_payload(saved, enabled=name not in _disabled_names())

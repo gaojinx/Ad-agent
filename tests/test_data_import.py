@@ -517,3 +517,44 @@ def test_import_table_persists_columns_json(monkeypatch):
     names = {item["name"]: item["original"] for item in cols}
     assert names.get("cost") == "消耗"
     assert names.get("stat_date") == "日期"
+
+
+def test_purge_orphan_attachment_tables_only_drops_dead(monkeypatch):
+    class _Result:
+        def scalars(self):
+            return iter(["imp_att_live", "imp_att_dead", "imp_att_Dead2"])
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, _stmt):
+            return _Result()
+
+    class _Engine:
+        def connect(self):
+            return _Conn()
+
+    calls: list[tuple[str, object]] = []
+
+    def fake_drop(name, engine=None):
+        calls.append((name, engine))
+        return True
+
+    monkeypatch.setattr(di, "drop_imported", fake_drop)
+    engine = _Engine()
+    dropped = di.purge_orphan_attachment_tables(engine=engine, live_ids={"live"})
+    assert dropped == ["imp_att_dead", "imp_att_Dead2"]
+    assert [name for name, _ in calls] == ["imp_att_dead", "imp_att_Dead2"]
+    assert all(eng is engine for _, eng in calls)
+
+
+def test_purge_orphan_attachment_tables_swallows_query_error():
+    class _BrokenEngine:
+        def connect(self):
+            raise RuntimeError("db down")
+
+    assert di.purge_orphan_attachment_tables(engine=_BrokenEngine(), live_ids=set()) == []

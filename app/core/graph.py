@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
 import uuid
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Any
 
 from langgraph.graph import END, StateGraph
@@ -15,6 +17,86 @@ from app.core import attachments, followups, mcp_hub, meta_store, nodes, project
 from app.core import context as context_store
 from app.core import memory as memory_store
 from app.core.state import AgentState
+
+logger = logging.getLogger("ad_agent.graph")
+
+
+class AgentBusyError(RuntimeError):
+    """同时运行的 Agent 轮数达到上限（AGENT_MAX_CONCURRENCY）。"""
+
+
+_SLOT_LOCK = threading.Lock()
+_AGENT_ACTIVE = 0
+_SLOT_ZSET = "ad:agent:slots"
+
+
+def _acquire_agent_slot() -> Any:
+    """占用一个全局并发槽位；已满立即抛 AgentBusyError（接口层转 429）。
+
+    返回值是占用凭证：False=未开启并发限制；True=进程内槽位；"redis:<member>"=Redis 槽位。
+    配置 REDIS_URL 后走 Redis 有序集合（score 为占用时间，超租约自动清理，
+    进程崩溃不会永久占坑），Web 与独立调度进程共享同一并发上限。
+    """
+    global _AGENT_ACTIVE
+    limit = int(get_settings().agent_max_concurrency or 0)
+    if limit <= 0:
+        return False
+    from app.core import shared_state
+
+    client = shared_state.get_redis()
+    if client is not None:
+        try:
+            now = time.time()
+            lease = max(120, int(get_settings().reply_timeout_sec or 0) + 120)
+            member = uuid.uuid4().hex
+            client.zremrangebyscore(_SLOT_ZSET, 0, now - lease)
+            # 先占位再看总数：超限时立刻撤销自己，避免并发占位把别人挤掉
+            client.zadd(_SLOT_ZSET, {member: now})
+            if int(client.zcard(_SLOT_ZSET)) > limit:
+                client.zrem(_SLOT_ZSET, member)
+                raise AgentBusyError("当前并发请求已满，请稍后重试")
+            return f"redis:{member}"
+        except AgentBusyError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - Redis 异常降级进程内
+            logger.warning("Redis 并发槽位不可用，回退进程内：%s", exc)
+    with _SLOT_LOCK:
+        if _AGENT_ACTIVE >= limit:
+            raise AgentBusyError("当前并发请求已满，请稍后重试")
+        _AGENT_ACTIVE += 1
+        return True
+
+
+def _release_agent_slot(acquired: Any) -> None:
+    global _AGENT_ACTIVE
+    if not acquired:
+        return
+    if isinstance(acquired, str) and acquired.startswith("redis:"):
+        from app.core import shared_state
+
+        client = shared_state.get_redis()
+        if client is not None:
+            try:
+                client.zrem(_SLOT_ZSET, acquired.removeprefix("redis:"))
+                return
+            except Exception as exc:  # noqa: BLE001 - 释放失败由租约过期兜底
+                logger.warning("Redis 释放并发槽位失败：%s", exc)
+        return
+    with _SLOT_LOCK:
+        _AGENT_ACTIVE = max(0, _AGENT_ACTIVE - 1)
+
+
+def active_agent_runs() -> int:
+    from app.core import shared_state
+
+    client = shared_state.get_redis()
+    if client is not None:
+        try:
+            return int(client.zcard(_SLOT_ZSET))
+        except Exception:  # noqa: BLE001
+            pass
+    with _SLOT_LOCK:
+        return _AGENT_ACTIVE
 
 
 def _out_of_scope_target(state: AgentState) -> str:
@@ -127,26 +209,39 @@ _STREAM_NODE_NAMES = {
 }
 
 
+def _deadline_guard(node_fn):
+    """节点边界止损：已过本轮截止时间就不再启动下一个节点。"""
+
+    @wraps(node_fn)
+    def wrapped(state, *args, **kwargs):
+        deadline = state.get("deadline") if isinstance(state, dict) else None
+        if deadline and time.time() > float(deadline):
+            raise TimeoutError("reply timeout")
+        return node_fn(state, *args, **kwargs)
+
+    return wrapped
+
+
 def build_graph():
     builder = StateGraph(AgentState)
 
-    builder.add_node("understand", nodes.understand_node)
-    builder.add_node("clarify", nodes.clarify_node)
-    builder.add_node("intent", nodes.intent_node)
-    builder.add_node("answer_attachment", nodes.attachment_answer_node)
-    builder.add_node("retrieve_meta", nodes.retrieve_meta_node)
-    builder.add_node("gen_sql", nodes.gen_sql_node)
-    builder.add_node("validate_sql", nodes.validate_sql_node)
-    builder.add_node("execute_sql", nodes.execute_sql_node)
-    builder.add_node("check_result", nodes.check_result_node)
-    builder.add_node("gen_report", nodes.gen_report_node)
-    builder.add_node("reject", nodes.reject_node)
-    builder.add_node("general_answer", nodes.general_answer_node)
-    builder.add_node("config_answer", nodes.config_answer_node)
-    builder.add_node("mcp_answer", nodes.mcp_answer_node)
-    builder.add_node("data_status", nodes.data_status_node)
-    builder.add_node("action", nodes.action_node)
-    builder.add_node("trace_log", nodes.trace_log_node)
+    builder.add_node("understand", _deadline_guard(nodes.understand_node))
+    builder.add_node("clarify", _deadline_guard(nodes.clarify_node))
+    builder.add_node("intent", _deadline_guard(nodes.intent_node))
+    builder.add_node("answer_attachment", _deadline_guard(nodes.attachment_answer_node))
+    builder.add_node("retrieve_meta", _deadline_guard(nodes.retrieve_meta_node))
+    builder.add_node("gen_sql", _deadline_guard(nodes.gen_sql_node))
+    builder.add_node("validate_sql", _deadline_guard(nodes.validate_sql_node))
+    builder.add_node("execute_sql", _deadline_guard(nodes.execute_sql_node))
+    builder.add_node("check_result", _deadline_guard(nodes.check_result_node))
+    builder.add_node("gen_report", _deadline_guard(nodes.gen_report_node))
+    builder.add_node("reject", _deadline_guard(nodes.reject_node))
+    builder.add_node("general_answer", _deadline_guard(nodes.general_answer_node))
+    builder.add_node("config_answer", _deadline_guard(nodes.config_answer_node))
+    builder.add_node("mcp_answer", _deadline_guard(nodes.mcp_answer_node))
+    builder.add_node("data_status", _deadline_guard(nodes.data_status_node))
+    builder.add_node("action", _deadline_guard(nodes.action_node))
+    builder.add_node("trace_log", _deadline_guard(nodes.trace_log_node))
 
     builder.set_entry_point("understand")
     builder.add_conditional_edges(
@@ -215,6 +310,476 @@ def get_graph():
     return build_graph()
 
 
+# ---------------------------------------------------------------- 单轮超时收口
+# 超时说明只讲业务结果（哪些数据 / 结论好了、哪些没好），不向用户直出节点名与执行步骤
+# 取数主链路的阶段顺序：用来推断「未完成」环节与预计耗时
+_TIMEOUT_PIPELINE = (
+    "understand",
+    "retrieve_meta",
+    "gen_sql",
+    "validate_sql",
+    "execute_sql",
+    "check_result",
+    "gen_report",
+)
+
+_TIMEOUT_ETA_BY_NODE = {
+    "understand": "约 2-5 分钟",
+    "retrieve_meta": "约 1-3 分钟",
+    "gen_sql": "约 1-3 分钟",
+    "validate_sql": "约 1-3 分钟",
+    "execute_sql": "约 1-2 分钟",
+    "check_result": "约 1-2 分钟",
+    "gen_report": "约 1-2 分钟",
+    "general_answer": "约 1-2 分钟",
+    "config_answer": "约 1-2 分钟",
+    "mcp_answer": "约 1-3 分钟",
+}
+_TIMEOUT_DEFAULT_ETA = "约 2-5 分钟"
+
+
+def timeout_minutes(timeout_sec: int) -> int:
+    return max(1, int(round(float(timeout_sec or 0) / 60.0)))
+
+
+def timeout_limit_text(timeout_sec: int) -> str:
+    """超时上限的口语化写法：1800 → 30 分钟，90 → 1 分 30 秒，30 → 30 秒。"""
+    sec = max(1, int(round(float(timeout_sec or 0))))
+    if sec >= 60:
+        minutes, rest = divmod(sec, 60)
+        return f"{minutes} 分钟" if rest == 0 else f"{minutes} 分 {rest} 秒"
+    return f"{sec} 秒"
+
+
+_QUERY_NODES = {
+    "retrieve_meta",
+    "gen_sql",
+    "validate_sql",
+    "execute_sql",
+    "check_result",
+    "gen_report",
+}
+
+
+def _timeout_column_labels(snapshot: dict[str, Any]) -> list[str]:
+    """本轮查询列名翻成业务指标名（如 cost → 消耗），拿不到就退回原列名。"""
+    columns = [str(col) for col in (snapshot.get("columns") or []) if str(col)]
+    if not columns:
+        return []
+    mapping: dict[str, str] = {}
+    try:
+        for item in meta_store.build_column_meta(columns):
+            if isinstance(item, dict) and item.get("key"):
+                mapping[str(item["key"]).strip().lower()] = str(
+                    item.get("label") or item["key"]
+                )
+    except Exception:
+        mapping = {}
+    labels: list[str] = []
+    for col in columns:
+        label = mapping.get(col.strip().lower(), col)
+        if label and label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _timeout_business_summary(
+    snapshot: dict[str, Any], current_node: str
+) -> tuple[list[str], list[str], str, str]:
+    """把执行进度翻成业务结果：哪些数据 / 结论已经好了、哪些还没好、下一轮怎么做。
+
+    返回 (ready, pending, next_hint, eta)。只描述用户关心的结果，不提节点名、
+    SQL 校验、召回等内部动作。
+    """
+    trace_nodes = [
+        str(entry.get("node") or "")
+        for entry in (snapshot.get("trace") or [])
+        if isinstance(entry, dict)
+    ]
+    active = set(trace_nodes) | ({current_node} if current_node else set())
+    rows = snapshot.get("rows") or []
+    anomalies = [item for item in (snapshot.get("anomalies") or []) if isinstance(item, dict)]
+    sql = str(snapshot.get("sql") or "").strip()
+    report_text = str(snapshot.get("report") or "").strip()
+    date_start = str(snapshot.get("date_start") or "")
+    date_end = str(snapshot.get("date_end") or "")
+    when = f"{date_start} 至 {date_end} " if date_start and date_end else ""
+
+    # 非取数链路：按业务结果描述
+    if "mcp_answer" in active:
+        return (
+            [],
+            ["外部平台的数据还没取回来，回答也还没生成"],
+            "回复「继续」，我会重新获取外部资料并把回答补上。",
+            _TIMEOUT_ETA_BY_NODE.get("mcp_answer", _TIMEOUT_DEFAULT_ETA),
+        )
+    if "answer_attachment" in active:
+        return (
+            [],
+            ["附件内容还没分析完，回答也还没生成"],
+            "回复「继续」，我会接着分析附件并把回答补上。",
+            _TIMEOUT_ETA_BY_NODE.get("mcp_answer", _TIMEOUT_DEFAULT_ETA),
+        )
+    if "action" in active:
+        return (
+            [],
+            ["你要的操作还没执行完"],
+            "回复「继续」，我会先确认这项操作是否已生效，没生效再补做，避免重复执行。",
+            _TIMEOUT_DEFAULT_ETA,
+        )
+    other_answers = {"general_answer", "config_answer", "data_status", "reject"}
+    if not (_QUERY_NODES & active) and (active & other_answers):
+        return (
+            [],
+            ["回答内容还没写完"],
+            "回复「继续」，我会接着把回答写完。",
+            _TIMEOUT_ETA_BY_NODE.get(current_node, "约 1-2 分钟"),
+        )
+
+    ready: list[str] = []
+    pending: list[str] = []
+    # 只有节点跑完（进入 trace）才算数；正在跑的节点不能当成已拿到结果
+    executed = "execute_sql" in trace_nodes
+    checked = "check_result" in trace_nodes
+    report_done = "gen_report" in trace_nodes or bool(report_text)
+
+    # 1) 数据：哪些好了、哪些没好
+    if executed:
+        if rows:
+            line = f"{when}的投放数据已经查好：共 {len(rows)} 行"
+            labels = _timeout_column_labels(snapshot)
+            if labels:
+                line += f"（{'、'.join(labels[:4])}）"
+            ready.append(line)
+        else:
+            ready.append(f"{when}的数据查询已经跑完，没有查到符合条件的记录")
+    elif sql and current_node == "execute_sql":
+        pending.append(
+            f"{when}的数据还没查到：查询已提交，结果还没返回"
+            if when
+            else "数据还没查到：查询已提交，结果还没返回"
+        )
+    elif sql:
+        pending.append(
+            f"{when}的数据还没查到：查询范围已确定，结果还没返回"
+            if when
+            else "数据还没查到：查询范围已确定，结果还没返回"
+        )
+    else:
+        pending.append("数据还没开始查")
+
+    # 2) 异常检查
+    if checked:
+        if anomalies:
+            objects = [str(item.get("object")) for item in anomalies if item.get("object")]
+            suffix = (
+                f"（{'、'.join(objects[:2])}{' 等' if len(objects) > 2 else ''}）"
+                if objects
+                else ""
+            )
+            ready.append(f"已检查出 {len(anomalies)} 条指标异常{suffix}")
+        else:
+            ready.append("已检查过指标异常，暂时没发现异常")
+    elif executed:
+        pending.append("指标异常还没检查完")
+
+    # 3) 分析结论
+    if report_done:
+        ready.append("分析结论已生成")
+    else:
+        pending.append("分析结论还没生成，暂时给不出判断和建议")
+
+    # 下一轮怎么做
+    if executed and not report_done:
+        if not checked:
+            hint = "回复「继续」，我会基于已查到的数据补上异常检查和分析结论。"
+        else:
+            hint = "回复「继续」，我会基于已查到的数据补上分析结论和建议。"
+    elif executed:
+        hint = "回复「继续」，我会把剩下的部分补完。"
+    elif sql:
+        hint = "回复「继续」，我会接着把查询跑完，补上数据和分析结论。"
+    elif trace_nodes or current_node:
+        hint = "回复「继续」，我会接着查数据并给出分析结论。"
+    else:
+        hint = "回复「继续」，我会从头接着处理这个问题。"
+
+    eta = _timeout_eta(trace_nodes, current_node)
+    return ready, pending, hint, eta
+
+
+def _timeout_eta(trace_nodes: list[str], current_node: str) -> str:
+    if current_node and current_node in _TIMEOUT_ETA_BY_NODE:
+        return _TIMEOUT_ETA_BY_NODE[current_node]
+    if current_node and current_node not in _TIMEOUT_PIPELINE:
+        return _TIMEOUT_ETA_BY_NODE.get(current_node, _TIMEOUT_DEFAULT_ETA)
+    for node in reversed(_TIMEOUT_PIPELINE):
+        if node in trace_nodes:
+            return _TIMEOUT_ETA_BY_NODE.get(node, _TIMEOUT_DEFAULT_ETA)
+    return _TIMEOUT_DEFAULT_ETA
+
+
+def _timeout_report_text(
+    snapshot: dict[str, Any], current_node: str, timeout_sec: int
+) -> tuple[str, str]:
+    """返回 (给用户看的超时说明, 未完成摘要)；按业务结果组织：已拿到 → 还缺 → 预计耗时 → 下一轮。"""
+    limit_text = timeout_limit_text(timeout_sec)
+    ready, pending, hint, eta = _timeout_business_summary(snapshot, current_node)
+    parts: list[str] = [f"本轮处理超过 {limit_text}，已自动停止，结果还没整理完。"]
+    parts.append("**已完成**")
+    parts.append(
+        "\n".join(f"- {line}" for line in ready) if ready else "- 暂时还没有可用的数据或结论"
+    )
+    parts.append("**未完成**")
+    parts.append("\n".join(f"- {line}" for line in pending) if pending else "- 没有未完成项")
+    parts.append(f"**预计还需**：{eta}。")
+    parts.append(f"**下一轮**：{hint}")
+    return "\n\n".join(parts), "；".join(pending)
+
+
+def _timeout_record_note(unfinished: str, limit_text: str) -> str:
+    """写入会话上下文的简短备注：下一轮理解节点据此把「继续」还原成原问题。"""
+    return (
+        f"（上一轮处理超过 {limit_text} 被中断，尚未完成：{unfinished}。"
+        "用户回复「继续」表示接着完成这个问题。）"
+    )
+
+
+def _trace_raw_tokens(trace: list[dict[str, Any]] | None) -> int:
+    """汇总本轮 trace 里各节点记录的 LLM tokens 快照（原始 tokens，未加权）。"""
+    total = 0
+    for entry in trace or []:
+        tokens = entry.get("tokens") if isinstance(entry, dict) else None
+        if not isinstance(tokens, dict):
+            continue
+        item = int(tokens.get("total_tokens", 0) or 0)
+        if item <= 0:
+            item = int(tokens.get("prompt_tokens", 0) or 0) + int(
+                tokens.get("completion_tokens", 0) or 0
+            )
+        total += max(0, item)
+    return total
+
+
+def _trace_charge_summary(trace: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """汇总本轮 trace 的用量与计费信息。
+
+    返回 billed_tokens（按模型权重折算）、raw_tokens（原始）、prompt_tokens、
+    completion_tokens、model（命中的模型配置名，逗号拼接）、weight（加权平均权重）。
+    """
+    from app.core import credits as credit_store
+
+    raw_total = 0
+    weighted_total = 0.0
+    prompt_total = 0
+    completion_total = 0
+    models: list[str] = []
+    for entry in trace or []:
+        if not isinstance(entry, dict):
+            continue
+        tokens = entry.get("tokens")
+        if not isinstance(tokens, dict):
+            continue
+        item = int(tokens.get("total_tokens", 0) or 0)
+        if item <= 0:
+            item = int(tokens.get("prompt_tokens", 0) or 0) + int(
+                tokens.get("completion_tokens", 0) or 0
+            )
+        item = max(0, item)
+        prompt_total += max(0, int(tokens.get("prompt_tokens", 0) or 0))
+        completion_total += max(0, int(tokens.get("completion_tokens", 0) or 0))
+        if item <= 0:
+            continue
+        raw_total += item
+        model_name = str(entry.get("model_name") or "").strip()
+        if model_name and model_name not in models:
+            models.append(model_name)
+        weight = credit_store.model_credit_weight(
+            model_name, str(entry.get("model") or "")
+        )
+        weighted_total += item * weight
+    if raw_total > 0 and prompt_total + completion_total < raw_total:
+        # 旧 trace 只有 total_tokens 或缺少明细：把差额归入 completion，保证流水拆项可核对
+        completion_total += raw_total - (prompt_total + completion_total)
+    billed = int(round(weighted_total))
+    avg_weight = round(billed / raw_total, 2) if raw_total > 0 else 0.0
+    return {
+        "billed_tokens": billed,
+        "raw_tokens": raw_total,
+        "prompt_tokens": prompt_total,
+        "completion_tokens": completion_total,
+        "model": ",".join(models)[:128],
+        "weight": avg_weight,
+    }
+
+
+def _trace_charge_tokens(
+    trace: list[dict[str, Any]] | None,
+) -> tuple[int, int]:
+    """返回 (按模型计费权重折算后的计费 tokens, 原始 tokens)。"""
+    summary = _trace_charge_summary(trace)
+    return int(summary["billed_tokens"]), int(summary["raw_tokens"])
+
+
+def _trace_tokens(trace: list[dict[str, Any]] | None) -> int:
+    """兼容旧调用：返回计费 tokens（已按模型权重折算）。"""
+    return _trace_charge_tokens(trace)[0]
+
+
+def _ensure_credits(
+    user_id: str, request_id: str = "", thinking_mode: str = ""
+) -> dict[str, Any]:
+    """开工前按单轮预算原子预扣额度：返回含 budget_tokens 的预扣结果。"""
+    if not user_id:
+        return {"budget_tokens": 0, "reserved_tokens": 0, "exempt": True}
+    from app.core import credits
+
+    return credits.reserve_turn(
+        user_id, request_id=request_id, thinking_mode=thinking_mode
+    )
+
+
+def _charge_turn_credits(
+    user_id: str, trace: list[dict[str, Any]] | None, request_id: str
+) -> dict[str, Any] | None:
+    """按本轮实际消耗的 tokens 结算预扣（多退少补），返回扣费明细供前端刷新余额。
+
+    tokens 按命中的模型计费权重折算（credit_weight 默认 1.0）；
+    流水同步记录模型名、prompt/completion 明细与权重；
+    结算失败会重试；仍失败则写入待结算队列（MySQL / 本地应急文件）后续自动补扣，
+    任何异常都不能影响正常作答。
+    """
+    if not user_id:
+        return None
+    from app.core import credits
+
+    summary = _trace_charge_summary(trace)
+    tokens = int(summary["billed_tokens"])
+    raw_tokens = int(summary["raw_tokens"])
+    if tokens <= 0:
+        # 没产生用量也要释放开工前的预扣，避免额度被一直冻结
+        try:
+            credits.release_turn(user_id, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("释放积分预扣失败 user=%s req=%s：%s", user_id, request_id, exc)
+        return None
+    note = f"AI 对话消耗 {tokens:,} tokens"
+    if tokens != raw_tokens:
+        note += f"（原始 {raw_tokens:,} tokens，按模型计费权重折算）"
+    meta = {
+        "model": str(summary.get("model") or ""),
+        "prompt_tokens": int(summary.get("prompt_tokens") or 0),
+        "completion_tokens": int(summary.get("completion_tokens") or 0),
+        "weight": float(summary.get("weight") or 0),
+    }
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            result = credits.settle_turn(
+                user_id,
+                tokens,
+                request_id=request_id,
+                note=note,
+                **meta,
+            )
+            if not result or result.get("exempt"):
+                return None
+            return result
+        except Exception as exc:  # noqa: BLE001 - 记账失败不打断对话
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.2 * (attempt + 1))
+    logger.error(
+        "本轮积分扣减失败，写入待结算队列 user=%s tokens=%s req=%s：%s",
+        user_id,
+        tokens,
+        request_id,
+        last_exc,
+    )
+    try:
+        credits.record_pending(
+            user_id,
+            tokens,
+            request_id=request_id,
+            note=note,
+            **meta,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("积分待结算记录写入失败 user=%s req=%s：%s", user_id, request_id, exc)
+    return None
+
+
+def timeout_result(
+    question: str,
+    request_id: str,
+    session_id: str | None,
+    started: float,
+    timeout_sec: int,
+    snapshot: dict[str, Any] | None = None,
+    current_node: str = "",
+    resolved: context_store.ResolvedQuestion | None = None,
+    user_id: str = "",
+) -> dict[str, Any]:
+    """超时收口：输出已完成 / 未完成 / 预计耗时，并把本轮记入上下文供下一轮「继续」。"""
+    snapshot = snapshot or {}
+    report, unfinished = _timeout_report_text(snapshot, current_node, timeout_sec)
+    trace = list(snapshot.get("trace") or [])
+    trace.append(
+        {
+            "node": "timeout",
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+            "summary": f"超过 {timeout_minutes(timeout_sec)} 分钟未完成，已停止等待",
+            "status": "failed",
+        }
+    )
+    result: dict[str, Any] = {
+        "request_id": request_id,
+        "question": question,
+        "session_id": session_id,
+        "intent": "",
+        "intent_reason": "",
+        "reply_title": "处理超时",
+        "report": report,
+        "sql": snapshot.get("sql", ""),
+        "sql_valid": bool(snapshot.get("sql_valid", False)),
+        "columns": snapshot.get("columns") or [],
+        "rows": snapshot.get("rows") or [],
+        "anomalies": snapshot.get("anomalies") or [],
+        "period_changes": snapshot.get("period_changes") or [],
+        "date_start": snapshot.get("date_start", ""),
+        "date_end": snapshot.get("date_end", ""),
+        "tables_used": snapshot.get("sql_tables") or [],
+        "data_latest": snapshot.get("data_latest", ""),
+        "range_note": snapshot.get("range_note", ""),
+        "timed_out": True,
+        "timeout_sec": timeout_sec,
+        # 下一轮怎么做已写在正文的「下一轮」段；这里只留一个可点击的快捷选项
+        "follow_up": "",
+        "suggestions": [{"label": "继续处理", "question": "继续"}],
+        "trace": trace,
+        "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    charge = _charge_turn_credits(user_id, trace, request_id)
+    if charge:
+        result["credit"] = charge
+    context_store.record_turn(
+        session_id,
+        question=question,
+        rewritten=resolved.question if resolved else question,
+        answer=_timeout_record_note(unfinished, timeout_limit_text(timeout_sec)),
+        sql=result["sql"],
+        intent="timeout",
+        slots=dict(resolved.slots) if resolved else {},
+        mode=resolved.mode if resolved else "standalone",
+        preserve_slots=True,
+        request_id=request_id,
+        owner_id=user_id,
+        response=public_response(result),
+    )
+    return result
+
+
 def _initial_state(
     question: str,
     request_id: str,
@@ -230,10 +795,12 @@ def _initial_state(
     user_references: list[dict[str, Any]] | None = None,
     question_source: str = "",
     thinking_mode: str = "",
+    user_id: str = "",
 ) -> AgentState:
     return {
         "request_id": request_id,
         "session_id": session_id,
+        "user_id": user_id,
         "question": question,
         "original_question": original_question or question,
         "normalized_question": "",
@@ -280,6 +847,8 @@ def _initial_state(
         "date_end": "",
         "truncated": False,
         "data_warning": "",
+        "data_latest": "",
+        "range_note": "",
         "boundary_message": "",
         "history": history or [],
         "context_summary": context_summary,
@@ -365,6 +934,11 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
             report=str(result.get("report") or ""),
             anomalies=result.get("anomalies") or [],
             action_type=str(result.get("action_type") or ""),
+            rows=rows,
+            columns=columns,
+            date_start=str(result.get("date_start") or ""),
+            date_end=str(result.get("date_end") or ""),
+            answer_shape=str(result.get("answer_shape") or ""),
         )
     return {
         "request_id": result.get("request_id"),
@@ -398,6 +972,9 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "time_matched": bool(result.get("time_matched", True)),
         "date_start": result.get("date_start", ""),
         "date_end": result.get("date_end", ""),
+        "tables_used": list(result.get("sql_tables") or []),
+        "data_latest": str(result.get("data_latest") or ""),
+        "range_note": str(result.get("range_note") or ""),
         "report": result.get("report", ""),
         "follow_up": follow_up.get("prompt", ""),
         "suggestions": follow_up.get("suggestions", []),
@@ -408,15 +985,23 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "fallback_used": bool((result.get("answer_model") or {}).get("fallback")),
         # 联网检索结果：ok=True 表示本轮确实取到了外部资料
         "web_lookup": result.get("web_lookup") or {},
+        # AI 联网判定：need_web / query / reason / source，说明为什么联网或不联网
+        "web_decision": result.get("web_decision") or {},
         # 回答模式与思考过程：deep/auto 时前端展示可折叠的推理摘要与耗时
         "thinking_mode": result.get("thinking_mode") or "fast",
         "thinking_resolved": result.get("thinking_resolved") or "fast",
         "thinking_reason": result.get("thinking_reason") or "",
         "reasoning": result.get("reasoning") or {},
+        # 本轮处理超时被中止：report 里是已完成 / 未完成 / 预计耗时说明
+        "timed_out": bool(result.get("timed_out", False)),
+        "timeout_sec": int(result.get("timeout_sec") or 0),
         "context_meta": result.get("context_meta", {}),
         "created_at": result.get("created_at")
         or datetime.now().isoformat(timespec="seconds"),
         "trace": _public_trace(result.get("trace", [])),
+        # 本轮积分扣费明细 {charged_tokens, charged_credits, balance_tokens, credits, exempt}；
+        # 单机模式 / 超级管理员不限额（超管仍记账）时为 None
+        "credit": result.get("credit") or None,
     }
 
 
@@ -504,6 +1089,10 @@ def _finalize(
             "start": str(result["date_start"]),
             "end": str(result["date_end"]),
         }
+    # 按本轮实际 LLM 消耗扣减积分，并把扣费明细回传前端刷新余额
+    charge = _charge_turn_credits(user_id, result.get("trace", []), request_id)
+    if charge:
+        result["credit"] = charge
     context_store.record_turn(
         session_id,
         question=question,
@@ -516,6 +1105,7 @@ def _finalize(
         preserve_slots=bool(result.get("general_answer")),
         request_id=request_id,
         owner_id=user_id,
+        response=public_response(result),
     )
     # 长期记忆只从用户稳定陈述中异步沉淀，不阻塞本次响应
     if user_id:
@@ -536,6 +1126,7 @@ def _finalize(
             report=result.get("report", ""),
             rows=result.get("rows", []),
             skill_name=result.get("skill_name", ""),
+            user_id=user_id,
         )
     except Exception:
         pass
@@ -548,6 +1139,7 @@ def _finalize(
             sql=result.get("sql", ""),
             report=result.get("report", ""),
             rows=result.get("rows", []),
+            user_id=user_id,
         )
     except Exception:
         pass
@@ -566,66 +1158,72 @@ def run_agent(
     context_seed: str = "",
     user_id: str = "",
     thinking_mode: str = "",
+    timeout_sec: int | None = None,
 ) -> dict[str, Any]:
     original = (question or "").strip()
     if not original:
         raise ValueError("question 不能为空")
-
     request_id = request_id or uuid.uuid4().hex[:12]
-    session_id = session_id or None
-    resolved, history, context_summary, context_meta = _prepare_context(
-        original, session_id, context_seed, user_id
-    )
-    effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
-    attachment_context, attachment_names = (
-        attachments.build_attachment_context(effective_attachments)
-        if effective_attachments
-        else ("", [])
-    )
-    if effective_attachments and attachment_context:
-        context_store.remember_attachments(session_id, effective_attachments)
+    slot = _acquire_agent_slot()
+    released = False
+    reserved = False
 
-    started = time.perf_counter()
-    result = get_graph().invoke(
-        _initial_state(
-            resolved.question,
-            request_id,
-            session_id,
-            attachment_context,
-            attachment_names,
-            original_question=original,
-            history=history,
-            context_summary=context_summary,
-            context_hint=resolved.hint,
-            inherited_date_range=_inherited_range(resolved),
-            skill_override=skill or "",
-            user_references=references or [],
-            question_source=(source or "").strip()[:16],
+    def _release_once() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            _release_agent_slot(slot)
+
+    try:
+        # 开工前按单轮预算原子预扣额度：余额为 0 的账号直接拒绝，不再发起任何 LLM 调用
+        reserve = _ensure_credits(user_id, request_id, thinking_mode=thinking_mode)
+        reserved = True
+        return _run_agent_inner(
+            original=original,
+            request_id=request_id,
+            session_id=session_id,
+            attachment_ids=attachment_ids,
+            skill=skill,
+            references=references,
+            source=source,
+            context_seed=context_seed,
+            user_id=user_id,
             thinking_mode=thinking_mode,
+            timeout_sec=timeout_sec,
+            release_slot=_release_once,
+            turn_budget_tokens=int((reserve or {}).get("budget_tokens") or 0),
         )
-    )
-    result["context_meta"] = context_meta
-    return _finalize(result, original, request_id, session_id, started, resolved, user_id)
+    except BaseException:
+        _release_once()
+        if reserved:
+            # 异常中断：释放未结算的预扣额度（已结算的 release 幂等不生效）
+            try:
+                from app.core import credits
+
+                credits.release_turn(user_id, request_id=request_id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "释放积分预扣失败 user=%s req=%s", user_id, request_id, exc_info=True
+                )
+        raise
 
 
-def stream_agent(
-    question: str,
-    request_id: str | None = None,
-    session_id: str | None = None,
-    attachment_ids: list[str] | None = None,
-    skill: str | None = None,
-    references: list[dict[str, Any]] | None = None,
-    source: str | None = None,
-    reference_ids: list[str] | None = None,
-    context_seed: str = "",
-    user_id: str = "",
-    thinking_mode: str = "",
-):
-    """按节点流式产出事件，最后给出与 /chat 一致的完整响应。"""
-    original = (question or "").strip()
-    if not original:
-        raise ValueError("question 不能为空")
-
+def _run_agent_inner(
+    *,
+    original: str,
+    request_id: str | None,
+    session_id: str | None,
+    attachment_ids: list[str] | None,
+    skill: str | None,
+    references: list[dict[str, Any]] | None,
+    source: str | None,
+    context_seed: str,
+    user_id: str,
+    thinking_mode: str,
+    timeout_sec: int | None,
+    release_slot,
+    turn_budget_tokens: int = 0,
+) -> dict[str, Any]:
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
     resolved, history, context_summary, context_meta = _prepare_context(
@@ -633,7 +1231,9 @@ def stream_agent(
     )
     effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
     attachment_context, attachment_names = (
-        attachments.build_attachment_context(effective_attachments)
+        attachments.build_attachment_context(
+            effective_attachments, owner_id=user_id, question=resolved.question
+        )
         if effective_attachments
         else ("", [])
     )
@@ -641,6 +1241,7 @@ def stream_agent(
         context_store.remember_attachments(session_id, effective_attachments)
 
     started = time.perf_counter()
+    limit = get_settings().reply_timeout_sec if timeout_sec is None else timeout_sec
     initial = _initial_state(
         resolved.question,
         request_id,
@@ -656,8 +1257,202 @@ def stream_agent(
         user_references=references or [],
         question_source=(source or "").strip()[:16],
         thinking_mode=thinking_mode,
+        user_id=user_id,
+    )
+    if limit and limit > 0:
+        initial["deadline"] = time.time() + limit
+    progress: dict[str, Any] = {"started": started, "resolved": resolved}
+    box: dict[str, Any] = {}
+    finished = threading.Event()
+
+    def _work() -> None:
+        from app.core import llm_budget
+
+        budget_token = llm_budget.activate_turn_budget(turn_budget_tokens)
+        try:
+            last: dict[str, Any] = {}
+            for snapshot in get_graph().stream(initial, stream_mode="values"):
+                if isinstance(snapshot, dict):
+                    last = snapshot
+                    progress["snapshot"] = snapshot
+            box["result"] = last
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+        finally:
+            llm_budget.deactivate_turn_budget(budget_token)
+            # 超时提前返回时后台线程仍在跑，由线程自己结束后再释放并发槽位
+            release_slot()
+            finished.set()
+
+    if limit and limit > 0:
+        worker = threading.Thread(
+            target=_work, name=f"agent-run-{request_id[:8]}", daemon=True
+        )
+        worker.start()
+        if not finished.wait(timeout=limit):
+            result = timeout_result(
+                question=original,
+                request_id=request_id,
+                session_id=session_id,
+                started=started,
+                timeout_sec=limit,
+                snapshot=progress.get("snapshot") or {},
+                resolved=resolved,
+                user_id=user_id,
+            )
+            result["context_meta"] = context_meta
+            return result
+    else:
+        _work()
+    if "error" in box:
+        raise box["error"]
+    result = box.get("result") or {}
+    result["context_meta"] = context_meta
+    return _finalize(result, original, request_id, session_id, started, resolved, user_id)
+
+
+def stream_agent(*args: Any, **kwargs: Any):
+    """流式入口：先占用全局并发槽位，结束后释放（已满抛 AgentBusyError）。"""
+    slot = _acquire_agent_slot()
+    try:
+        yield from _stream_agent_inner(*args, **kwargs)
+    finally:
+        _release_agent_slot(slot)
+
+
+def _stream_agent_inner(
+    question: str,
+    request_id: str | None = None,
+    session_id: str | None = None,
+    attachment_ids: list[str] | None = None,
+    skill: str | None = None,
+    references: list[dict[str, Any]] | None = None,
+    source: str | None = None,
+    reference_ids: list[str] | None = None,
+    context_seed: str = "",
+    user_id: str = "",
+    thinking_mode: str = "",
+    timeout_sec: int | None = None,
+    progress: dict[str, Any] | None = None,
+):
+    """流式入口包装：开工前原子预扣额度，结束/异常/取消时结算或释放预扣。"""
+    original = (question or "").strip()
+    if not original:
+        raise ValueError("question 不能为空")
+    request_id = request_id or uuid.uuid4().hex[:12]
+    reserved = False
+    budget_token = None
+    try:
+        reserve = _ensure_credits(user_id, request_id, thinking_mode=thinking_mode)
+        reserved = True
+        from app.core import llm_budget
+
+        budget_token = llm_budget.activate_turn_budget(
+            int((reserve or {}).get("budget_tokens") or 0)
+        )
+        yield from _stream_agent_events(
+            original,
+            request_id=request_id,
+            session_id=session_id,
+            attachment_ids=attachment_ids,
+            skill=skill,
+            references=references,
+            source=source,
+            reference_ids=reference_ids,
+            context_seed=context_seed,
+            user_id=user_id,
+            thinking_mode=thinking_mode,
+            timeout_sec=timeout_sec,
+            progress=progress,
+        )
+    finally:
+        if budget_token is not None:
+            try:
+                from app.core import llm_budget
+
+                llm_budget.deactivate_turn_budget(budget_token)
+            except Exception:  # noqa: BLE001
+                pass
+        if reserved:
+            # 正常结束时预扣已在 _finalize 结算；异常/取消/超时后走到这里释放未结算的预扣
+            try:
+                from app.core import credits
+
+                credits.release_turn(user_id, request_id=request_id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "释放积分预扣失败 user=%s req=%s", user_id, request_id, exc_info=True
+                )
+
+
+def _stream_agent_events(
+    question: str,
+    request_id: str | None = None,
+    session_id: str | None = None,
+    attachment_ids: list[str] | None = None,
+    skill: str | None = None,
+    references: list[dict[str, Any]] | None = None,
+    source: str | None = None,
+    reference_ids: list[str] | None = None,
+    context_seed: str = "",
+    user_id: str = "",
+    thinking_mode: str = "",
+    timeout_sec: int | None = None,
+    progress: dict[str, Any] | None = None,
+):
+    """按节点流式产出事件，最后给出与 /chat 一致的完整响应。
+
+    progress 供调用方在超时收口时读取本轮快照（trace / 当前节点 / 解析结果），
+    不传则行为与原先完全一致。
+    """
+    original = (question or "").strip()
+    if not original:
+        raise ValueError("question 不能为空")
+
+    request_id = request_id or uuid.uuid4().hex[:12]
+    session_id = session_id or None
+    resolved, history, context_summary, context_meta = _prepare_context(
+        original, session_id, context_seed, user_id
+    )
+    effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
+    attachment_context, attachment_names = (
+        attachments.build_attachment_context(
+            effective_attachments, owner_id=user_id, question=resolved.question
+        )
+        if effective_attachments
+        else ("", [])
+    )
+    if effective_attachments and attachment_context:
+        context_store.remember_attachments(session_id, effective_attachments)
+
+    started = time.perf_counter()
+    limit = get_settings().reply_timeout_sec if timeout_sec is None else timeout_sec
+    initial = _initial_state(
+        resolved.question,
+        request_id,
+        session_id,
+        attachment_context,
+        attachment_names,
+        original_question=original,
+        history=history,
+        context_summary=context_summary,
+        context_hint=resolved.hint,
+        inherited_date_range=_inherited_range(resolved),
+        skill_override=skill or "",
+        user_references=references or [],
+        question_source=(source or "").strip()[:16],
+        thinking_mode=thinking_mode,
+        user_id=user_id,
     )
     initial["context_meta"] = context_meta
+    if limit and limit > 0:
+        initial["deadline"] = time.time() + limit
+    if progress is not None:
+        progress["started"] = started
+        progress["resolved"] = resolved
+        progress["original"] = original
+        progress["snapshot"] = initial
+        progress["current_node"] = ""
     final: dict[str, Any] = dict(initial)
     seen = 0
     started_nodes: set[str] = set()
@@ -675,6 +1470,8 @@ def stream_agent(
             node_name = (chunk.get("payload") or {}).get("name")
             if node_name in _STREAM_NODE_NAMES and node_name not in started_nodes:
                 started_nodes.add(node_name)
+                if progress is not None:
+                    progress["current_node"] = node_name
                 yield {
                     "type": "node_start",
                     "node": node_name,
@@ -687,6 +1484,9 @@ def stream_agent(
             continue
         snapshot = chunk
         final = dict(snapshot)
+        if progress is not None:
+            progress["snapshot"] = snapshot
+            progress["current_node"] = ""
         trace = snapshot.get("trace", [])
         for entry in trace[seen:]:
             yield {

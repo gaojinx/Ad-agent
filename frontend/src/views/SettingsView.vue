@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
+
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
 import {
   Check,
@@ -22,6 +23,7 @@ import {
   updateSettings,
 } from '@/api'
 import { ApiError, setSettingsToken } from '@/api/http'
+import { useAuthStore } from '@/stores/auth'
 import type {
   ModelProfile,
   SettingsResponse,
@@ -65,6 +67,8 @@ const SEARCH_PROVIDERS = [
 
 const editorVisible = ref(false)
 const editingIndex = ref(-1)
+const addForRole = ref<'' | 'web'>('')
+const presetPick = ref('')
 const modelOptions = ref<string[]>([])
 const fetchingModels = ref(false)
 const draft = reactive<ModelProfile>({
@@ -73,6 +77,7 @@ const draft = reactive<ModelProfile>({
   model: '',
   timeout_sec: 60,
   context_window: 512000,
+  credit_weight: 1,
   api_key: '',
 })
 
@@ -110,6 +115,16 @@ function contextLabel(tokens: number): string {
   return tokens >= 1000 ? `${Math.round(tokens / 1000)}K` : String(tokens)
 }
 
+/** 计费权重展示：1 → 1×，2.5 → 2.5×，0.8 → 0.8× */
+function weightLabel(value: number | undefined): string {
+  const weight = Number(value ?? 1)
+  const safe = Number.isFinite(weight) && weight > 0 ? weight : 1
+  return `${Number(safe.toFixed(2))}×`
+}
+
+/** 用户手动改过上下文窗口后，切换模型名不再覆盖。 */
+const contextWindowManual = ref(false)
+
 const CONTEXT_WINDOW_OPTIONS = [
   { label: '128K', value: 128_000 },
   { label: '512K', value: 512_000 },
@@ -141,6 +156,7 @@ function parseContextWindow(raw: unknown): number {
 }
 
 function onContextWindowChange(value: unknown): void {
+  contextWindowManual.value = true
   const parsed = parseContextWindow(value)
   if (!parsed) {
     ElMessage.warning('请选择或填写上下文窗口，例如 128K、512K、1M 或 300000')
@@ -148,6 +164,325 @@ function onContextWindowChange(value: unknown): void {
     return
   }
   draft.context_window = parsed
+}
+
+/** 常见厂商的接入参数：新建配置时按模型名或地址识别，自动带出默认值。 */
+interface ProviderPreset {
+  key: string
+  label: string
+  hosts: string[]
+  prefixes: string[]
+  base_url: string
+  context_window: number
+  timeout_sec?: number
+  /** 常用模型名建议：选中预设后可直接从下拉选择，也可手填或从服务端拉取完整列表 */
+  models?: string[]
+}
+
+const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    key: 'deepseek',
+    label: 'DeepSeek',
+    hosts: ['api.deepseek.com'],
+    prefixes: ['deepseek'],
+    base_url: 'https://api.deepseek.com/v1',
+    context_window: 128_000,
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    key: 'doubao',
+    label: '豆包 · 火山方舟',
+    hosts: ['volces.com'],
+    prefixes: ['doubao', 'ep-'],
+    base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+    context_window: 256_000,
+    timeout_sec: 120,
+    models: ['doubao-seed-2-1-pro-260915', 'doubao-seed-1-6-250615'],
+  },
+  {
+    key: 'qwen',
+    label: '通义千问',
+    hosts: ['dashscope.aliyuncs.com'],
+    prefixes: ['qwen'],
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    context_window: 128_000,
+    models: ['qwen-max', 'qwen-plus', 'qwen-turbo', 'qwen-long'],
+  },
+  {
+    key: 'kimi',
+    label: 'Kimi · Moonshot',
+    hosts: ['api.moonshot.cn'],
+    prefixes: ['moonshot', 'kimi'],
+    base_url: 'https://api.moonshot.cn/v1',
+    context_window: 128_000,
+    models: ['moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k'],
+  },
+  {
+    key: 'glm',
+    label: '智谱 GLM',
+    hosts: ['bigmodel.cn'],
+    prefixes: ['glm', 'charglm'],
+    base_url: 'https://open.bigmodel.cn/api/paas/v4',
+    context_window: 128_000,
+    models: ['glm-4-plus', 'glm-4-air', 'glm-4-flash'],
+  },
+  {
+    key: 'openai',
+    label: 'OpenAI',
+    hosts: ['api.openai.com'],
+    prefixes: ['gpt', 'o1', 'o3', 'o4'],
+    base_url: 'https://api.openai.com/v1',
+    context_window: 128_000,
+    models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
+  },
+  {
+    key: 'claude',
+    label: 'Claude',
+    hosts: ['api.anthropic.com'],
+    prefixes: ['claude'],
+    base_url: 'https://api.anthropic.com/v1',
+    context_window: 200_000,
+  },
+  {
+    key: 'gemini',
+    label: 'Gemini',
+    hosts: ['generativelanguage.googleapis.com'],
+    prefixes: ['gemini'],
+    base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    context_window: 1_000_000,
+    models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
+  },
+  {
+    key: 'longcat',
+    label: 'LongCat',
+    hosts: ['longcat.chat'],
+    prefixes: ['longcat'],
+    base_url: 'https://api.longcat.chat/openai/v1',
+    context_window: 1_000_000,
+    models: ['LongCat-2.5'],
+  },
+  {
+    key: 'qiniu',
+    label: '七牛云',
+    hosts: ['api.qnaigc.com'],
+    prefixes: ['qiniu/'],
+    base_url: 'https://api.qnaigc.com/v1',
+    context_window: 1_000_000,
+    timeout_sec: 120,
+    models: ['qiniu/conatus-free'],
+  },
+  {
+    key: 'minimax',
+    label: 'MiniMax',
+    hosts: ['minimax.chat'],
+    prefixes: ['minimax', 'abab'],
+    base_url: 'https://api.minimax.chat/v1',
+    context_window: 128_000,
+    models: ['MiniMax-Text-01', 'abab6.5s-chat'],
+  },
+  {
+    key: 'siliconflow',
+    label: '硅基流动',
+    hosts: ['api.siliconflow.cn'],
+    prefixes: [],
+    base_url: 'https://api.siliconflow.cn/v1',
+    context_window: 128_000,
+    models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-72B-Instruct'],
+  },
+  {
+    key: 'xai',
+    label: 'xAI Grok',
+    hosts: ['api.x.ai'],
+    prefixes: ['grok'],
+    base_url: 'https://api.x.ai/v1',
+    context_window: 131_072,
+    models: ['grok-3-mini', 'grok-3'],
+  },
+  {
+    key: 'openrouter',
+    label: 'OpenRouter',
+    hosts: ['openrouter.ai'],
+    prefixes: [],
+    base_url: 'https://openrouter.ai/api/v1',
+    context_window: 128_000,
+    timeout_sec: 120,
+  },
+  {
+    key: 'groq',
+    label: 'Groq',
+    hosts: ['api.groq.com'],
+    prefixes: [],
+    base_url: 'https://api.groq.com/openai/v1',
+    context_window: 128_000,
+    models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+  },
+  {
+    key: 'qianfan',
+    label: '百度千帆',
+    hosts: ['qianfan.baidubce.com'],
+    prefixes: ['ernie'],
+    base_url: 'https://qianfan.baidubce.com/v2',
+    context_window: 128_000,
+    models: ['ernie-4.0-turbo-8k', 'ernie-speed-128k'],
+  },
+  {
+    key: 'hunyuan',
+    label: '腾讯混元',
+    hosts: ['api.hunyuan.cloud.tencent.com'],
+    prefixes: ['hunyuan'],
+    base_url: 'https://api.hunyuan.cloud.tencent.com/v1',
+    context_window: 128_000,
+    models: ['hunyuan-turbos-latest', 'hunyuan-large'],
+  },
+  {
+    key: 'spark',
+    label: '讯飞星火',
+    hosts: ['spark-api-open.xf-yun.com'],
+    prefixes: ['spark'],
+    base_url: 'https://spark-api-open.xf-yun.com/v1',
+    context_window: 128_000,
+    models: ['4.0Ultra', 'generalv3.5', 'lite'],
+  },
+  {
+    key: 'stepfun',
+    label: '阶跃星辰',
+    hosts: ['api.stepfun.com'],
+    prefixes: ['step'],
+    base_url: 'https://api.stepfun.com/v1',
+    context_window: 128_000,
+    models: ['step-2-16k', 'step-1-8k'],
+  },
+  {
+    key: 'together',
+    label: 'Together AI',
+    hosts: ['api.together.xyz'],
+    prefixes: [],
+    base_url: 'https://api.together.xyz/v1',
+    context_window: 128_000,
+  },
+  {
+    key: 'ollama',
+    label: 'Ollama 本地',
+    hosts: ['127.0.0.1:11434', 'localhost:11434'],
+    prefixes: [],
+    base_url: 'http://127.0.0.1:11434/v1',
+    context_window: 128_000,
+    models: ['qwen2.5:7b', 'llama3.1:8b'],
+  },
+]
+
+function presetByModelName(name: string): ProviderPreset | undefined {
+  const value = name.trim().toLowerCase()
+  if (!value) return undefined
+  return PROVIDER_PRESETS.find((preset) =>
+    preset.prefixes.some((prefix) => value.startsWith(prefix)),
+  )
+}
+
+function presetByBaseUrl(url: string): ProviderPreset | undefined {
+  const value = url.trim().toLowerCase()
+  if (!value) return undefined
+  return PROVIDER_PRESETS.find((preset) => preset.hosts.some((host) => value.includes(host)))
+}
+
+/** 已有同厂商配置时复用它的地址与命名，避免同一家填出两套地址。 */
+function knownProfileFor(preset: ProviderPreset): ModelProfile | undefined {
+  return models.value.find((item) =>
+    preset.hosts.some((host) => (item.base_url || '').toLowerCase().includes(host)),
+  )
+}
+
+/** 自动带入的配置名不能和已有配置重名，重名时追加序号。 */
+function uniqueModelName(base: string): string {
+  const names = new Set(models.value.map((item) => item.name.trim()))
+  if (!names.has(base)) return base
+  let index = 2
+  while (names.has(`${base} ${index}`)) index += 1
+  return `${base} ${index}`
+}
+
+const detectedPreset = computed(
+  () => presetByModelName(draft.model) || presetByBaseUrl(draft.base_url),
+)
+
+/** 模型名下拉：服务端拉取的列表优先，并合并当前厂商的常用模型建议。 */
+const modelSelectOptions = computed(() => {
+  const list: string[] = []
+  for (const item of modelOptions.value) {
+    if (item && !list.includes(item)) list.push(item)
+  }
+  for (const item of detectedPreset.value?.models || []) {
+    if (item && !list.includes(item)) list.push(item)
+  }
+  const current = draft.model.trim()
+  if (current && !list.includes(current)) list.unshift(current)
+  return list
+})
+
+/** 选中服务商预设：强制填入该厂商地址、常用窗口和首个建议模型。 */
+function onPresetPick(key: string): void {
+  const preset = PROVIDER_PRESETS.find((item) => item.key === key)
+  if (!preset) return
+  const known = knownProfileFor(preset)
+  draft.base_url = known?.base_url || preset.base_url
+  autoFilledBaseUrl.value = draft.base_url
+  if (!contextWindowManual.value) draft.context_window = preset.context_window
+  if (preset.timeout_sec && preset.timeout_sec > draft.timeout_sec) {
+    draft.timeout_sec = preset.timeout_sec
+  }
+  const name = draft.name.trim()
+  if (editingIndex.value < 0 && (!name || /^模型\s*\d*$/.test(name) || name === autoFilledName.value)) {
+    draft.name = uniqueModelName(known?.name || preset.label)
+    autoFilledName.value = draft.name
+  }
+  if (preset.models?.length) draft.model = preset.models[0]
+  maybeAutoFetchModels()
+}
+
+/** 自动填入的地址与名称，换厂商时可以直接替换；用户手填的不动。 */
+const autoFilledBaseUrl = ref('')
+const autoFilledName = ref('')
+
+/** 只补空缺：用户已填的地址、手动改过的窗口都不动。 */
+function applyProviderPreset(preset: ProviderPreset): void {
+  const known = knownProfileFor(preset)
+  const current = draft.base_url.trim()
+  if (!current || current === autoFilledBaseUrl.value) {
+    draft.base_url = known?.base_url || preset.base_url
+    autoFilledBaseUrl.value = draft.base_url
+  }
+  if (!contextWindowManual.value) draft.context_window = preset.context_window
+  if (preset.timeout_sec && preset.timeout_sec > draft.timeout_sec) {
+    draft.timeout_sec = preset.timeout_sec
+  }
+  const name = draft.name.trim()
+  if (editingIndex.value < 0 && (/^模型\s*\d*$/.test(name) || name === autoFilledName.value)) {
+    draft.name = uniqueModelName(known?.name || preset.label)
+    autoFilledName.value = draft.name
+  }
+}
+
+function onModelNameChange(value: unknown): void {
+  if (editingIndex.value >= 0) return
+  const preset = presetByModelName(String(value ?? ''))
+  if (preset) {
+    presetPick.value = preset.key
+    applyProviderPreset(preset)
+  }
+}
+
+function onBaseUrlChange(): void {
+  maybeAutoFetchModels()
+  if (editingIndex.value >= 0) return
+  const preset = presetByBaseUrl(draft.base_url)
+  if (preset) {
+    presetPick.value = preset.key
+    applyProviderPreset(preset)
+  }
+}
+
+function onApiKeyChange(): void {
+  maybeAutoFetchModels()
 }
 
 /** 主模型切换时清掉同名的兜底，避免失败后调用同一个配置。 */
@@ -167,6 +502,7 @@ function formSnapshot(): string {
       model: item.model,
       timeout_sec: item.timeout_sec,
       context_window: item.context_window,
+      credit_weight: item.credit_weight ?? 1,
       api_key: item.api_key ?? '',
       api_key_masked: item.api_key_masked ?? '',
       configured: item.configured ?? false,
@@ -193,6 +529,7 @@ function applySettings(data: SettingsResponse): void {
   models.value = (data.llm_models || []).map((item) => ({
     ...item,
     context_window: Number(item.context_window) || data.llm_context_window || 128000,
+    credit_weight: Number(item.credit_weight) > 0 ? Number(item.credit_weight) : 1,
     api_key: '',
   }))
   if (!models.value.length) {
@@ -203,6 +540,7 @@ function applySettings(data: SettingsResponse): void {
         model: data.llm_model,
         timeout_sec: data.llm_timeout_sec,
         context_window: data.llm_context_window || 128000,
+        credit_weight: 1,
         api_key: '',
         api_key_masked: data.llm_api_key_masked,
       },
@@ -243,12 +581,13 @@ async function load(): Promise<void> {
   }
 }
 
-/** 后端开启 SETTINGS_TOKEN 鉴权且令牌无效时，弹窗收集令牌并允许重试一次。 */
+/** 单机模式开启 SETTINGS_TOKEN 鉴权且令牌无效时，弹窗收集令牌并允许重试一次；账号模式 401 交给登录失效流程。 */
 async function handleAuthError(error: unknown): Promise<boolean> {
   if (!(error instanceof ApiError) || error.status !== 401) return false
+  if (useAuthStore().authEnabled) return false
   try {
     const { value } = await ElMessageBox.prompt(
-      '后端已开启设置访问鉴权（SETTINGS_TOKEN），请输入访问令牌后重试。',
+      '后端已开启设置访问鉴权（SETTINGS_TOKEN），请输入访问令牌后重试。令牌仅保存在当前标签页。',
       '需要访问令牌',
       {
         confirmButtonText: '确认',
@@ -285,6 +624,9 @@ function validateModels(): string | null {
     if (item.context_window < 2048 || item.context_window > 2_000_000) {
       return `模型「${name}」的上下文窗口需在 2,048~2,000,000 tokens 之间`
     }
+    if (!(Number(item.credit_weight) >= 0.1) || Number(item.credit_weight) > 20) {
+      return `模型「${name}」的计费权重需在 0.1~20 之间`
+    }
   }
   if (!names.has(activeModel.value)) return '请选择一个当前使用的模型'
   return null
@@ -316,6 +658,7 @@ async function save(): Promise<void> {
       model: item.model.trim(),
       timeout_sec: item.timeout_sec,
       context_window: item.context_window,
+      credit_weight: Number(item.credit_weight) || 1,
       api_key: item.api_key?.trim() ? item.api_key.trim() : undefined,
       api_key_masked: item.api_key_masked,
       configured: item.configured,
@@ -412,40 +755,57 @@ async function testWebSearch(): Promise<void> {
   testingSearch.value = false
 }
 
-function openAddModel(): void {  editingIndex.value = -1
-  draft.name = `模型 ${models.value.length + 1}`
+function openAddModel(forRole: '' | 'web' = ''): void {
+  addForRole.value = forRole
+  editingIndex.value = -1
+  presetPick.value = ''
+  draft.name = uniqueModelName(`模型 ${models.value.length + 1}`)
   draft.base_url = ''
   draft.model = ''
   draft.timeout_sec = 60
   draft.context_window = 512000
+  draft.credit_weight = 1
   draft.api_key = ''
   modelOptions.value = []
+  contextWindowManual.value = false
+  autoFilledBaseUrl.value = ''
+  autoFilledName.value = ''
   editorVisible.value = true
 }
 
 function openEditModel(index: number): void {
   const target = models.value[index]
   if (!target) return
+  addForRole.value = ''
   editingIndex.value = index
   draft.name = target.name
   draft.base_url = target.base_url
   draft.model = target.model
   draft.timeout_sec = target.timeout_sec
   draft.context_window = target.context_window || settings.value?.llm_context_window || 512000
+  draft.credit_weight = Number(target.credit_weight) > 0 ? Number(target.credit_weight) : 1
   draft.api_key = ''
   modelOptions.value = target.model ? [target.model] : []
+  autoFilledBaseUrl.value = ''
+  autoFilledName.value = ''
+  const detected = presetByModelName(target.model) || presetByBaseUrl(target.base_url)
+  presetPick.value = detected?.key || ''
   editorVisible.value = true
 }
 
-async function fetchModelOptions(): Promise<void> {
+/** 自动拉取只在信息齐备时静默进行，失败不打扰用户手动填写。 */
+let autoFetchTimer: number | undefined
+let lastAutoFetchKey = ''
+
+async function fetchModelOptions(options: { silent?: boolean } = {}): Promise<void> {
   const baseUrl = draft.base_url.trim()
   if (!/^https?:\/\//i.test(baseUrl)) {
-    ElMessage.warning('请先填写 Base URL')
+    if (!options.silent) ElMessage.warning('请先填写 Base URL')
     return
   }
   const apiKey = draft.api_key?.trim() || ''
   if (!apiKey && editingIndex.value < 0) {
-    ElMessage.warning('请先填写 API Key')
+    if (!options.silent) ElMessage.warning('请先填写 API Key')
     return
   }
 
@@ -462,17 +822,36 @@ async function fetchModelOptions(): Promise<void> {
     })
     if (!result) return
     if (!result.ok || !result.models.length) {
-      ElMessage.warning(result.error || '未获取到模型列表，请手动填写模型名')
+      if (!options.silent) ElMessage.warning(result.error || '未获取到模型列表，请手动填写模型名')
       return
     }
     const current = draft.model.trim()
     modelOptions.value =
       current && !result.models.includes(current) ? [current, ...result.models] : result.models
     if (!current) draft.model = result.models[0]
-    ElMessage.success(`已获取 ${result.models.length} 个模型，可从下拉列表选择`)
+    if (!options.silent) {
+      ElMessage.success(`已获取 ${result.models.length} 个模型，可从下拉列表选择`)
+    }
   } finally {
     fetchingModels.value = false
   }
+}
+
+/** 地址与密钥都填好、且还没有模型列表时，自动拉一次候选模型。 */
+function maybeAutoFetchModels(): void {
+  if (!editorVisible.value || fetchingModels.value) return
+  const baseUrl = draft.base_url.trim()
+  const apiKey = draft.api_key?.trim() || ''
+  if (!/^https?:\/\//i.test(baseUrl)) return
+  if (editingIndex.value < 0 && !apiKey) return
+  if (modelOptions.value.length) return
+  const key = `${baseUrl}|${apiKey || 'saved'}|${editingIndex.value}`
+  if (key === lastAutoFetchKey) return
+  lastAutoFetchKey = key
+  window.clearTimeout(autoFetchTimer)
+  autoFetchTimer = window.setTimeout(() => {
+    void fetchModelOptions({ silent: true })
+  }, 600)
 }
 
 function validateDraft(): string | null {
@@ -487,6 +866,9 @@ function validateDraft(): string | null {
   if (draft.timeout_sec < 5 || draft.timeout_sec > 300) return '超时需在 5~300 秒之间'
   if (draft.context_window < 2048 || draft.context_window > 2_000_000) {
     return '上下文窗口需在 2,048~2,000,000 tokens 之间'
+  }
+  if (!(Number(draft.credit_weight) >= 0.1) || Number(draft.credit_weight) > 20) {
+    return '计费权重需在 0.1~20 之间'
   }
   return null
 }
@@ -506,23 +888,31 @@ function saveModel(): void {
     target.model = draft.model.trim()
     target.timeout_sec = draft.timeout_sec
     target.context_window = draft.context_window
+    target.credit_weight = Number(draft.credit_weight) || 1
     if (draft.api_key?.trim()) target.api_key = draft.api_key.trim()
     if (activeModel.value === oldName) activeModel.value = target.name
     if (visionProfile.value === oldName) visionProfile.value = target.name
     if (webProfile.value === oldName) webProfile.value = target.name
     if (fallbackProfile.value === oldName) fallbackProfile.value = target.name
   } else {
+    const addedName = draft.name.trim()
     models.value.push({
-      name: draft.name.trim(),
+      name: addedName,
       base_url: draft.base_url.trim(),
       model: draft.model.trim(),
       timeout_sec: draft.timeout_sec,
       context_window: draft.context_window,
+      credit_weight: Number(draft.credit_weight) || 1,
       api_key: draft.api_key?.trim() || '',
       api_key_masked: '',
       configured: false,
     })
+    if (addForRole.value === 'web') {
+      webProfile.value = addedName
+      ElMessage.success(`已添加「${addedName}」并设为联网模型，点击右上角「保存设置」生效`)
+    }
   }
+  addForRole.value = ''
   editorVisible.value = false
 }
 
@@ -550,18 +940,10 @@ async function removeModel(index: number): Promise<void> {
   if (fallbackProfile.value === removed?.name) fallbackProfile.value = ''
 }
 
-onBeforeRouteLeave(async () => {
-  if (!dirty.value) return true
-  try {
-    await ElMessageBox.confirm(
-      '当前有未保存的模型配置，离开后修改会丢失。确定离开吗？',
-      '有未保存的修改',
-      { confirmButtonText: '离开', cancelButtonText: '继续编辑', type: 'warning' },
-    )
-    return true
-  } catch {
-    return false
-  }
+useUnsavedGuard({
+  scope: 'model',
+  label: 'AI 模型配置',
+  isDirty: () => dirty.value,
 })
 
 onMounted(() => {
@@ -578,7 +960,13 @@ onMounted(() => {
           <p>保存后对新请求生效。</p>
         </div>
         <div class="page-actions">
-          <el-tag v-if="dirty" size="small" type="warning" effect="light">未保存</el-tag>
+          <el-tag
+            size="small"
+            type="warning"
+            effect="light"
+            class="dirty-tag"
+            :class="{ show: dirty }"
+          >未保存</el-tag>
           <el-button :loading="loading" @click="load">重置</el-button>
           <el-button type="primary" :loading="saving" :disabled="!dirty" @click="save">
             保存设置
@@ -593,7 +981,7 @@ onMounted(() => {
         </div>
         <div class="toolbar-end">
           <el-button :loading="testing" :disabled="!!testingModel" @click="runTest">测试当前模型</el-button>
-          <el-button type="primary" :icon="Plus" @click="openAddModel">添加模型</el-button>
+          <el-button type="primary" :icon="Plus" @click="openAddModel()">添加模型</el-button>
         </div>
       </div>
 
@@ -624,6 +1012,9 @@ onMounted(() => {
                 </span>
                 <span class="model-meta-item">
                   <span class="model-meta-label">超时</span>{{ model.timeout_sec }}s
+                </span>
+                <span class="model-meta-item">
+                  <span class="model-meta-label">计费权重</span>{{ weightLabel(model.credit_weight) }}
                 </span>
                 <span class="model-meta-item model-meta-key" :title="apiKeyLabel(model)">
                   <span class="model-meta-label">密钥</span>{{ apiKeyLabel(model) }}
@@ -763,7 +1154,7 @@ onMounted(() => {
                 </span>
                 <span v-else class="model-state-badge neutral">沿用主模型</span>
               </div>
-              <div class="model-card-url">实时问题优先使用该配置</div>
+              <div class="model-card-url">实时问题优先使用该配置，支持任意已接入模型</div>
               <div v-if="webProfile" class="model-meta">
                 <span class="model-meta-item">
                   <span class="model-meta-label">模型</span>{{ profileByName(webProfile)?.model || '—' }}
@@ -794,6 +1185,13 @@ onMounted(() => {
                 </div>
               </el-option>
             </el-select>
+            <el-button
+              class="model-role-add"
+              :icon="Plus"
+              @click="openAddModel('web')"
+            >
+              添加
+            </el-button>
           </div>
 
           <div class="web-search-block">
@@ -834,6 +1232,8 @@ onMounted(() => {
                   v-model="webSearchKey"
                   class="search-field-control"
                   type="password"
+                  name="web-search-api-key"
+                  autocomplete="new-password"
                   show-password
                   :placeholder="settings?.web_search_keys_masked?.[webSearchProvider] || (webSearchProvider === 'doubao' ? '填写方舟 API Key' : '填写博查 API Key')"
                 />
@@ -881,11 +1281,34 @@ onMounted(() => {
     >
       <div class="model-dialog-lead">
         <span class="model-dialog-kicker">OpenAI 兼容接口</span>
+        <span v-if="addForRole === 'web'" class="model-dialog-kicker model-dialog-kicker-sub">
+          添加后自动设为联网模型
+        </span>
       </div>
 
       <el-form label-position="top" class="model-dialog-form">
         <section class="model-form-section">
           <h3>基础信息</h3>
+          <el-form-item label="服务商预设">
+            <el-select
+              v-model="presetPick"
+              class="full-width"
+              filterable
+              clearable
+              placeholder="选择服务商，自动填入地址和常用模型"
+              @change="onPresetPick"
+            >
+              <el-option
+                v-for="preset in PROVIDER_PRESETS"
+                :key="preset.key"
+                :label="preset.label"
+                :value="preset.key"
+              />
+            </el-select>
+            <div class="field-hint">
+              <span>已内置 {{ PROVIDER_PRESETS.length }} 家服务商；也可直接填写任意 OpenAI 兼容接口</span>
+            </div>
+          </el-form-item>
           <el-form-item label="配置名称">
             <el-input v-model="draft.name" maxlength="64" placeholder="如 LongCat-2.5" />
           </el-form-item>
@@ -894,7 +1317,11 @@ onMounted(() => {
         <section class="model-form-section">
           <h3>连接信息</h3>
           <el-form-item label="Base URL">
-            <el-input v-model="draft.base_url" placeholder="https://api.longcat.chat/openai/v1" />
+            <el-input
+              v-model="draft.base_url"
+              placeholder="https://api.longcat.chat/openai/v1"
+              @change="onBaseUrlChange"
+            />
           </el-form-item>
           <el-form-item label="API Key">
             <el-input
@@ -907,6 +1334,7 @@ onMounted(() => {
                   ? '已配置，留空表示不修改'
                   : '请输入 API Key'
               "
+              @change="onApiKeyChange"
             />
             <div v-if="editingIndex >= 0" class="field-hint">
               <span>当前 Key：{{ models[editingIndex]?.api_key_masked || '未配置' }}</span>
@@ -927,18 +1355,28 @@ onMounted(() => {
               clearable
               :loading="fetchingModels"
               placeholder="输入或选择模型名"
+              @change="onModelNameChange"
             >
-              <el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" />
+              <el-option v-for="item in modelSelectOptions" :key="item" :label="item" :value="item" />
             </el-select>
             <div class="model-fetch-row">
               <span class="muted">
-                {{ modelOptions.length ? `已加载 ${modelOptions.length} 个模型` : '支持从服务端自动读取' }}
+                <template v-if="modelOptions.length">
+                  已加载 {{ modelOptions.length }} 个模型
+                </template>
+                <template v-else-if="detectedPreset?.models?.length">
+                  已内置 {{ detectedPreset.models.length }} 个常用模型，可点右侧获取账号全部模型
+                </template>
+                <template v-else>支持从服务端自动读取</template>
+                <template v-if="detectedPreset">
+                  · 已识别 {{ detectedPreset.label }}
+                </template>
               </span>
               <button
                 type="button"
                 class="model-fetch-btn"
                 :disabled="fetchingModels"
-                @click="fetchModelOptions"
+                @click="fetchModelOptions()"
               >
                 {{ fetchingModels ? '获取中…' : '获取模型列表' }}
               </button>
@@ -973,9 +1411,23 @@ onMounted(() => {
                 />
               </el-select>
             </el-form-item>
+            <el-form-item label="计费权重">
+              <el-input-number
+                v-model="draft.credit_weight"
+                :min="0.1"
+                :max="20"
+                :step="0.1"
+                :precision="2"
+                controls-position="right"
+                class="full-width"
+              />
+            </el-form-item>
           </div>
           <div class="field-hint">
             <span>可选 128K / 512K / 1M，也可直接输入数值或带单位（如 300000、1.5M）</span>
+          </div>
+          <div class="field-hint">
+            <span>计费权重：1 = 按原始 tokens 计费，2 = 同样 tokens 扣 2 倍额度（1 积分 = 10,000 tokens，高成本/视觉模型可设为 2~3）</span>
           </div>
         </section>
       </el-form>
@@ -1214,6 +1666,11 @@ onMounted(() => {
   width: 220px;
 }
 
+.model-role-add {
+  flex: none;
+  margin-left: 0;
+}
+
 /* 联网模型 + 联网搜索合并为一张卡：上半是模型角色，下半是检索参数 */
 .web-combined {
   flex-wrap: wrap;
@@ -1352,6 +1809,52 @@ onMounted(() => {
   .web-combined > .model-card-main {
     flex: 1 1 100%;
   }
+
+  .model-card {
+    padding: 12px;
+  }
+
+  .model-card-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .model-toolbar {
+    align-items: stretch;
+  }
+
+  .model-toolbar .toolbar-end {
+    margin-left: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .search-field {
+    width: 100%;
+  }
+
+  /* 联网搜索参数网格：minmax(220px, 1fr) 两列会在窄屏溢出，改单列 */
+  .search-fields {
+    grid-template-columns: 1fr;
+    gap: 8px;
+    max-width: none;
+  }
+
+  .web-search-controls {
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+
+  .model-role-select {
+    flex: 1 1 160px;
+    width: auto;
+    min-width: 0;
+  }
+
+  .model-meta-key {
+    max-width: 100%;
+  }
 }
 
 /* 弹窗被 teleport 到 body，需用 :global 保持样式 */
@@ -1370,6 +1873,10 @@ onMounted(() => {
 }
 
 :global(.model-dialog-lead) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   padding: 12px 14px;
   border-radius: 10px;
   background: var(--app-bg);
@@ -1384,6 +1891,12 @@ onMounted(() => {
   font-size: 11px;
   font-weight: 600;
   line-height: 1.6;
+}
+
+:global(.model-dialog-kicker-sub) {
+  background: var(--app-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
 }
 
 :global(.model-dialog-lead p) {

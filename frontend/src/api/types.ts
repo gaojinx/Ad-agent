@@ -64,6 +64,10 @@ export interface AttachmentMeta {
   kind: AttachmentKind
   /** 后端解析后的 file_id；后续追问复用它，避免重复上传 */
   file_id?: string
+  /** 已一键转为可查询数据表时的表名（如 imp_att_f_xxx） */
+  table_name?: string
+  /** 转为数据表后的总行数（用于引用展示） */
+  table_rows?: number
   /** 图片会话内预览地址（blob URL），仅内存中存在，不落盘 */
   preview_url?: string
   /** 待上传的原始文件，仅内存中存在；刷新后不可恢复 */
@@ -76,6 +80,18 @@ export interface ParsedAttachment {
   filename: string
   kind: string
   row_count: number
+  /** 图片视觉解析产生的扣费明细；非图片 / 单机 / 超管为 null */
+  credit?: CreditUsage | null
+}
+
+/** /files/{file_id}/promote 的返回：表格附件转入 imp_ 数据表 */
+export interface PromotedAttachment {
+  file_id: string
+  filename: string
+  table_name: string
+  display_name: string
+  row_count: number
+  columns?: { name: string; type: string; original: string }[]
 }
 
 /** 输入框里显式引用的上下文（技能 / 指标 / 数据表 / 知识库 / 定时任务） */
@@ -110,6 +126,42 @@ export interface PendingKnowledgeItem extends KnowledgeItem {
   sources: string[]
 }
 
+/** AI 整合方案中的一条知识：由一条或多条自动知识合并/优化而来 */
+export interface KnowledgeConsolidateItem {
+  name: string
+  title: string
+  keywords: string[]
+  body: string
+  summary: string
+  source_names: string[]
+  from_titles: string[]
+  changed: boolean
+}
+
+/** AI 整合预览方案（不落盘，用户确认后再应用） */
+export interface KnowledgeConsolidatePlan {
+  items: KnowledgeConsolidateItem[]
+  before_count: number
+  after_count: number
+  merged_groups: number
+  removed_count: number
+  updated_count: number
+  unchanged_count: number
+  changed: boolean
+  model?: string
+}
+
+/** AI 整合应用结果 */
+export interface KnowledgeConsolidateResult {
+  ok: boolean
+  before_count: number
+  after_count: number
+  removed: string[]
+  updated: string[]
+  unchanged: string[]
+  backup: string
+}
+
 export interface ChatRequest {
   question: string
   /** 后台流式会话 ID：断线重连与停止生成复用；为空时前端自动生成 */
@@ -127,7 +179,7 @@ export interface ChatRequest {
   thinking_mode?: ThinkingMode
 }
 
-/** 回答模式：快速直出 / 深度思考（更慢但归因更充分）/ 自动（按难度自行判断） */
+/** 回答模式：快速（不开启深度思考）/ 深度思考（更慢但归因更充分）/ 自动（按难度自行判断） */
 export type ThinkingMode = 'fast' | 'deep' | 'auto'
 
 /** 本轮思考过程：仅深度思考有 text，快速模式只有耗时 */
@@ -270,6 +322,12 @@ export interface ChatResponse {
   /** 实际解析出的统计区间（ISO 日期），空表示未进入取数链路 */
   date_start?: string
   date_end?: string
+  /** SQL 实际引用的数据表（已通过校验的小写表名） */
+  tables_used?: string[]
+  /** 本次引用事实表的数据截止日（ISO 日期） */
+  data_latest?: string
+  /** 滚动窗口对齐等口径说明 */
+  range_note?: string
   report: string
   /** 回答末尾的上下文追问，空表示本题不强行追问 */
   follow_up?: string
@@ -282,6 +340,10 @@ export interface ChatResponse {
   answer_profile?: string
   /** 本轮回复由兜底模型生成 */
   fallback_used?: boolean
+  /** 单轮处理超时被中止：report 里是已完成 / 未完成 / 预计耗时说明，回复「继续」可在下一轮接着处理 */
+  timed_out?: boolean
+  /** 单轮超时上限（秒） */
+  timeout_sec?: number
   /** 联网检索结果：ok=true 表示本轮确实检索到外部资料 */
   web_lookup?: { ok?: boolean; provider?: string; count?: number; urls?: string[]; error?: string }
   /** 本轮回答模式与思考过程；deep/auto 时 answer 卡片展示可折叠的推理摘要 */
@@ -292,6 +354,8 @@ export interface ChatResponse {
   thinking_reason?: string
   reasoning?: ThinkingTrace
   context_meta?: ContextMeta
+  /** 本轮积分扣费明细；单机模式 / 超级管理员不扣费时为 null */
+  credit?: CreditUsage | null
   created_at: string
 }
 
@@ -321,6 +385,66 @@ export interface TrashedSkill extends SkillItem {
 
 export interface SkillTrashResponse {
   items: TrashedSkill[]
+}
+
+export interface SkillEditPayload {
+  title?: string
+  description?: string
+  keywords?: string[]
+  priority?: number
+  guidance?: string
+  enabled?: boolean
+}
+
+export interface SkillCreatePayload extends SkillEditPayload {
+  name: string
+}
+
+export interface SkillVersionItem {
+  version: string
+  size: number
+  created_at: string
+  preview: string
+}
+
+export interface ShareAccessLog {
+  at: string
+  ip: string
+  ua: string
+}
+
+export interface ShareLinkItem {
+  token: string
+  title: string
+  owner_name?: string
+  session_id: string
+  created_at: string
+  expires_at: string
+  revoked: boolean
+  revoked_at?: string
+  views: number
+  expired: boolean
+  turn_count: number
+  path: string
+  /** 是否设置了访问密码 */
+  protected?: boolean
+  last_viewed_at?: string
+  access_log?: ShareAccessLog[]
+}
+
+export interface PublicShareTurn {
+  seq: number | null
+  question: string
+  answer: string
+  created_at: string
+}
+
+export interface PublicShareResponse {
+  title: string
+  created_at: string
+  expires_at: string
+  views: number
+  turns: PublicShareTurn[]
 }
 
 export interface HealthResponse {
@@ -379,8 +503,24 @@ export interface SettingsResponse {
   /** 通知外发地址：只回显掩码，未配置时为空 */
   notify_webhook_masked?: string
   notify_webhook_configured?: boolean
+  /** 通知外发总开关：关闭后站内通知照常记录，仅停止自动外发 */
+  notify_webhook_enabled?: boolean
   /** 识别出的平台：wecom / feishu / dingtalk / generic */
   notify_webhook_platform?: string
+  /** 真实巨量引擎 API 配置（数据源页面） */
+  oceanengine_base_url?: string
+  oceanengine_access_token_masked?: string
+  oceanengine_access_token_configured?: boolean
+  oceanengine_advertiser_id?: string
+  oceanengine_timeout_sec?: number
+  /** IM 双向机器人（通知推送） */
+  im_bot_enabled?: boolean
+  im_bot_verify_token_masked?: string
+  im_bot_verify_token_configured?: boolean
+  im_bot_reply_webhook_masked?: string
+  im_bot_reply_webhook_configured?: boolean
+  im_bot_allowed_users?: string
+  im_bot_account_username?: string
   source?: 'backend' | 'browser'
 }
 
@@ -391,6 +531,8 @@ export interface ModelProfile {
   timeout_sec: number
   /** 模型上下文窗口（tokens），自动压缩按它计算预算 */
   context_window: number
+  /** 计费权重：1 = 按原始 tokens 计费，2 = 同样 tokens 扣 2 倍额度 */
+  credit_weight?: number
   api_key?: string
   api_key_masked?: string
   configured?: boolean
@@ -434,6 +576,18 @@ export interface SettingsUpdate {
   mysql_db?: string
   /** 通知外发地址：留空表示不修改，传 "-" 表示清除 */
   notify_webhook_url?: string
+  /** 通知外发总开关：关闭后保留地址，仅停止自动外发 */
+  notify_webhook_enabled?: boolean
+  /** 巨量引擎 API：令牌留空表示不修改，传 "-" 表示清除 */
+  oceanengine_base_url?: string
+  oceanengine_access_token?: string
+  oceanengine_advertiser_id?: string
+  oceanengine_timeout_sec?: number
+  im_bot_enabled?: boolean
+  im_bot_verify_token?: string
+  im_bot_reply_webhook?: string
+  im_bot_allowed_users?: string
+  im_bot_account_username?: string
 }
 
 export interface TaskScript {
@@ -743,10 +897,16 @@ export interface SessionTurn {
   created_at: string
   /** 该轮回答的追踪码；老数据可能为空 */
   request_id?: string
+  /** 完整回答响应（数据库 response_json 还原）；老数据没有时前端用文本兜底 */
+  response?: Partial<ChatResponse>
+  /** 该轮回答的反馈状态（数据库 suggestion_feedback 还原） */
+  feedback?: 'up' | 'down'
+  feedback_reason?: string
 }
 
 export interface SessionListResponse {
   items: SessionSummary[]
+  has_more?: boolean
 }
 
 export interface SessionTurnsResponse {
@@ -799,6 +959,26 @@ export interface ImportedTableItem {
   platform: string
   last_import_at: string
   created_at: string
+  /** 由对话附件转出的临时表（imp_att_*）：随原附件过期自动清理 */
+  is_attachment?: boolean
+}
+
+export interface DataQualityIssue {
+  code: string
+  table: string
+  severity: string
+  title: string
+  detail: string
+}
+
+export interface DataQualityResponse {
+  issues: DataQualityIssue[]
+  checked_at?: string
+  today?: string
+  notified?: number
+  new_alerts?: number
+  skipped?: boolean
+  error?: string
 }
 
 export interface ImportTablesResponse {
@@ -859,6 +1039,157 @@ export interface SessionSearchResponse {
   items: SessionSearchItem[]
 }
 
+/* ---------- 管理员运营看板 ---------- */
+
+export interface OpsSummary {
+  active_users: number
+  active_sessions: number
+  turns: number
+  tokens: number
+  credits_spent: number
+  spent_tokens: number
+  credit_calls: number
+  good: number
+  bad: number
+  bad_rate: number | null
+  followup_clicks: number
+  followup_per_turn: number | null
+  avg_latency_ms: number
+  model_count: number
+}
+
+export interface OpsFollowupStats {
+  clicks: number
+  top_labels: { label: string; count: number; share: number }[]
+  top_questions: { question: string; count: number }[]
+}
+
+export interface OpsUserRow {
+  user_id: string
+  username: string
+  role: string
+  turns: number
+  tokens: number
+  prompt_tokens: number
+  completion_tokens: number
+  credits_spent: number
+  spent_tokens: number
+  credit_calls: number
+  active_sessions: number
+  avg_latency_ms: number
+  good: number
+  bad: number
+  bad_rate: number | null
+  followup_clicks: number
+  last_active: string
+}
+
+export interface OpsModelRow {
+  model: string
+  turns: number
+  tokens: number
+  prompt_tokens: number
+  completion_tokens: number
+  avg_latency_ms: number
+  spent_tokens: number
+  credits_spent: number
+  credit_calls: number
+  token_share: number
+}
+
+export interface OpsDailyRow {
+  date: string
+  turns: number
+  tokens: number
+  credits_spent: number
+  active_users: number
+  followup_clicks: number
+}
+
+export interface AdminOpsOverview {
+  generated_at: string
+  days: number
+  credits_available: boolean
+  feedback_available: boolean
+  followups_available: boolean
+  summary: OpsSummary
+  followups: OpsFollowupStats
+  users: OpsUserRow[]
+  models: OpsModelRow[]
+  daily: OpsDailyRow[]
+}
+
+/* ---------- 数据库备份与恢复演练 ---------- */
+
+export interface BackupFileInfo {
+  name: string
+  size_bytes: number
+  size_label: string
+  created_at: string
+  age_days: number
+  age_hours: number
+}
+
+export interface BackupVerifyResult {
+  ok: boolean
+  filename: string
+  size_bytes: number
+  size_label: string
+  checked_at: string
+  full_scan: boolean
+  message: string
+}
+
+export interface RestoreDrillRecord {
+  id: string
+  backup_file: string
+  backup_size_bytes?: number
+  result: 'success' | 'failed' | string
+  duration_sec: number
+  target_db: string
+  stats_rows: number | null
+  latest_date: string
+  note: string
+  operator_id: string
+  operator_name: string
+  created_at: string
+}
+
+export interface RestoreDrillPayload {
+  backup_file: string
+  result: 'success' | 'failed'
+  duration_sec: number
+  target_db: string
+  note: string
+  stats_rows: number | null
+  latest_date: string
+}
+
+export interface BackupStatus {
+  backup_dir: string
+  backup_dir_exists: boolean
+  level: 'ok' | 'warning' | 'danger' | string
+  warnings: string[]
+  count: number
+  total_size_bytes: number
+  total_size_label: string
+  latest: BackupFileInfo | null
+  backups: BackupFileInfo[]
+  last_verify: BackupVerifyResult | null
+  verifications: Record<string, BackupVerifyResult>
+  drills: {
+    items: RestoreDrillRecord[]
+    total: number
+    last_drill: RestoreDrillRecord | null
+    last_success_at: string
+    days_since_last_success: number | null
+    overdue: boolean
+    interval_days: number
+  }
+  stale_days: number
+  generated_at: string
+}
+
 /* ---------- 用户长期记忆 ---------- */
 
 export interface MemoryItem {
@@ -882,30 +1213,200 @@ export interface MemoryListResponse {
   user_id: string
 }
 
+/** 审计日志条目（/audit） */
+export interface AuditLogItem {
+  id: number
+  user_id: string
+  username: string
+  method: string
+  path: string
+  action: string
+  status_code: number
+  request_id: string
+  detail: unknown
+  created_at: string
+}
+
 /** 回答反馈单条记录：对应 MySQL suggestion_feedback 表 */
 export interface FeedbackRecord {
   id: number
   request_id: string
+  /** 提交反馈的账号 ID（单机模式为 local，旧记录可能为空） */
+  owner_id: string
+  /** 提交反馈的账号用户名（后端按 owner_id 解析） */
+  owner_name: string
+  /** 提交反馈的账号角色：super_admin / admin / user */
+  owner_role: string
   question: string
   answer: string
   suggestions: string[]
   rating: 'good' | 'bad' | string
   reason: string
+  /** 建议质量人工标注：actionable=可执行 / vague=太空泛 / irrelevant=不适用 */
+  advice_quality: string
+  /** 是否照做：yes / no */
+  adopted: string
+  /** 照做后效果：better / flat / worse */
+  outcome: string
   created_at: string
 }
 
-export interface FeedbackRecordsResponse {
+export interface FeedbackStats {
   enabled: boolean
-  total: number
   good: number
   bad: number
+  advice_total: number
+  actionable: number
+  vague: number
+  irrelevant: number
+  /** 建议可执行率（0~1），未标注时为 null */
+  actionable_rate: number | null
+  adopted: number
+  better: number
+}
+
+export interface FeedbackRecordsResponse extends FeedbackStats {
+  total: number
   items: FeedbackRecord[]
   has_more: boolean
 }
 
+/** 回答质量看板：点踩原因分布 + 最近点踩样例 */
+export interface QualityReasonStat {
+  key: string
+  label: string
+  count: number
+  ratio: number | null
+}
+
+export interface QualityRecentBad {
+  id: number
+  request_id: string
+  question: string
+  answer: string
+  reason: string
+  reason_category: string
+  reason_label: string
+  owner_name: string
+  created_at: string
+}
+
+export interface QualityFeedbackMetrics {
+  enabled: boolean
+  good: number
+  bad: number
+  total: number
+  good_rate: number | null
+  bad_rate: number | null
+  reasons: QualityReasonStat[]
+  recent_bad: QualityRecentBad[]
+}
+
+export interface QualityNodeTime {
+  node: string
+  count: number
+  avg_ms: number
+  p95_ms: number
+}
+
+export interface QualityTraceMetrics {
+  enabled: boolean
+  turns: number
+  avg_ms: number
+  p50_ms: number
+  p95_ms: number
+  fallback_count: number
+  fallback_rate: number
+  retry_count: number
+  retry_rate: number
+  cache_hits: number
+  cache_hit_rate: number
+  eval_fast_count: number
+  shapes: Record<string, number>
+  intents: Record<string, number>
+  nodes: QualityNodeTime[]
+}
+
+export interface FollowupQualityStats {
+  days: number
+  clicks: number
+  per_turn_rate?: number | null
+  top_labels: { label: string; count: number; share: number }[]
+  top_questions: { question: string; count: number }[]
+  daily: { date: string; clicks: number }[]
+}
+
+export interface AnswerQualityReport {
+  generated_at: string
+  days: number
+  feedback: QualityFeedbackMetrics
+  trace: QualityTraceMetrics
+  cache: { entries: number; max: number }
+  followups: FollowupQualityStats
+  labels: { shapes: Record<string, string>; nodes: Record<string, string> }
+}
+
+export interface EvalCaseSuggestion {
+  case_type: 'normal' | 'anomaly' | 'unsafe' | 'out_of_scope'
+  expected_check: string
+  reason: string
+}
+
+export interface EvalCaseInput {
+  question: string
+  case_type: string
+  expected_check: string
+  expected_sql?: string
+}
+
+export interface EvalCaseSaved {
+  case_id: number
+  question: string
+  expected_sql: string
+  expected_check: string
+  case_type: string
+  created: boolean
+  updated: boolean
+}
+
+export interface TraceDetailEntry {
+  node: string
+  elapsed_ms: number
+  status: string
+  summary: string
+  note: string
+  source: string
+  shape: string
+  model_name: string
+  tokens: Record<string, number>
+}
+
+export interface TraceDetail {
+  found: boolean
+  request_id: string
+  question?: string
+  intent?: string
+  answer_shape?: string
+  model?: string
+  latency_ms?: number
+  slow_hint?: string
+  slow_node?: string
+  slow_node_ms?: number
+  row_count?: number
+  anomaly_count?: number
+  retry_count?: number
+  sql?: string
+  usage?: Record<string, number>
+  fallback?: boolean
+  cache_hit?: boolean
+  eval_fast?: boolean
+  report_preview?: string
+  trace: TraceDetailEntry[]
+}
+
 /* ---------- 账号体系 ---------- */
 
-export type AuthRole = 'admin' | 'user'
+export type AuthRole = 'super_admin' | 'admin' | 'user'
 export type AuthStatus = 'active' | 'disabled'
 
 export interface AuthUser {
@@ -915,12 +1416,133 @@ export interface AuthUser {
   status: AuthStatus
   created_at: string
   last_login_at: string
+  /** 当前可用积分（1 积分 = 10,000 tokens，100 万 token = 100 积分） */
+  credits?: number
+  /** 当前可用 token 数（积分 × 10,000 的原始整数） */
+  credit_tokens?: number
+  /** 超级管理员 / 单机模式不受积分限制，显示为「不限」 */
+  credits_exempt?: boolean
+  /** 累计已消耗积分 */
+  total_used_credits?: number
+  /** 仍在使用默认/弱口令或临时密码：仅作提醒（顶栏「建议改密」），不强制修改 */
+  must_change_password?: boolean
+  /** 所属组织（多租户基础） */
+  org_id?: string
+  /** 是否已开启 TOTP 二次验证 */
+  mfa_enabled?: boolean
+}
+
+export interface OrgItem {
+  id: string
+  name: string
+  created_at: string
+  user_count: number
+}
+
+export interface MfaSetupResponse {
+  secret: string
+  otpauth_uri: string
+  manual_entry_key: string
 }
 
 export interface AuthConfig {
   auth_enabled: boolean
   captcha_ttl_sec: number
   token_ttl_hours: number
+  /** 是否开放登录页自助注册 */
+  register_enabled?: boolean
+  /** 注册赠送积分（默认 10） */
+  register_bonus_credits?: number
+  /** 注册是否需要邀请码（后端配置了 AUTH_REGISTER_INVITE_CODE 时为 true） */
+  register_invite_required?: boolean
+  /** 1 积分对应的 token 数（默认 10,000） */
+  tokens_per_credit?: number
+}
+
+/** 单轮 AI 对话的积分扣费明细（随 chat / stream 最终结果回传） */
+export interface CreditUsage {
+  charged_tokens: number
+  charged_credits: number
+  balance_tokens: number | null
+  credits: number | null
+  exempt: boolean
+}
+
+/** 当前账号积分余额（/auth/credits/me） */
+export interface CreditBalance {
+  user_id: string
+  tokens_per_credit: number
+  balance_tokens: number
+  credits: number
+  total_granted_credits: number
+  total_used_credits: number
+  exempt: boolean
+  unlimited?: boolean
+  low_balance?: boolean
+  low_balance_threshold_credits?: number
+}
+
+export type CreditLogKind = 'register' | 'grant' | 'deduct'
+
+export interface CreditLogItem {
+  id: string
+  user_id: string
+  user_name?: string
+  kind: CreditLogKind
+  delta_tokens: number
+  delta_credits: number
+  balance_after: number
+  balance_after_credits: number
+  operator_id: string
+  operator_name: string
+  note: string
+  request_id: string
+  created_at: string
+  model?: string
+  prompt_tokens?: number
+  completion_tokens?: number
+  weight?: number
+}
+
+export interface CreditMonthlyModelItem {
+  model: string
+  count: number
+  spent_tokens: number
+  spent_credits: number
+  prompt_tokens: number
+  completion_tokens: number
+  /** 该模型当月流水的平均计费权重（0 表示旧流水未记录权重） */
+  avg_weight?: number
+}
+
+export interface CreditMonthlyUserItem {
+  user_id: string
+  username: string
+  count: number
+  spent_tokens: number
+  spent_credits: number
+  prompt_tokens: number
+  completion_tokens: number
+}
+
+export interface CreditMonthlySummary {
+  month: string
+  user_id: string
+  spent_tokens: number
+  spent_credits: number
+  prompt_tokens: number
+  completion_tokens: number
+  /** 当月扣费调用次数合计 */
+  calls?: number
+  by_model: CreditMonthlyModelItem[]
+  /** 全站视角下的用户消耗排行（最多 20 名） */
+  by_user?: CreditMonthlyUserItem[]
+}
+
+export interface CreditMeResponse {
+  balance: CreditBalance
+  logs: CreditLogItem[]
+  monthly?: CreditMonthlySummary
 }
 
 export interface CaptchaResponse {
@@ -934,11 +1556,14 @@ export interface LoginPayload {
   password: string
   captcha_id: string
   captcha_code: string
+  mfa_code?: string
 }
 
 export interface LoginResponse {
   token: string
   user: AuthUser
+  /** 该账号是否首次成功登录（用于首次登录展示新手指引） */
+  first_login?: boolean
 }
 
 export interface AuthMeResponse {
@@ -949,10 +1574,22 @@ export interface AuthUserCreatePayload {
   username: string
   password: string
   role: AuthRole
+  org_id?: string
+  /** 创建时直接分配的初始积分（可选） */
+  initial_credits?: number
+}
+
+export interface RegisterPayload {
+  username: string
+  password: string
+  captcha_id: string
+  captcha_code: string
+  invite_code?: string
 }
 
 export interface AuthUserUpdatePayload {
   role?: AuthRole
   status?: AuthStatus
   password?: string
+  org_id?: string
 }
