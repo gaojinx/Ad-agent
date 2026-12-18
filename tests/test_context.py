@@ -3,6 +3,7 @@
 import time
 from types import SimpleNamespace
 
+from app.config import get_settings
 from app.core import context as context_store
 from app.core.llm import llm_client
 
@@ -628,6 +629,14 @@ def test_llm_chat_injects_history_messages(monkeypatch):
         "_client",
         SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
     )
+    # 配置完整性检查在 API 调用前：桩一个可用配置，避免依赖真实 .env / 环境变量；
+    # chat() 走 _get_client(profile)（profile 非空时用 _alt_clients 真连网），
+    # 所以直接桩 _get_client 拦截所有取客户端路径
+    _settings = get_settings()
+    monkeypatch.setattr(_settings, "llm_base_url", "https://mock.local/v1")
+    monkeypatch.setattr(_settings, "llm_api_key", "test-key")
+    _fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    monkeypatch.setattr(llm_client, "_get_client", lambda profile=None: _fake_client)
     llm_client.chat(
         "system-prompt",
         "user-prompt",
@@ -659,6 +668,14 @@ def test_llm_chat_without_history_unchanged(monkeypatch):
         "_client",
         SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
     )
+    # 配置完整性检查在 API 调用前：桩一个可用配置，避免依赖真实 .env / 环境变量；
+    # chat() 走 _get_client(profile)（profile 非空时用 _alt_clients 真连网），
+    # 所以直接桩 _get_client 拦截所有取客户端路径
+    _settings = get_settings()
+    monkeypatch.setattr(_settings, "llm_base_url", "https://mock.local/v1")
+    monkeypatch.setattr(_settings, "llm_api_key", "test-key")
+    _fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    monkeypatch.setattr(llm_client, "_get_client", lambda profile=None: _fake_client)
     llm_client.chat("s", "u")
     assert [item["role"] for item in captured[0]["messages"]] == ["system", "user"]
 
