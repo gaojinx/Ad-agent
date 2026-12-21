@@ -37,6 +37,7 @@ export async function getAuthConfig(): Promise<AuthConfig> {
     register_bonus_credits: Number(data.register_bonus_credits ?? 10),
     register_invite_required: Boolean(data.register_invite_required),
     tokens_per_credit: Number(data.tokens_per_credit ?? 10_000),
+    deploy_id: String(data.deploy_id ?? ''),
   }
 }
 
@@ -96,8 +97,11 @@ export async function logout(): Promise<void> {
   await http.post('/auth/logout', undefined, { timeout: 8_000 })
 }
 
-export async function getMe(): Promise<AuthUser> {
-  const { data } = await http.get<RawObject>('/auth/me', { timeout: 10_000 })
+export async function getMe(options?: { cookieOnly?: boolean }): Promise<AuthUser> {
+  const config = options?.cookieOnly
+    ? { timeout: 10_000, skipAuthHeader: true, skipAuthExpired: true }
+    : { timeout: 10_000 }
+  const { data } = await http.get<RawObject>('/auth/me', config)
   return normalizeUser((data.user ?? {}) as RawObject)
 }
 

@@ -1053,16 +1053,20 @@ def list_sessions(
     if has_meta:
         sql += " WHERE deleted_at IS NULL"
     params: dict[str, Any] = {"n": limit, "o": max(0, int(offset or 0))}
+    owners: list[str] | None = None
     if has_owner and owner_ids is not None:
         sql += (" AND" if has_meta else " WHERE") + " owner_id IN :owners"
-        sql = sql.bindparams(bindparam("owners", expanding=True))
-        params["owners"] = [str(item).strip() for item in owner_ids if str(item).strip()][:500]
+        owners = [str(item).strip() for item in owner_ids if str(item).strip()][:500]
+        params["owners"] = owners
     elif has_owner and owner:
         sql += (" AND" if has_meta else " WHERE") + " owner_id = :owner"
         params["owner"] = owner
     sql += " ORDER BY updated_at DESC LIMIT :n OFFSET :o"
+    statement = text(sql)
+    if owners is not None:
+        statement = statement.bindparams(bindparam("owners", expanding=True))
     with _ro_engine().connect() as conn:
-        rows = conn.execute(text(sql), params).mappings().all()
+        rows = conn.execute(statement, params).mappings().all()
     return [
         {
             "session_id": str(item["session_id"]),

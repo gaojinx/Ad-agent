@@ -425,6 +425,32 @@ def test_time_only_question_asks_for_metric():
     assert result["clarify_question"] is True
 
 
+def test_vague_question_asks_for_object(monkeypatch):
+    """追踪码 67f82892：「有哪些」这类没有对象的泛问先反问，不交给模型/工具硬猜。"""
+
+    class AvailableLLM(DisabledLLM):
+        available = True
+
+        def chat(self, *args, **kwargs):
+            raise AssertionError("泛问不应进入模型判范围")
+
+    monkeypatch.setattr(nodes, "llm_client", AvailableLLM())
+    for question in ("有哪些", "有哪些？", "有什么呢", "是什么", "列一下"):
+        result = nodes.intent_node({"question": question, "trace": []})
+        assert result["intent"] == "out_of_scope"
+        assert result["clarify_question"] is True
+        assert "你想问「有哪些」什么" in result["clarify_message"]
+        assert result["trace"][-1]["summary"] == "clarify-vague"
+        reply = nodes.reject_node({**result})
+        assert "你想问「有哪些」什么" in reply["report"]
+
+    # 带对象或有上下文追问时不走泛问澄清
+    assert not nodes.intent_node({"question": "有哪些会议室", "trace": []}).get("clarify_question")
+    assert not nodes.intent_node(
+        {"question": "有哪些", "context_hint": "上一轮在聊会议室", "trace": []}
+    ).get("clarify_question")
+
+
 def test_general_answer_appends_guidance(monkeypatch):
     class AnswerLLM(DisabledLLM):
         available = True
@@ -1013,7 +1039,7 @@ def test_merged_intent_in_scope_uses_generated_sql(monkeypatch):
             )
 
     monkeypatch.setattr(nodes, "llm_client", MergedLLM())
-    result = nodes.gen_sql_node({"question": "上周总消耗是多少", "trace": []})
+    result = nodes.gen_sql_node({"question": "12月1日到12月7日总消耗是多少", "trace": []})
 
     assert result["intent"] == "in_scope"
     assert result["sql"] == expected
@@ -1122,3 +1148,178 @@ def test_followup_inherits_previous_time_range(monkeypatch):
     assert dates[1] in second["sql"]
     assert second["date_start"] == dates[0]
     assert "douyin" in second["sql"]
+
+
+def test_enforce_stat_date_aligns_single_predicate_only():
+    single = "SELECT SUM(cost) FROM t WHERE stat_date BETWEEN '2026-12-19' AND '2026-12-19'"
+    assert "2026-12-10" in nodes._enforce_stat_date(single, date(2026, 12, 10), date(2026, 12, 10))
+    assert "2026-12-19" not in nodes._enforce_stat_date(single, date(2026, 12, 10), date(2026, 12, 10))
+    equal = "SELECT SUM(cost) FROM t WHERE stat_date = '2026-12-19'"
+    assert "BETWEEN '2026-12-08' AND '2026-12-10'" in nodes._enforce_stat_date(
+        equal, date(2026, 12, 8), date(2026, 12, 10)
+    )
+    multi = (
+        "SELECT SUM(cost) FROM t WHERE (stat_date BETWEEN '2026-12-01' AND '2026-12-02') "
+        "OR (stat_date BETWEEN '2026-12-08' AND '2026-12-09')"
+    )
+    assert nodes._enforce_stat_date(multi, date(2026, 12, 10), date(2026, 12, 10)) == multi
+
+
+def test_gen_sql_anchors_relative_time_to_imported_span(monkeypatch):
+    class WrongDateLLM(DisabledLLM):
+        available = True
+
+        def chat(self, *args, **kwargs):
+            return json.dumps(
+                {
+                    "intent": "in_scope",
+                    "intent_reason": "brand cost",
+                    "sql": (
+                        "SELECT SUM(cost) AS cost FROM imp_bilibili "
+                        "WHERE stat_date BETWEEN '2026-12-20' AND '2026-12-20' LIMIT 10"
+                    ),
+                    "reason": "",
+                }
+            )
+
+    monkeypatch.setattr(nodes, "llm_client", WrongDateLLM())
+    monkeypatch.setattr(
+        nodes.meta_store,
+        "match_imported_table",
+        lambda q, engine=None: {"table_name": "imp_bilibili", "display_name": "哔哩哔哩投放数据"},
+    )
+    monkeypatch.setattr(
+        nodes, "_latest_imported_range", lambda q="": (date(2026, 12, 8), date(2026, 12, 10))
+    )
+    monkeypatch.setattr(
+        nodes, "_resolve_range_detail", lambda q: (date(2026, 12, 20), date(2026, 12, 20), True)
+    )
+    monkeypatch.setattr(
+        nodes,
+        "resolve_date_range_detail",
+        lambda q, base_date=None: (date(2026, 12, 10), date(2026, 12, 10), True),
+    )
+
+    result = nodes.gen_sql_node(
+        {"question": "鱼跃昨天消耗", "original_question": "鱼跃昨天消耗", "trace": []}
+    )
+    assert result["date_start"] == "2026-12-10"
+    assert result["date_end"] == "2026-12-10"
+    assert "2026-12-10" in result["sql"] and "2026-12-20" not in result["sql"]
+    assert "最新数据日 2026-12-10" in result["range_note"]
+
+
+def test_enforce_stat_date_aligns_multi_period_compare():
+    sql = (
+        "SELECT '本周' AS period, SUM(cost) FROM ad_stat "
+        "WHERE stat_date BETWEEN '2026-12-19' AND '2026-12-19' "
+        "UNION ALL "
+        "SELECT '上周' AS period, SUM(cost) FROM ad_stat "
+        "WHERE stat_date BETWEEN '2026-12-13' AND '2026-12-19'"
+    )
+    periods = [(date(2026, 12, 21), date(2026, 12, 21)), (date(2026, 12, 14), date(2026, 12, 20))]
+    result = nodes._enforce_stat_date(sql, date(2026, 12, 14), date(2026, 12, 21), periods)
+    assert "BETWEEN '2026-12-21' AND '2026-12-21'" in result
+    assert "BETWEEN '2026-12-14' AND '2026-12-20'" in result
+    assert "'2026-12-19'" not in result
+    # 谓词数与时段数不一致时保持原样，避免误改复杂 SQL
+    single_period_sql = (
+        "SELECT SUM(cost) FROM ad_stat WHERE stat_date BETWEEN '2026-12-19' AND '2026-12-19'"
+    )
+    assert (
+        nodes._enforce_stat_date(single_period_sql, date(2026, 12, 14), date(2026, 12, 21), periods)
+        == single_period_sql
+    )
+
+
+def test_gen_sql_compare_periods_injects_ranges_and_aligns_sql(monkeypatch):
+    class CaptureLLM(DisabledLLM):
+        available = True
+        last_prompt = ""
+
+        def chat(self, *args, **kwargs):
+            self.last_prompt = args[1] if len(args) > 1 else str(kwargs.get("user") or "")
+            return json.dumps(
+                {
+                    "intent": "in_scope",
+                    "intent_reason": "compare periods",
+                    "sql": (
+                        "SELECT '本周' AS period, SUM(cost) AS cost FROM ad_stat "
+                        "WHERE stat_date BETWEEN '2026-12-19' AND '2026-12-19' "
+                        "UNION ALL "
+                        "SELECT '上周' AS period, SUM(cost) AS cost FROM ad_stat "
+                        "WHERE stat_date BETWEEN '2026-12-13' AND '2026-12-19'"
+                    ),
+                    "reason": "",
+                }
+            )
+
+    fake = CaptureLLM()
+    monkeypatch.setattr(nodes, "llm_client", fake)
+    monkeypatch.setattr(nodes.meta_store, "match_imported_table", lambda q, engine=None: None)
+    monkeypatch.setattr(nodes, "_latest_stat_date", lambda: date(2026, 12, 21))
+    monkeypatch.setattr(
+        nodes, "_resolve_range_detail", lambda q: (date(2026, 12, 14), date(2026, 12, 20), True)
+    )
+
+    result = nodes.gen_sql_node(
+        {"question": "本周和上周的消耗对比", "original_question": "本周和上周的消耗对比", "trace": []}
+    )
+    assert result["date_start"] == "2026-12-14"
+    assert result["date_end"] == "2026-12-21"
+    assert "对比时段：本周 2026-12-21 至 2026-12-21" in result["range_note"]
+    assert "上周 2026-12-14 至 2026-12-20" in result["range_note"]
+    assert "本周：2026-12-21 至 2026-12-21" in fake.last_prompt
+    assert "上周：2026-12-14 至 2026-12-20" in fake.last_prompt
+    assert "BETWEEN '2026-12-21' AND '2026-12-21'" in result["sql"]
+    assert "BETWEEN '2026-12-14' AND '2026-12-20'" in result["sql"]
+
+
+def test_ranking_reference_and_contradiction_detection():
+    rows = [
+        {"plan_name": "智能手表", "revenue": 15177},
+        {"plan_name": "血糖仪", "revenue": 40168},
+        {"plan_name": "血压计", "revenue": 20000},
+    ]
+    reference = nodes._ranking_reference(rows, ["plan_name", "revenue"], "各计划成交金额排名")
+    assert "最高 血糖仪" in reference
+    assert "其次 血压计" in reference
+    assert nodes._ranking_contradiction("成交金额最高的是智能手表 15,177 元，其次血糖仪 40,168 元。")
+    assert not nodes._ranking_contradiction("成交金额最高的是血糖仪 40,168 元，其次智能手表 15,177 元。")
+    assert not nodes._ranking_contradiction(
+        "消耗最高的是计划 1003，花费 15,177 元，其次计划 1009 花费 40,168 元。"
+    )
+
+
+def test_gen_sql_marks_unsupported_metric_boundary(monkeypatch):
+    class ProfitLLM(DisabledLLM):
+        available = True
+
+        def chat(self, *args, **kwargs):
+            return json.dumps(
+                {
+                    "intent": "in_scope",
+                    "intent_reason": "revenue fallback",
+                    "sql": (
+                        "SELECT SUM(revenue) AS revenue FROM imp_bilibili "
+                        "WHERE stat_date BETWEEN '2026-12-08' AND '2026-12-10' LIMIT 10"
+                    ),
+                    "reason": "",
+                }
+            )
+
+    monkeypatch.setattr(nodes, "llm_client", ProfitLLM())
+    monkeypatch.setattr(
+        nodes.meta_store,
+        "match_imported_table",
+        lambda q, engine=None: {"table_name": "imp_bilibili", "display_name": "哔哩哔哩投放数据"},
+    )
+    monkeypatch.setattr(
+        nodes, "_latest_imported_range", lambda q="": (date(2026, 12, 8), date(2026, 12, 10))
+    )
+    result = nodes.gen_sql_node(
+        {"question": "鱼跃的利润是多少", "original_question": "鱼跃的利润是多少", "trace": []}
+    )
+    assert "利润" in result["metric_boundary_note"]
+    assert "无法计算" in result["metric_boundary_note"]
+    assert result["range_note"] == ""

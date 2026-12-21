@@ -1,21 +1,35 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { Check, Delete, MagicStick, Operation, Refresh, Search } from '@element-plus/icons-vue'
+import {
+  Check,
+  Delete,
+  MagicStick,
+  Operation,
+  Reading,
+  Refresh,
+  Search,
+  VideoPause,
+} from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import {
   applyKnowledgeConsolidation,
   approvePendingKnowledge,
+  cancelKnowledgeWebLearn,
   deleteAutoKnowledge,
   getKnowledge,
+  getKnowledgeWebLearnStatus,
   getPendingKnowledge,
   previewKnowledgeConsolidation,
   rejectPendingKnowledge,
+  runKnowledgeWebLearn,
+  setKnowledgeWebLearnMode,
 } from '@/api'
 import type {
   KnowledgeConsolidatePlan,
   KnowledgeItem,
+  KnowledgeWebLearnStatus,
   PendingKnowledgeItem,
 } from '@/api/types'
 import AsyncState from '@/components/common/AsyncState.vue'
@@ -65,6 +79,100 @@ const consolidateBusy = ref(false)
 const applyingConsolidate = ref(false)
 const consolidateVisible = ref(false)
 const consolidatePlan = ref<KnowledgeConsolidatePlan | null>(null)
+/** AI 整合进行中（生成方案或应用方案）：期间禁止通过/删除等写操作，避免与整合读写冲突 */
+const consolidateLocked = computed(() => consolidateBusy.value || applyingConsolidate.value)
+
+/** AI 外部学习：AI 自动检索网站并筛选较新的新媒体电商行业知识；每 7 天 1 次、每月 3 次 */
+const webLearnBusy = ref(false)
+const webLearnPausing = ref(false)
+const webModeBusy = ref(false)
+const webLearnStatus = ref<KnowledgeWebLearnStatus | null>(null)
+let webLearnPollTimer: number | undefined
+const webLearnRunning = computed(
+  () => webLearnBusy.value || Boolean(webLearnStatus.value?.running),
+)
+const webLearnCancelling = computed(
+  () => webLearnPausing.value || Boolean(webLearnStatus.value?.cancelling),
+)
+const webLearnDisabled = computed(
+  () =>
+    webLearnRunning.value ||
+    webLearnStatus.value?.ready === false ||
+    !webLearnStatus.value?.can_learn ||
+    Boolean(bulkBusy.value) ||
+    consolidateLocked.value,
+)
+const webModeDisabled = computed(
+  () =>
+    !webLearnStatus.value ||
+    webLearnRunning.value ||
+    webModeBusy.value ||
+    consolidateLocked.value,
+)
+const webLearnModeHint = computed(() => {
+  if (webLearnStatus.value?.online) {
+    return '联网已开启：AI 先规划检索词，再通过联网搜索获取新媒体电商外部资料（需要联网检索总开关和搜索 Key）'
+  }
+  return '联网已关闭：AI 凭自身知识推荐新媒体电商相关的 GitHub 项目或文章链接，再读取链接正文学习'
+})
+function formatWebLearnDuration(seconds: number): string {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0))
+  const minutes = Math.floor(total / 60)
+  const rest = total % 60
+  return minutes ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`
+}
+const webLearnHint = computed(() => {
+  if (webLearnRunning.value) {
+    const limit = Math.round((webLearnStatus.value?.limit_seconds ?? 3600) / 60)
+    const elapsed = formatWebLearnDuration(webLearnStatus.value?.elapsed_seconds ?? 0)
+    return `AI 正在获取外部资料并整理知识（已用 ${elapsed} / 最长 ${limit} 分钟），可点击「暂停」打断；本次点击已消耗 1 次额度，暂停不退回`
+  }
+  if (consolidateLocked.value) return 'AI 整合进行中，请等待完成后再使用 AI 学习'
+  const current = webLearnStatus.value
+  if (!current) return '正在读取 AI 学习额度…'
+  if (current.ready === false) return current.setup_hint || current.reason || '请先完成配置'
+  if (!current.can_learn) return current.reason || '当前暂不可使用 AI 学习'
+  if (current.online) {
+    return '联网方式：AI 先规划检索词，通过联网搜索获取较新的新媒体电商资料并提炼到待审核区；每 7 天最多 1 次，每月最多 3 次，单次最长 1 小时'
+  }
+  return 'AI 能力方式：AI 凭自身知识推荐新媒体电商相关的 GitHub 项目或文章链接，并实际阅读链接正文提炼较新知识到待审核区；每 7 天最多 1 次，每月最多 3 次，单次最长 1 小时'
+})
+const webLearnPauseHint = computed(
+  () => '立即暂停本次 AI 学习；点击时已消耗的 1 次额度不退回，单次运行满 1 小时也会自动强制暂停',
+)
+const webLearnQuotaText = computed(() => {
+  const current = webLearnStatus.value
+  if (!current) return ''
+  if (webLearnRunning.value) {
+    return webLearnCancelling.value ? '正在暂停…' : 'AI 学习中 · 次数已消耗'
+  }
+  if (current.ready === false) return current.online ? '需配置联网检索' : '需先配置模型'
+  if (current.can_learn) return `本月剩余 ${current.monthly_remaining}/${current.monthly_limit} 次`
+  return current.next_available_text ? `下次可用 ${current.next_available_text}` : ''
+})
+
+async function toggleWebLearnOnline(value: boolean | string | number): Promise<void> {
+  const next = Boolean(value)
+  if (webModeDisabled.value) return
+  if (Boolean(webLearnStatus.value?.online) === next) return
+  webModeBusy.value = true
+  try {
+    const updated = await setKnowledgeWebLearnMode(next)
+    webLearnStatus.value = updated
+    if (next && updated.web_search_ready === false) {
+      ElMessage.warning(updated.setup_hint || '联网检索尚未配置，请到设置中开启联网检索并配置搜索 Key，或关闭联网开关')
+    } else {
+      ElMessage.success(
+        next ? '已开启联网学习：AI 将通过联网搜索获取外部资料' : '已关闭联网学习：AI 将凭自身知识推荐链接并阅读',
+      )
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '切换联网方式失败')
+    await loadWebLearnStatus()
+  } finally {
+    webModeBusy.value = false
+  }
+}
 const consolidateChangedItems = computed(
   () => (consolidatePlan.value?.items ?? []).filter((item) => item.changed),
 )
@@ -120,6 +228,10 @@ async function load(): Promise<void> {
 }
 
 async function approve(item: PendingKnowledgeItem): Promise<void> {
+  if (consolidateLocked.value) {
+    ElMessage.warning('AI 整合进行中，请等待整合完成后再通过')
+    return
+  }
   saving.value = item.name
   try {
     await approvePendingKnowledge(item.name)
@@ -201,7 +313,7 @@ async function runBulk(plan: BulkStep[]): Promise<void> {
 }
 
 function enterBatch(): void {
-  if (!pending.value.length || bulkBusy.value) return
+  if (!pending.value.length || bulkBusy.value || consolidateLocked.value) return
   // 进入批量模式时清空搜索词，保证全选范围与页面看到的列表一致
   keyword.value = ''
   batchSelected.value = {}
@@ -255,7 +367,10 @@ async function runBatchPlan(plan: BulkStep[], mode: 'approve' | 'reject'): Promi
 }
 
 async function approveSelected(): Promise<void> {
-  if (bulkBusy.value || saving.value) return
+  if (bulkBusy.value || saving.value || consolidateLocked.value) {
+    if (consolidateLocked.value) ElMessage.warning('AI 整合进行中，请等待整合完成后再通过')
+    return
+  }
   await runBatchPlan(selectedPlan('approve'), 'approve')
 }
 
@@ -277,6 +392,10 @@ async function rejectSelected(): Promise<void> {
 
 async function approveAll(): Promise<void> {
   if (bulkBusy.value || !pending.value.length) return
+  if (consolidateLocked.value) {
+    ElMessage.warning('AI 整合进行中，请等待整合完成后再通过')
+    return
+  }
   const total = pending.value.length
   try {
     await ElMessageBox.confirm(
@@ -305,6 +424,10 @@ async function approveAll(): Promise<void> {
 }
 
 async function removeAuto(item: KnowledgeItem): Promise<void> {
+  if (consolidateLocked.value) {
+    ElMessage.warning('AI 整合进行中，请等待整合完成后再删除')
+    return
+  }
   try {
     await ElMessageBox.confirm(
       `删除自动学习知识「${item.title}」？删除后不再参与报告引用。`,
@@ -326,8 +449,104 @@ async function removeAuto(item: KnowledgeItem): Promise<void> {
   }
 }
 
+function stopWebLearnPolling(): void {
+  if (webLearnPollTimer !== undefined) {
+    window.clearInterval(webLearnPollTimer)
+    webLearnPollTimer = undefined
+  }
+}
+
+function startWebLearnPolling(): void {
+  if (webLearnPollTimer !== undefined) return
+  webLearnPollTimer = window.setInterval(() => {
+    if (!webLearnRunning.value) {
+      stopWebLearnPolling()
+      return
+    }
+    void loadWebLearnStatus()
+  }, 3000)
+}
+
+async function loadWebLearnStatus(): Promise<void> {
+  try {
+    webLearnStatus.value = await getKnowledgeWebLearnStatus()
+    if (webLearnStatus.value.running) {
+      startWebLearnPolling()
+    } else {
+      stopWebLearnPolling()
+    }
+  } catch {
+    webLearnStatus.value = null
+  }
+}
+
+async function pauseWebLearn(): Promise<void> {
+  if (webLearnPausing.value) return
+  if (!webLearnRunning.value) {
+    ElMessage.info('当前没有正在进行的 AI 学习')
+    await loadWebLearnStatus()
+    return
+  }
+  webLearnPausing.value = true
+  try {
+    const result = await cancelKnowledgeWebLearn()
+    if (result.status) webLearnStatus.value = result.status
+    if (result.ok) {
+      ElMessage.info(result.message || '已发出暂停请求，正在暂停 AI 学习…')
+    } else {
+      ElMessage.info(result.message || '当前没有正在进行的 AI 学习')
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '暂停 AI 学习失败')
+  } finally {
+    webLearnPausing.value = false
+  }
+}
+
+async function runWebLearn(): Promise<void> {
+  if (webLearnRunning.value || consolidateLocked.value || bulkBusy.value) return
+  const current = webLearnStatus.value
+  if (current && !current.can_learn) {
+    ElMessage.warning(current.reason || '当前暂不可使用 AI 学习')
+    return
+  }
+  webLearnBusy.value = true
+  startWebLearnPolling()
+  try {
+    const result = await runKnowledgeWebLearn()
+    if (result.quota) webLearnStatus.value = result.quota
+    if (result.cancelled) {
+      ElMessage.info(result.message || 'AI 学习已暂停，本次已消耗 1 次额度')
+      return
+    }
+    if (result.learned > 0) {
+      const pages = result.pages_read ? `（读取 ${result.pages_read} 个网页）` : ''
+      ElMessage.success(`AI 学习完成：新增 ${result.learned} 条待审核知识${pages}，请到待审核区查看`)
+    } else {
+      ElMessage.info(result.message || 'AI 学习完成：本轮未发现可新增的知识')
+    }
+    await load()
+    notifyPendingChanged()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'AI 学习失败')
+  } finally {
+    webLearnBusy.value = false
+    webLearnPausing.value = false
+    stopWebLearnPolling()
+    await loadWebLearnStatus()
+  }
+}
+
 async function openConsolidate(): Promise<void> {
-  if (consolidateBusy.value || applyingConsolidate.value || bulkBusy.value) return
+  if (
+    consolidateBusy.value ||
+    applyingConsolidate.value ||
+    bulkBusy.value ||
+    saving.value ||
+    webLearnRunning.value
+  ) {
+    return
+  }
   consolidateBusy.value = true
   try {
     consolidatePlan.value = await previewKnowledgeConsolidation()
@@ -374,6 +593,11 @@ function closeConsolidate(): void {
 
 onMounted(() => {
   void load()
+  void loadWebLearnStatus()
+})
+
+onBeforeUnmount(() => {
+  stopWebLearnPolling()
 })
 </script>
 
@@ -445,7 +669,7 @@ onMounted(() => {
                 type="primary"
                 class="knowledge-batch-btn"
                 :loading="bulkBusy === 'approve'"
-                :disabled="!selectedNames.length || Boolean(bulkBusy) || Boolean(saving)"
+                :disabled="!selectedNames.length || Boolean(bulkBusy) || Boolean(saving) || consolidateLocked"
                 @click="approveSelected"
               >
                 <el-icon><Check /></el-icon>通过所选<span class="knowledge-btn-count">{{ selectedNames.length }}</span>
@@ -475,7 +699,7 @@ onMounted(() => {
               <el-button
                 size="small"
                 :icon="Operation"
-                :disabled="!pending.length || Boolean(bulkBusy)"
+                :disabled="!pending.length || Boolean(bulkBusy) || consolidateLocked"
                 @click="enterBatch"
               >
                 批量处理
@@ -484,7 +708,7 @@ onMounted(() => {
                 size="small"
                 type="primary"
                 :loading="bulkBusy === 'all'"
-                :disabled="!pending.length || Boolean(bulkBusy)"
+                :disabled="!pending.length || Boolean(bulkBusy) || consolidateLocked"
                 @click="approveAll"
               >
                 <el-icon><Check /></el-icon>一键通过
@@ -549,7 +773,7 @@ onMounted(() => {
                 <button
                   class="row-action pill"
                   type="button"
-                  :disabled="saving === item.name || Boolean(bulkBusy)"
+                  :disabled="saving === item.name || Boolean(bulkBusy) || consolidateLocked"
                   @click="approve(item)"
                 >
                   通过
@@ -586,6 +810,65 @@ onMounted(() => {
             <p>按问句关键词引用，最多 2 条。</p>
           </div>
           <div class="knowledge-pending-actions knowledge-active-actions">
+            <span v-if="webLearnQuotaText" class="knowledge-web-learn-quota">{{ webLearnQuotaText }}</span>
+            <el-tooltip
+              :content="webLearnModeHint"
+              placement="top"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
+            >
+              <span class="knowledge-web-mode-wrap">
+                <el-switch
+                  :model-value="Boolean(webLearnStatus?.online)"
+                  :loading="webModeBusy"
+                  :disabled="webModeDisabled"
+                  active-text="联网"
+                  inactive-text="AI能力"
+                  @change="toggleWebLearnOnline"
+                />
+              </span>
+            </el-tooltip>
+            <el-tooltip
+              :content="webLearnHint"
+              placement="top"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
+            >
+              <span class="knowledge-consolidate-wrap">
+                <el-button
+                  size="small"
+                  :icon="Reading"
+                  :loading="webLearnBusy"
+                  :disabled="webLearnDisabled"
+                  @click="runWebLearn"
+                >
+                  {{ webLearnRunning ? 'AI 学习中…' : 'AI 学习' }}
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-tooltip
+              v-if="webLearnRunning"
+              :content="webLearnPauseHint"
+              placement="top"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
+            >
+              <span class="knowledge-consolidate-wrap">
+                <el-button
+                  size="small"
+                  type="warning"
+                  :icon="VideoPause"
+                  :loading="webLearnCancelling"
+                  :disabled="webLearnCancelling"
+                  @click="pauseWebLearn"
+                >
+                  {{ webLearnCancelling ? '正在暂停…' : '暂停' }}
+                </el-button>
+              </span>
+            </el-tooltip>
             <el-tooltip
               :content="
                 autoActive.length < 2
@@ -593,13 +876,15 @@ onMounted(() => {
                   : '调用大模型合并重复、重叠的自动知识，减少冗余；内置知识不受影响，应用前先预览'
               "
               placement="top"
-              :show-after="400"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
             >
               <span class="knowledge-consolidate-wrap">
                 <el-button
                   size="small"
                   :loading="consolidateBusy"
-                  :disabled="autoActive.length < 2 || Boolean(bulkBusy) || Boolean(saving)"
+                  :disabled="autoActive.length < 2 || Boolean(bulkBusy) || Boolean(saving) || webLearnRunning"
                   @click="openConsolidate"
                 >
                   <el-icon><MagicStick /></el-icon>AI 整合
@@ -637,7 +922,7 @@ onMounted(() => {
                   v-if="item.auto"
                   class="row-action danger"
                   type="button"
-                  :disabled="saving === item.name"
+                  :disabled="saving === item.name || consolidateLocked"
                   @click="removeAuto(item)"
                 >
                   删除
@@ -686,7 +971,12 @@ onMounted(() => {
           <p v-for="source in detail.sources" :key="source">{{ source }}</p>
         </div>
         <div class="knowledge-detail-actions">
-          <el-button type="primary" :loading="saving === detail.name" @click="approve(detail)">
+          <el-button
+            type="primary"
+            :loading="saving === detail.name"
+            :disabled="consolidateLocked"
+            @click="approve(detail)"
+          >
             通过并启用
           </el-button>
           <el-button :disabled="saving === detail.name" @click="reject(detail)">丢弃</el-button>
@@ -959,6 +1249,22 @@ onMounted(() => {
 /* 已启用区块头部操作（AI 整合）：沿用待审核区 28px 胶囊按钮样式 */
 .knowledge-consolidate-wrap {
   display: inline-flex;
+}
+
+.knowledge-web-learn-quota {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.knowledge-web-mode-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.knowledge-web-mode-wrap :deep(.el-switch__label) {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 /* AI 整合预览弹窗 */

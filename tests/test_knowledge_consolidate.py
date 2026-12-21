@@ -328,3 +328,25 @@ def test_apply_no_change_plan_does_not_write_or_backup(isolated_knowledge):
     assert result["backup"] == ""
     assert len(result["unchanged"]) == 3
     assert not (isolated_knowledge / "_backup").exists()
+
+
+def test_is_running_reflects_consolidate_lock():
+    assert kc.is_running() is False
+    assert kc._lock.acquire(blocking=False)
+    try:
+        assert kc.is_running() is True
+    finally:
+        kc._lock.release()
+    assert kc.is_running() is False
+
+
+def test_approve_endpoint_rejects_while_consolidating(monkeypatch):
+    from fastapi import HTTPException
+
+    from app import main
+
+    monkeypatch.setattr(kc, "is_running", lambda: True)
+    with pytest.raises(HTTPException) as exc:
+        main.approve_pending_knowledge("auto_cpl_click")
+    assert exc.value.status_code == 409
+    assert "AI 整合进行中" in str(exc.value.detail)

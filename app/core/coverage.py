@@ -112,12 +112,20 @@ def align(
     *,
     time_matched: bool = True,
     today: date | None = None,
+    span: tuple[date | None, date | None] | None = None,
 ) -> tuple[date, date, str]:
-    """把不能覆盖的尾段整体前移，返回 (新起始, 新结束, 口径说明)。"""
+    """把不能覆盖的尾段整体前移，返回 (新起始, 新结束, 口径说明)。
+
+    span 用于指定目标数据源的真实起止日（如命中的用户导入表），不传则按核心表 /
+    渠道的 ad_stat 覆盖范围对齐。
+    """
     if not is_rolling_window(question, time_matched):
         return start, end, ""
     channel = detect_channel(question)
-    first, latest = _query_span(channel)
+    if span is not None:
+        first, latest = span
+    else:
+        first, latest = _query_span(channel)
     if latest is None or end <= latest:
         return start, end, ""
     days = (end - start).days + 1

@@ -54,6 +54,7 @@ const PENDING_ACTIONS: Record<string, string> = {
   check_result: '核对结果',
   gen_report: '生成结论',
   answer_attachment: '解读附件',
+  vision_recheck: '重新识别画面',
   general_answer: '组织回答',
   config_answer: '读取项目配置',
   mcp_answer: '调用外部工具',

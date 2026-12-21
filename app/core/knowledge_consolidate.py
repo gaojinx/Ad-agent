@@ -43,6 +43,11 @@ class ConsolidateError(Exception):
     """面向用户的整合失败原因（文案可直接展示）。"""
 
 
+def is_running() -> bool:
+    """AI 整合（生成方案/应用方案）是否正在进行。"""
+    return _lock.locked()
+
+
 def _auto_docs(docs: tuple[KnowledgeDoc, ...] | list[KnowledgeDoc]) -> list[KnowledgeDoc]:
     return [doc for doc in docs if doc.auto and _NAME_RE.match(doc.name)]
 

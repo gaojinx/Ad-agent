@@ -671,3 +671,18 @@ def test_monthly_summary_site_wide_includes_users_weight_and_calls():
     assert users[0]["username"] == "report_second"
     assert users[0]["spent_credits"] == 0.3
     assert users[1]["count"] == 1
+
+
+def test_pending_flush_settles_against_open_hold():
+    """预扣后余额为 0 时补扣：必须用预扣额度抵扣，不能漏计费后再整笔退还。"""
+    user = _make_user("pending_hold_user")
+    credits.grant(user.id, 2, operator_id="boss", operator_name="boss")  # 20,000 tokens
+    reserve = credits.reserve_turn(user.id, request_id="req-hold-pending", tokens=20_000)
+    assert reserve["reserved_tokens"] == 20_000
+    assert credits.balance_info(user.id)["balance_tokens"] == 0
+    credits.record_pending(
+        user.id, 5_000, request_id="req-hold-pending", note="AI 对话消耗 5,000 tokens"
+    )
+    assert credits.flush_pending() == 1
+    assert credits.balance_info(user.id)["balance_tokens"] == 15_000
+    assert credits.pending_entries() == []

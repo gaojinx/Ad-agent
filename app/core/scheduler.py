@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.config import BASE_DIR, get_settings
-from app.core import data_alerts, db, notifier
+from app.core import data_alerts, db, metric_alerts, notifier, report_digest, targets
 from app.core.notifier import build_payload
 
 logger = logging.getLogger("ad_agent.scheduler")
@@ -115,8 +116,15 @@ def load_tasks() -> list[dict[str, Any]]:
 
 
 def save_tasks(tasks: list[dict[str, Any]]) -> None:
+    """保存活跃任务列表；回收站里的任务必须原样保留，避免创建/编辑/改期时把回收站清空。"""
+    active_ids = {item.get("id") for item in tasks if isinstance(item, dict)}
     with _LOCK:
-        _write_locked(tasks)
+        trashed = [
+            item
+            for item in _read_all_locked()
+            if item.get("deleted_at") and item.get("id") not in active_ids
+        ]
+        _write_locked([*tasks, *trashed])
 
 
 def compute_next_run(task: dict[str, Any], now: datetime | None = None) -> str:
@@ -236,7 +244,7 @@ def looks_like_sync_question(question: str) -> bool:
 
 
 def find_duplicate_task(tasks: list[dict[str, Any]], payload: dict[str, Any]) -> dict[str, Any] | None:
-    """同名 + 同频次 + 同时间点的任务视为重复，避免一次操作建出三条一样的同步任务。"""
+    """同名 + 同频次 + 同时间点 + 同归属的任务视为重复，避免一次操作建出三条一样的同步任务。"""
     name = str(payload.get("name") or "").strip()
     if not name:
         return None
@@ -244,8 +252,13 @@ def find_duplicate_task(tasks: list[dict[str, Any]], payload: dict[str, Any]) ->
     frequency = payload.get("frequency")
     when = payload.get("time")
     weekday = payload.get("weekday")
+    # 显式带 owner_id 时只在同账号内去重，防止不同用户同名任务互相命中并泄露对方任务
+    scope_owner = "owner_id" in payload
+    owner = str(payload.get("owner_id") or "").strip()[:64]
     for task in tasks:
         if task.get("deleted_at"):
+            continue
+        if scope_owner and task_owner(task) != owner:
             continue
         if str(task.get("name") or "").strip() != name:
             continue
@@ -478,22 +491,23 @@ def task_code(task_or_id: dict[str, Any] | str) -> str:
     return f"T-{clean[:6].upper()}" if clean else "T-000000"
 
 
-def find_task_by_code(code: str) -> dict[str, Any] | None:
-    """按用户输入的标识查找任务，兼容 #1 / 任务1 / T-8F3A2C / 完整 id。"""
+def find_task_by_code(code: str, owner_id: str | None = None) -> dict[str, Any] | None:
+    """按用户输入的标识查找任务，兼容 #1 / 任务1 / T-8F3A2C / 完整 id；可按账号范围过滤。"""
     raw = str(code or "").strip().upper().replace("＃", "#")
     raw = raw.replace("#", "").strip()
     for prefix in ("任务编号", "任务标识", "任务码", "任务", "编号", "标识", "码", "NO.", "NO"):
         if raw.startswith(prefix):
             raw = raw[len(prefix) :].strip()
             break
+    tasks = list_tasks(owner_id)
     if raw.isdigit() and 0 < int(raw) <= 999:
         seq = int(raw)
-        return next((item for item in list_tasks() if int(item.get("seq") or 0) == seq), None)
+        return next((item for item in tasks if int(item.get("seq") or 0) == seq), None)
 
     clean = "".join(ch for ch in raw if ch.isalnum())
     if len(clean) < 4:
         return None
-    for task in list_tasks():
+    for task in tasks:
         if str(task.get("id", "")).upper().startswith(clean):
             return task
     return None
@@ -578,6 +592,13 @@ def list_trashed_tasks(owner_id: str | None = None) -> list[dict[str, Any]]:
     return sorted(trashed, key=lambda item: str(item.get("deleted_at")), reverse=True)
 
 
+def get_trashed_task(task_id: str) -> dict[str, Any] | None:
+    """从回收站按 id 取任务（只读校验用；get_task 不包含已删除任务）。"""
+    return next(
+        (item for item in list_trashed_tasks() if item.get("id") == task_id), None
+    )
+
+
 def restore_task(task_id: str) -> dict[str, Any] | None:
     """从回收站恢复任务，并恢复删除前的启用状态与下次运行时间。"""
     with _LOCK:
@@ -610,17 +631,31 @@ def purge_task(task_id: str) -> bool:
     return True
 
 
-def empty_trash(owner_id: str | None = None) -> int:
-    """清空任务回收站，返回清理数量；owner_id 非空时只清自己的。"""
+def empty_trash(
+    owner_id: str | None = None, *, owner_ids: set[str] | None = None
+) -> int:
+    """清空任务回收站，返回清理数量。
+
+    owner_id 非空时只清自己的（兼容旧调用）；owner_ids 非空时只清指定归属账号集合；
+    两者都为空表示清空全部。
+    """
     owner = (owner_id or "").strip()[:64]
+    allowed_owners: set[str] | None = None
+    if owner_ids is not None:
+        allowed_owners = {str(item).strip()[:64] for item in owner_ids if str(item).strip()}
     with _LOCK:
         tasks = _read_all_locked()
         remaining: list[dict[str, Any]] = []
         removed_ids: list[str] = []
         for item in tasks:
-            if item.get("deleted_at") and (not owner or task_owner(item) in ("", owner)):
-                removed_ids.append(str(item.get("id") or ""))
-                continue
+            if item.get("deleted_at"):
+                if allowed_owners is not None:
+                    should_remove = task_owner(item) in allowed_owners
+                else:
+                    should_remove = not owner or task_owner(item) in ("", owner)
+                if should_remove:
+                    removed_ids.append(str(item.get("id") or ""))
+                    continue
             remaining.append(item)
         removed = len(tasks) - len(remaining)
         if removed:
@@ -768,9 +803,17 @@ def _parse_generated_script(raw: str) -> dict[str, Any]:
 
 
 def _generate_python_script(
-    task: dict[str, Any], source: dict[str, Any], user_id: str = ""
+    task: dict[str, Any],
+    source: dict[str, Any],
+    user_id: str = "",
+    previous_code: str = "",
+    previous_error: str = "",
 ) -> dict[str, Any]:
-    """让模型根据任务问题和最近 SQL 生成 run(ctx) Python 脚本。"""
+    """让模型根据任务问题和最近 SQL 生成 run(ctx) Python 脚本。
+
+    脚本只负责通过 ctx["query"] 取数并输出 rows/columns；分析结论由运行时 AI 根据数据生成。
+    previous_code / previous_error 用于实跑校验失败后的纠错重试。
+    """
     from app.core.llm import llm_client
 
     if not llm_client.available:
@@ -806,12 +849,13 @@ def _generate_python_script(
 
 请写一个 Python 3 脚本，必须定义顶层函数：
 def run(ctx):
-    ...
+    sql = "..."  # 复用最近一次成功 SQL，日期参数写成 :start / :end
+    rows = ctx["query"](sql, {{"start": ctx["start"], "end": ctx["end"]}})
+    columns = ["输出列"]
     return {{
-        "report": "中文 Markdown 报告",
-        "columns": ["列名"],
-        "rows": [{{"列名": "值"}}],
-        "truncated": False,
+        "columns": columns,
+        "rows": rows[:200],
+        "truncated": len(rows) > 200,
         "date_start": ctx["start"],
         "date_end": ctx["end"],
     }}
@@ -821,16 +865,26 @@ ctx 可用字段：
 - ctx["question"]：任务问题
 - ctx["query"](sql, params=None)：只允许单条 SELECT，返回 list[dict]；SQL 参数用 :start / :end，params 传 {{"start": ctx["start"], "end": ctx["end"]}}
 
+职责边界（重要）：
+- 脚本只负责取数并原样输出 rows / columns，**不要生成 report、不要拼 Markdown 报告、不要写分析结论**；报告由 AI 在运行时根据脚本返回的 rows 做分析判断。
+
 硬性要求：
-1. 不能 import；不能读写文件、访问网络、调用 eval/exec/open/getattr/type/globals/locals；不能使用 __ 开头的名称或属性；不要使用 .format() / .format_map()，字符串拼接用 f-string 或 +。
-2. 不能依赖当前时间、CURDATE() 或数据库当前日期，必须用 ctx["start"]/ctx["end"]。
-3. SQL 只能查 ad_plan / ad_creative / ad_stat 等白名单表，不要 SELECT *。
-4. report 用中文 Markdown，包含结论、关键指标、异常或风险、建议；没有数据时明确说明“无数据”。
-5. 代码简洁可读，最多 150 行；不要 print；不要写测试。
-6. columns 必须和 rows 字段一致；rows 最多返回 200 行。
+1. 不能 import；不能读写文件、访问网络、调用 eval/exec/open/getattr/type/globals/locals；不能使用 __ 开头的名称或属性；不要使用 .format() / .format_map()，字符串拼接用 f-string 或 +；不能使用 datetime/re/json/math 等未注入模块。
+2. 不能依赖当前时间、CURDATE() 或数据库当前日期，必须用 ctx["start"]/ctx["end"]，SQL 日期条件写成 :start / :end。
+3. 如果提供了“最近一次成功 SQL”，必须原样复用它的查询口径、表、字段、聚合与排序（只把日期参数改成 :start / :end，并确保有 LIMIT 或保留原 LIMIT），不要臆造不存在的列或表；只有在没有历史 SQL 时才自行编写，且只查 ad_plan / ad_creative / ad_stat 等白名单表，不要 SELECT *。
+4. 只需顶层 run(ctx) 一个函数，不要定义类；代码简洁可读，最多 100 行；不要 print；不要写测试。
+5. rows 最多返回 200 行；columns 必须和 rows 字段一致；查询结果为空时直接返回空 rows，不要报错。
 
 只输出：
 {{"code": "完整 Python 代码", "columns": ["输出列"]}}"""
+    if previous_error:
+        user += f"""
+
+上一次生成的脚本实跑校验失败：{previous_error}
+上一次的脚本代码：
+{previous_code[:5000]}
+
+请定位并修正该问题（例如非法内置函数、禁用语法、SQL 校验或字段错误），重新输出完整可运行的新脚本 JSON。"""
     raw = llm_client.chat(
         system,
         user,
@@ -923,11 +977,132 @@ def _script_child_env(settings: Any) -> dict[str, str]:
     return env
 
 
+def _fallback_script_report(
+    task: dict[str, Any],
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    start: date,
+    end: date,
+) -> str:
+    """AI 不可用或分析失败时的兜底报告：只客观汇总脚本返回的数据。"""
+    name = str(task.get("name") or "定时任务")
+    head = f"# {name}（{start.isoformat()} 至 {end.isoformat()}）"
+    if not rows:
+        return f"{head}\n\n所选日期范围内无数据。"
+    cols = [str(c) for c in columns][:8] or list(rows[0].keys())[:8]
+    lines = [
+        head,
+        "",
+        f"脚本取数完成，共返回 {len(rows)} 行数据（AI 分析暂不可用，以下为原始数据摘要）。",
+        "",
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join(["---"] * len(cols)) + " |",
+    ]
+    for row in rows[:20]:
+        lines.append("| " + " | ".join(str(row.get(c, "")) for c in cols) + " |")
+    if len(rows) > 20:
+        lines += ["", f"（仅展示前 20 行，共 {len(rows)} 行）"]
+    return "\n".join(lines)
+
+
+def _analyze_script_output(
+    task: dict[str, Any],
+    script: dict[str, Any],
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    start: date,
+    end: date,
+    truncated: bool = False,
+    user_id: str = "",
+) -> str:
+    """脚本通道只负责取数；AI 只做分析判断，根据脚本返回的 rows 生成中文 Markdown 报告。"""
+    from app.core.llm import llm_client
+
+    name = str(task.get("name") or "定时任务")
+    date_text = f"{start.isoformat()} 至 {end.isoformat()}"
+    if not rows:
+        return (
+            f"# {name}（{date_text}）\n\n所选日期范围内无数据。\n\n"
+            "## 结论\n\n无数据，无法分析。\n\n"
+            "## 建议\n\n请确认数据是否已回传或投放计划是否暂停。"
+        )
+    if not llm_client.available:
+        return ""
+    owner = (user_id or "").strip()
+    if owner:
+        try:
+            from app.core import credits
+
+            credits.ensure_can_use(owner)
+        except Exception as exc:  # noqa: BLE001 - 分析不可用由调用方兜底
+            logger.warning("task %s script analysis skipped: %s", task.get("id", ""), exc)
+            return ""
+    cols = [str(c) for c in (columns or [])] or [str(key) for key in rows[0].keys()]
+    sample_json = json.dumps(rows[:200], ensure_ascii=False, default=str)[:12000]
+    system = (
+        "你是 Ad-agent 的投放数据分析师。脚本已经完成取数，你只负责基于脚本返回的数据"
+        "做分析判断并输出中文 Markdown 报告；不要写 SQL、不要生成或修改代码。"
+    )
+    user = f"""任务名称：{name}
+任务问题：{task.get("question", "")}
+统计日期：{date_text}
+返回行数：{len(rows)}{"（已截断，仅前 200 行参与分析）" if truncated else ""}
+字段：{", ".join(cols)}
+脚本返回数据（JSON）：
+{sample_json}
+
+请只基于以上数据做分析判断，输出中文 Markdown 报告，固定包含以下小节：
+## 结论
+## 关键指标
+## 异常或风险
+## 建议
+
+要求：
+1. 所有数字必须与给定数据一致，不得编造未提供的数据、同比或行业基准。
+2. 结论先行、建议具体可执行；数据正常时也要给出明确的投放判断。
+3. 没有发现异常时写“暂无明显异常”；数据为空时写“无数据”。
+4. 不要输出 SQL、Python 代码块或 JSON。"""
+    try:
+        report = str(
+            llm_client.chat(system, user, temperature=0.2, max_tokens=1800) or ""
+        ).strip()
+    except Exception as exc:  # noqa: BLE001 - AI 分析失败时回退到脚本自带报告/数据摘要
+        logger.warning("task %s script analysis failed: %s", task.get("id", ""), exc)
+        return ""
+    if report.startswith("```"):
+        report = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", report, flags=re.S).strip()
+    if owner and report:
+        try:
+            from app.core import credits
+
+            credits.bill_ai_usage(
+                owner,
+                getattr(llm_client, "last_usage", None),
+                model_info=getattr(llm_client, "last_call_model", None),
+                note="定时任务脚本结果分析",
+            )
+        except Exception as exc:  # noqa: BLE001 - 计费失败不打断任务产出
+            logger.warning(
+                "定时任务脚本分析计费失败 user=%s task=%s：%s",
+                owner,
+                task.get("id", ""),
+                exc,
+            )
+    return report[:12000]
+
+
 def _execute_script(
     task: dict[str, Any], script: dict[str, Any]
 ) -> tuple[str, list[str], list[dict[str, Any]], bool, date, date]:
-    """在独立受限进程里执行 Python 脚本；任何口径问题都抛错，由调用方决定回退。"""
-    code = str(script.get("code") or "").strip()
+    """在独立受限进程里执行 Python 脚本；任何口径问题都抛错，由调用方决定回退。
+
+    脚本通道以落盘的脚本文件 config/task_scripts/{task_id}.py 为准，文件缺失时才回退
+    任务配置里的 code。脚本只需返回 rows/columns（report 可选，兼容旧脚本）。
+    """
+    task_id = str(task.get("id") or "").strip()
+    code = _read_script_file(task_id).strip() if task_id else ""
+    if not code:
+        code = str(script.get("code") or "").strip()
     if not code:
         raise ValueError("脚本代码为空")
     _validate_python_code(code)
@@ -978,10 +1153,10 @@ def _execute_script(
     if not isinstance(result, dict):
         raise ValueError("脚本结果格式不合法")
     report = str(result.get("report") or "").strip()
-    if not report:
-        raise ValueError("脚本没有返回 report")
     columns = [str(item) for item in (result.get("columns") or []) if str(item).strip()]
     rows = [item for item in (result.get("rows") or []) if isinstance(item, dict)]
+    if not report and not rows and not columns:
+        raise ValueError("脚本没有返回 rows / columns")
     return (
         report[:20000],
         columns[:60],
@@ -1023,15 +1198,53 @@ def build_task_script(task_id: str, user_id: str = "") -> dict[str, Any]:
             str(task.get("question") or DEFAULT_QUESTION), user_id=owner
         )
 
-    script = _generate_python_script(task, source, user_id=owner)
-    # 先按当前周期实跑一次，确认脚本、SQL 和报告都能生成；失败则不落草稿
-    report, columns, rows, _truncated, start, end = _execute_script(task, script)
+    # 生成 → 实跑校验；校验失败把错误回传给模型纠错重试一次，尽量保证生成即通过
+    script: dict[str, Any] | None = None
+    report = ""
+    columns: list[str] = []
+    rows: list[dict[str, Any]] = []
+    truncated = False
+    start = end = _now().date()
+    previous_code = ""
+    previous_error = ""
+    last_exc: Exception | None = None
+    for attempt in range(1, 3):
+        try:
+            script = _generate_python_script(
+                task,
+                source,
+                user_id=owner,
+                previous_code=previous_code,
+                previous_error=previous_error,
+            )
+            _write_script_file(task_id, str(script["code"]))
+            report, columns, rows, truncated, start, end = _execute_script(task, script)
+            last_exc = None
+            break
+        except Exception as exc:  # noqa: BLE001 - 失败原因回传模型修正后重试
+            last_exc = exc
+            previous_code = str((script or {}).get("code") or previous_code)
+            previous_error = str(exc)[:600]
+            logger.warning(
+                "task %s script generation attempt %s failed: %s", task_id, attempt, exc
+            )
+    if last_exc is not None or script is None:
+        raise ValueError(f"脚本生成校验失败：{str(last_exc)[:300]}") from last_exc
+
+    # 实跑校验通过后：AI 只做一次样例分析（失败时回退脚本自带 report 或数据摘要）
+    sample_report = (
+        _analyze_script_output(
+            task, script, rows, columns, start, end, truncated, user_id=owner
+        )
+        or report
+        or _fallback_script_report(task, columns, rows, start, end)
+    )
     script.update(
         {
             "columns": columns or script.get("columns") or [],
             "validated_at": _now().isoformat(timespec="seconds"),
             "sample_rows": len(rows),
-            "sample_report": report[:1600],
+            "sample_report": sample_report[:1600],
             "date_start": start.isoformat(),
             "date_end": end.isoformat(),
         }
@@ -1072,6 +1285,8 @@ def set_task_mode(task_id: str, mode: str) -> dict[str, Any]:
         if task.get("script_status") != "ready":
             raise ValueError("脚本尚未通过校验，请重新生成")
         _validate_python_code(str(script.get("code") or ""))
+        # 切换后以落盘脚本文件为准执行，确保文件与校验通过的代码一致
+        _write_script_file(task_id, str(script.get("code") or ""))
     updated = _update_task(task_id, execution_mode=mode)
     if updated is None:
         raise ValueError("任务不存在")
@@ -1223,7 +1438,22 @@ def _execute_locked(
 
     if task.get("execution_mode") == "script" and script is not None:
         try:
-            report, columns, rows, _truncated, start, end = _execute_script(task, script)
+            # 脚本文件只负责取数输出 rows/columns；AI 只做分析判断生成报告
+            script_report, columns, rows, truncated, start, end = _execute_script(task, script)
+            report = (
+                _analyze_script_output(
+                    task,
+                    script,
+                    rows,
+                    columns,
+                    start,
+                    end,
+                    truncated,
+                    user_id=task_owner(task),
+                )
+                or script_report
+                or _fallback_script_report(task, columns, rows, start, end)
+            )
             latency_ms = int((time.perf_counter() - started) * 1000)
             updated = _update_task(
                 task_id,
@@ -1456,6 +1686,21 @@ async def _loop() -> None:
             await asyncio.to_thread(data_alerts.maybe_run_daily)
         except Exception:  # pragma: no cover - 告警失败不影响任务调度
             pass
+        try:
+            # 业务指标巡检：每天首轮按规则扫描 ad_stat，超标写通知并外发 webhook
+            await asyncio.to_thread(metric_alerts.maybe_run_daily)
+        except Exception:  # pragma: no cover - 巡检失败不影响任务调度
+            pass
+        try:
+            # 目标达成风险：周期尾声（月最后 3 天 / 周最后 2 天）仍未达成写通知，同一周期只提醒一次
+            await asyncio.to_thread(targets.maybe_run_daily)
+        except Exception:  # pragma: no cover - 目标提醒失败不影响任务调度
+            pass
+        try:
+            # 投放简报订阅：到点且当天未发送时生成日报/周报 → 管理员站内通知 + webhook 外发
+            await asyncio.to_thread(report_digest.maybe_run)
+        except Exception:  # pragma: no cover - 简报发送失败不影响任务调度
+            pass
         await asyncio.sleep(20)
 
 
@@ -1565,18 +1810,20 @@ def _release_instance_lock() -> None:
         handle.close()
 
 
-def start() -> None:
+def start() -> bool:
+    """启动调度循环；返回是否真正取得实例锁并开始调度（false 表示其他实例在跑）。"""
     global _LOOP_TASK
     if _LOOP_TASK is not None and not _LOOP_TASK.done():
-        return
+        return True
     if not _acquire_instance_lock():
-        return
+        return False
     _roll_forward()
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # pragma: no cover - 非事件循环环境
-        return
+        return False
     _LOOP_TASK = loop.create_task(_loop())
+    return True
 
 
 async def stop() -> None:

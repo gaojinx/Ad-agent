@@ -40,6 +40,22 @@ def test_align_keeps_range_when_data_is_fresh(monkeypatch):
     assert (start, end, note) == (date(2026, 12, 9), date(2026, 12, 15), "")
 
 
+def test_align_uses_explicit_imported_span(monkeypatch):
+    # 点名命中导入表时，滚动窗口应落到该导入表自己的日期范围，而不是 core ad_stat 的日期
+    monkeypatch.setattr(
+        coverage, "_query_span", lambda channel: (date(2026, 9, 14), date(2026, 12, 20))
+    )
+    start, end, note = coverage.align(
+        date(2026, 12, 15),
+        date(2026, 12, 21),
+        "查一下宝可梦最近7天消耗",
+        time_matched=True,
+        span=(date(2026, 12, 8), date(2026, 12, 10)),
+    )
+    assert (start, end) == (date(2026, 12, 8), date(2026, 12, 10))
+    assert "2026-12-10" in note and "3 天" in note
+
+
 def test_align_does_not_touch_explicit_date(monkeypatch):
     monkeypatch.setattr(
         coverage, "_query_span", lambda channel: (date(2026, 9, 14), date(2026, 12, 8))

@@ -124,6 +124,9 @@ def _trace_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     shapes: Counter[str] = Counter()
     intents: Counter[str] = Counter()
     node_times: dict[str, list[float]] = defaultdict(list)
+    vision_count = vision_fail = vision_reused = vision_triggered = 0
+    vision_ms: list[float] = []
+    vision_tokens: list[int] = []
     for record in records:
         try:
             latency = float(record.get("latency_ms") or 0)
@@ -158,6 +161,27 @@ def _trace_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
             if value >= 0:
                 node_times[node].append(value)
+            if node == "vision_recheck":
+                vision_count += 1
+                vision_ms.append(value)
+                if str(entry.get("status") or "") != "success":
+                    vision_fail += 1
+                try:
+                    vision_reused += int(entry.get("reused") or 0)
+                    vision_triggered += int(entry.get("triggered") or 0)
+                except (TypeError, ValueError):
+                    pass
+                tokens = entry.get("tokens")
+                if isinstance(tokens, dict):
+                    try:
+                        total = int(tokens.get("total_tokens") or 0)
+                        if total <= 0:
+                            total = int(tokens.get("prompt_tokens") or 0) + int(
+                                tokens.get("completion_tokens") or 0
+                            )
+                        vision_tokens.append(max(0, total))
+                    except (TypeError, ValueError):
+                        pass
     rate = lambda n: round(n / turns, 4) if turns else 0.0  # noqa: E731
     nodes = []
     for node, values in node_times.items():
@@ -185,6 +209,18 @@ def _trace_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "shapes": dict(shapes.most_common()),
         "intents": dict(intents.most_common()),
         "nodes": nodes[:14],
+        "vision_recheck": {
+            "count": vision_count,
+            "updated": max(0, vision_count - vision_fail),
+            "triggered": vision_triggered,
+            "reused": vision_reused,
+            "failure_count": vision_fail,
+            "failure_rate": round(vision_fail / vision_count, 4) if vision_count else 0.0,
+            "avg_ms": round(sum(vision_ms) / len(vision_ms), 1) if vision_ms else 0.0,
+            "avg_tokens": round(sum(vision_tokens) / len(vision_tokens), 1)
+            if vision_tokens
+            else 0.0,
+        },
     }
 
 
@@ -314,6 +350,7 @@ def quality_report(days: int = 7) -> dict[str, Any]:
             },
             "nodes": {
                 "understand": "理解问题",
+                "vision_recheck": "重新识别画面",
                 "route": "路由",
                 "recall": "记忆召回",
                 "gen_sql": "生成 SQL",

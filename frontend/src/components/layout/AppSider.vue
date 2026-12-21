@@ -55,6 +55,7 @@ const shareSessionId = ref('')
 const shareSessionTitle = ref('')
 
 function openSessionShare(conv: { id: string; title: string }): void {
+  confirmingDeleteId.value = ''
   shareSessionId.value = conv.id
   shareSessionTitle.value = conv.title || '未命名会话'
   shareDialogVisible.value = true
@@ -62,11 +63,61 @@ function openSessionShare(conv: { id: string; title: string }): void {
 /** 刚点开的会话：短暂上浮（阴影/轻微放大），配合排序位移动画 */
 const liftingId = ref('')
 let liftTimer: number | undefined
+const flipAnimations = new Map<string, Animation[]>()
+
+function cancelFlipAnimations(): void {
+  flipAnimations.forEach((animations) => animations.forEach((animation) => animation.cancel()))
+  flipAnimations.clear()
+}
+
+/** 与正文「模糊→清晰」入场动画（styles/index.css chat-content-reveal 0.58s）保持同一时长 */
+const LIFT_DURATION = 580
+
+/**
+ * 阻尼弹簧位移关键帧：从旧位置平滑加速越过目标（约 3–7px），再回落收敛到 0。
+ * 用多帧线性插值呈现真实弹簧曲线，避免单段缓出前段过快造成「傻快」。
+ */
+function buildSpringFrames(delta: number): Keyframe[] {
+  const distance = Math.abs(delta)
+  if (distance < 0.5) return []
+  const targetOvershoot = Math.min(6.5, Math.max(3.2, distance * 0.055))
+  const overshootRatio = Math.min(0.1, Math.max(0.028, targetOvershoot / distance))
+  const peakAt = 0.54
+  const omega = Math.PI / peakAt
+  const damping = -Math.log(overshootRatio) / peakAt
+  const raw = (u: number): number =>
+    Math.exp(-damping * u) * (Math.cos(omega * u) + (damping / omega) * Math.sin(omega * u))
+  const endResidual = raw(1)
+  const steps = 20
+  return Array.from({ length: steps + 1 }, (_, index) => {
+    const u = index / steps
+    const value = raw(u) - endResidual * u
+    return {
+      translate: `0 ${(delta * value).toFixed(2)}px`,
+      offset: u,
+      easing: 'linear',
+    }
+  })
+}
+
+/** 点击项果冻缩放：轻压 → Q 弹放大 → 小幅回落 → 轻回弹 → 落定 */
+function buildScaleFrames(): Keyframe[] {
+  return [
+    { scale: '0.982', offset: 0, easing: 'cubic-bezier(0.25, 0.46, 0.45, 0.94)' },
+    { scale: '1.032', offset: 0.44, easing: 'cubic-bezier(0.37, 0, 0.25, 1)' },
+    { scale: '1.012', offset: 0.68, easing: 'cubic-bezier(0.35, 0, 0.25, 1)' },
+    { scale: '1.017', offset: 0.84, easing: 'cubic-bezier(0.3, 0.1, 0.25, 1)' },
+    { scale: '1', offset: 1 },
+  ]
+}
 
 onBeforeUnmount(() => {
   if (liftTimer) window.clearTimeout(liftTimer)
   if (searchTimer) window.clearTimeout(searchTimer)
+  cancelFlipAnimations()
   window.removeEventListener('knowledge-pending-changed', refreshPendingKnowledge)
+  window.removeEventListener('click', onWindowClick)
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 const trashCount = computed(
   () => chatStore.trashCount + tasksStore.trashCount + skillsStore.trashCount,
@@ -83,6 +134,8 @@ function refreshPendingKnowledge(): void {
 }
 
 onMounted(() => {
+  window.addEventListener('click', onWindowClick)
+  window.addEventListener('keydown', onGlobalKeydown)
   // 未登录时不发任何业务请求，避免登录页被 401 通知刷屏
   if (!authStore.loggedIn) return
   // 回收站页面仅管理员可见，普通用户不必请求回收站数据
@@ -112,6 +165,11 @@ watch(keyword, (value) => {
   if (value && !searchFocused.value) keyword.value = ''
 })
 const selected = ref<string[]>([])
+/** 行内重命名：当前正在编辑的对话 id 与草稿标题 */
+const editingId = ref('')
+const editingTitle = ref('')
+/** 行内删除确认：当前展示二级确认操作的对话 id */
+const confirmingDeleteId = ref('')
 
 /* ---------- 历史消息全文搜索（后端 chat_turn LIKE，覆盖未加载到本地的早期会话） ---------- */
 const messageHits = ref<SessionSearchItem[]>([])
@@ -186,6 +244,8 @@ function relativeTime(ts?: number): string {
 function toggleManage(): void {
   managing.value = !managing.value
   selected.value = []
+  editingId.value = ''
+  confirmingDeleteId.value = ''
 }
 
 function toggleSelect(id: string): void {
@@ -205,40 +265,99 @@ function toggleAll(): void {
   ]
 }
 
+/** 点击后会话会按最近打开时间上移到列表靠前位置：若它在滚动容器可视区外，自动滚动使其重新可见 */
+function revealInConversationList(el: HTMLElement): void {
+  const list = el.closest<HTMLElement>('.sider-conv-list')
+  if (!list) return
+  const listRect = list.getBoundingClientRect()
+  const itemRect = el.getBoundingClientRect()
+  const padding = 6
+  if (itemRect.top < listRect.top + padding) {
+    list.scrollTop -= listRect.top + padding - itemRect.top
+  } else if (itemRect.bottom > listRect.bottom - padding) {
+    list.scrollTop += itemRect.bottom - (listRect.bottom - padding)
+  }
+}
+
 async function openConversation(id: string, title?: string): Promise<void> {
+  confirmingDeleteId.value = ''
   const beforeTop = new Map<string, number>()
   document.querySelectorAll<HTMLElement>('.sider-conv-item').forEach((el) => {
     if (el.dataset.convId) beforeTop.set(el.dataset.convId, el.getBoundingClientRect().top)
   })
+  // 连续点击时先取消上一轮 FLIP：旧动画已经让元素停在半路，取消后新动画从当前视觉位置接续，
+  // 避免多段 WAAPI 叠加、delta 按中间态计算导致的跳动和顿挫。
+  cancelFlipAnimations()
   // 不阻塞侧栏动效：消息在后台加载，activeId 已同步切换
   void chatStore.openConversation(id, title)
   liftingId.value = id
   if (liftTimer) window.clearTimeout(liftTimer)
   liftTimer = window.setTimeout(() => {
     liftingId.value = ''
-  }, 500)
+    liftTimer = undefined
+  }, LIFT_DURATION)
   if (route.path !== '/chat') void router.push('/chat')
   closeDrawerIfMobile()
 
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  // FLIP：点击项快速上浮（先快后慢），其余被挤开的会话同步下滑
+  // FLIP：全列与正文模糊渐变动画同节奏（580ms）；点击项走阻尼弹簧，其余让位项平滑缓入缓出
   void nextTick(() => {
-    document.querySelectorAll<HTMLElement>('.sider-conv-item').forEach((el) => {
+    const list = document.querySelector<HTMLElement>('.sider-conv-list')
+    const items = Array.from(document.querySelectorAll<HTMLElement>('.sider-conv-item'))
+    const clickedItem = items.find((el) => el.dataset.convId === id)
+    // 先让重排后的点击项回到侧栏可视区，再基于新滚动位置计算 FLIP，避免它飞进被裁掉的区域
+    if (clickedItem) revealInConversationList(clickedItem)
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !list) return
+    const listRect = list.getBoundingClientRect()
+    const nearMargin = 80
+    items.forEach((el) => {
       const convId = el.dataset.convId
       if (!convId) return
       const oldTop = beforeTop.get(convId)
       if (oldTop === undefined) return
-      const delta = oldTop - el.getBoundingClientRect().top
-      if (Math.abs(delta) < 1) return
+      const rect = el.getBoundingClientRect()
       const isSource = convId === id
-      el.animate(
-        [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
-        {
-          duration: isSource ? 440 : 320,
-          easing: isSource ? 'cubic-bezier(0.16, 1, 0.3, 1)' : 'cubic-bezier(0.22, 1, 0.36, 1)',
-          fill: 'none',
-        },
-      )
+      // 只动画当前或重排前在可视区附近的条目，长列表滚动重排时避免上百个离屏元素同时跑 WAAPI
+      const wasNear =
+        oldTop + rect.height >= listRect.top - nearMargin && oldTop <= listRect.bottom + nearMargin
+      const isNear =
+        rect.bottom >= listRect.top - nearMargin && rect.top <= listRect.bottom + nearMargin
+      if (!isSource && !wasNear && !isNear) return
+      const delta = oldTop - rect.top
+      if (Math.abs(delta) < 0.5 && !isSource) return
+      const animations: Animation[] = []
+      if (isSource) {
+        const springFrames = buildSpringFrames(delta)
+        if (springFrames.length) {
+          animations.push(
+            el.animate(springFrames, { duration: LIFT_DURATION, fill: 'none' }),
+          )
+        }
+        // 即使点击项没有换位，也重播一次果冻缩放，保证每次点击都有 Q 弹反馈
+        animations.push(
+          el.animate(buildScaleFrames(), { duration: LIFT_DURATION, fill: 'none' }),
+        )
+      } else {
+        animations.push(
+          el.animate(
+            [{ translate: `0 ${delta}px` }, { translate: '0 0' }],
+            {
+              duration: LIFT_DURATION,
+              easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+              fill: 'none',
+            },
+          ),
+        )
+      }
+      flipAnimations.set(convId, animations)
+      const cleanup = (): void => {
+        const active = flipAnimations.get(convId)
+        if (active !== animations || animations.some((item) => item.playState === 'running')) return
+        flipAnimations.delete(convId)
+      }
+      animations.forEach((animation) => {
+        animation.addEventListener('finish', cleanup)
+        animation.addEventListener('cancel', cleanup)
+      })
     })
   })
 }
@@ -279,38 +398,74 @@ function prefetchView(path: string): void {
   void PREFETCH_VIEWS[path]?.()
 }
 
-async function renameOne(id: string): Promise<void> {
-  const conv = chatStore.conversations.find((item) => item.id === id)
-  if (!conv) return
-  try {
-    const { value } = await ElMessageBox.prompt('修改对话名称', '重命名对话', {
-      confirmButtonText: '保存',
-      cancelButtonText: '取消',
-      inputValue: conv.title,
-      inputValidator: (input: string) => Boolean(input.trim()) || '名称不能为空',
-    })
-    if (chatStore.renameConversation(id, value)) ElMessage.success('已重命名')
-  } catch {
-    /* 用户取消 */
-  }
+/** 点击重命名：当前行就地变成可编辑输入框，自动聚焦并全选标题 */
+function startRename(conv: { id: string; title: string }): void {
+  confirmingDeleteId.value = ''
+  editingId.value = conv.id
+  editingTitle.value = conv.title
+  void nextTick(() => {
+    const input = document.querySelector<HTMLInputElement>('.sider-conv-rename-input')
+    input?.focus()
+    input?.select()
+  })
 }
 
-async function deleteOne(id: string): Promise<void> {
+/** 行内重命名保存：回车或失焦提交；空名称不保存并提示；Esc 取消 */
+function commitRename(id: string): void {
+  if (editingId.value !== id) return
+  const conv = chatStore.conversations.find((item) => item.id === id)
+  const next = editingTitle.value.trim().replace(/\s+/g, ' ')
+  editingId.value = ''
+  if (!conv) return
+  if (!next) {
+    if (editingTitle.value.trim() !== conv.title) {
+      ElMessage.warning('名称不能为空')
+    }
+    return
+  }
+  if (next === conv.title) return
+  if (chatStore.renameConversation(id, next)) ElMessage.success('已重命名')
+}
+
+function cancelRename(): void {
+  editingId.value = ''
+}
+
+/** 点击删除：不弹窗，直接在当前对话栏显示「确认 / 取消」二级操作 */
+function askDelete(id: string): void {
   if (chatStore.conversationHasPending(id)) {
     ElMessage.warning('该对话正在生成回答，请稍后再删除')
     return
   }
-  const conv = chatStore.conversations.find((item) => item.id === id)
-  try {
-    await ElMessageBox.confirm(
-      `删除对话「${conv?.title ?? ''}」？将移入回收站保留 30 天，期间可恢复。`,
-      '删除对话',
-      { type: 'warning', confirmButtonText: '移入回收站', cancelButtonText: '取消' },
-    )
-  } catch {
+  editingId.value = ''
+  confirmingDeleteId.value = id
+}
+
+function cancelDelete(): void {
+  confirmingDeleteId.value = ''
+}
+
+function confirmDelete(id: string): void {
+  confirmingDeleteId.value = ''
+  if (chatStore.conversationHasPending(id)) {
+    ElMessage.warning('该对话正在生成回答，请稍后再删除')
     return
   }
   if (chatStore.deleteConversation(id)) ElMessage.success('已移入回收站')
+}
+
+function togglePin(id: string): void {
+  confirmingDeleteId.value = ''
+  chatStore.togglePinned(id)
+}
+
+/** 点击行外区域或按 Esc：收起行内删除确认 */
+function onWindowClick(): void {
+  if (confirmingDeleteId.value) confirmingDeleteId.value = ''
+}
+
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && confirmingDeleteId.value) confirmingDeleteId.value = ''
 }
 
 async function deleteSelected(): Promise<void> {
@@ -471,7 +626,13 @@ async function deleteSelected(): Promise<void> {
           :key="conv.id"
           :data-conv-id="conv.id"
           class="sider-conv-item"
-          :class="{ active: conv.id === chatStore.activeConversationId, managing, lifting: conv.id === liftingId }"
+          :class="{
+            active: conv.id === chatStore.activeConversationId,
+            managing,
+            lifting: conv.id === liftingId,
+            editing: editingId === conv.id,
+            confirming: confirmingDeleteId === conv.id,
+          }"
         >
           <el-checkbox
             v-if="managing"
@@ -480,7 +641,26 @@ async function deleteSelected(): Promise<void> {
             @click.stop
             @change="toggleSelect(conv.id)"
           />
+          <div
+            v-if="editingId === conv.id"
+            class="sider-conv-main editing"
+            @click.stop
+          >
+            <input
+              v-model="editingTitle"
+              class="sider-conv-rename-input"
+              type="text"
+              maxlength="100"
+              aria-label="修改对话名称"
+              @click.stop
+              @keydown.enter.prevent="commitRename(conv.id)"
+              @keydown.esc.prevent.stop="cancelRename"
+              @blur="commitRename(conv.id)"
+            />
+            <span class="sider-conv-time">{{ relativeTime(conv.updatedAt) }}</span>
+          </div>
           <button
+            v-else
             type="button"
             class="sider-conv-main"
             @click="managing ? toggleSelect(conv.id) : openConversation(conv.id, conv.title)"
@@ -496,7 +676,10 @@ async function deleteSelected(): Promise<void> {
             </span>
             <span class="sider-conv-time">{{ relativeTime(conv.updatedAt) }}</span>
           </button>
-          <div v-if="!managing" class="sider-conv-actions">
+          <div
+            v-if="!managing && editingId !== conv.id && confirmingDeleteId !== conv.id"
+            class="sider-conv-actions"
+          >
             <el-button
               text
               size="small"
@@ -512,7 +695,7 @@ async function deleteSelected(): Promise<void> {
               class="sider-conv-pin"
               :class="{ pinned: conv.pinned }"
               :title="conv.pinned ? '取消置顶' : '置顶'"
-              @click.stop="chatStore.togglePinned(conv.id)"
+              @click.stop="togglePin(conv.id)"
             >
               <el-icon :size="13"><Star /></el-icon>
             </el-button>
@@ -521,7 +704,7 @@ async function deleteSelected(): Promise<void> {
               size="small"
               class="sider-conv-rename"
               title="重命名"
-              @click.stop="renameOne(conv.id)"
+              @click.stop="startRename(conv)"
             >
               <el-icon :size="13"><EditPen /></el-icon>
             </el-button>
@@ -530,11 +713,38 @@ async function deleteSelected(): Promise<void> {
               size="small"
               class="sider-conv-delete"
               title="删除对话"
-              @click.stop="deleteOne(conv.id)"
+              @click.stop="askDelete(conv.id)"
             >
               <el-icon :size="13"><Delete /></el-icon>
             </el-button>
           </div>
+          <Transition name="sider-confirm">
+            <div
+              v-if="!managing && confirmingDeleteId === conv.id"
+              class="sider-conv-confirm"
+              role="group"
+              aria-label="确认删除对话"
+              @click.stop
+            >
+              <span class="sider-conv-confirm-text">移入回收站？</span>
+              <button
+                type="button"
+                class="sider-conv-confirm-btn danger"
+                title="确认移入回收站，30 天内可恢复"
+                @click.stop="confirmDelete(conv.id)"
+              >
+                确认
+              </button>
+              <button
+                type="button"
+                class="sider-conv-confirm-btn"
+                title="取消删除"
+                @click.stop="cancelDelete"
+              >
+                取消
+              </button>
+            </div>
+          </Transition>
         </li>
       </ul>
       <p v-else class="sider-conv-empty">

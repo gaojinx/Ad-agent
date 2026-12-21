@@ -1,15 +1,22 @@
-"""附件解析：文本、表格、PDF、Word 与图片。
+"""附件解析：文本、表格、PDF、Word、图片与短视频。
 
-图片通过 OpenAI 兼容的视觉模型解析；解析结果（不含原始文件字节）内存缓存
-+ 落盘到 config/attachments/，进程重启后按 file_id 仍可读取，TTL 到期清理。
+图片与短视频通过 OpenAI 兼容的视觉模型解析；解析结果与视觉缓存落盘到
+config/attachments/，进程重启后按 file_id 仍可读取，TTL 到期自动清理。
+原始视频文件不会落盘；为支持多轮追问按新问题重新识别，图片会压缩为长边不超过
+2048px 的 JPEG 旁路缓存，视频关键帧会压缩为 gzip JSON 旁路缓存，随附件保存并受
+同一 TTL、数量上限与总容量 LRU 上限约束。首次完整识别保留在 visual_base_text，
+后续追问的补充观察按问题去重追加到 visual_notes（最多保留 4 条）。
 """
 
 from __future__ import annotations
 
 import base64
+import contextvars
 import gzip
+import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -18,6 +25,7 @@ import time
 import uuid
 import zipfile
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,11 +33,24 @@ from typing import Any
 import pandas as pd
 from docx import Document
 from openai import OpenAI
+from PIL import Image
 from pypdf import PdfReader
 
 from app.config import BASE_DIR, active_context_window, get_settings, vision_model_profile
 from app.core import llm_budget
 from app.core.llm_budget import TurnBudgetExceeded
+from app.core.video_reader import (
+    MAX_VIDEO_FILE_BYTES,
+    VIDEO_EXTENSIONS,
+    VideoError,
+    analyze_video,
+    format_duration,
+    select_frames_for_question,
+    summarize_video_frames,
+)
+from app.core.vision_prompt import build_vision_focus
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_CHARS = 20000
@@ -52,6 +73,14 @@ EXPANDED_ATTACHMENT_TOKENS_CAP = 60000
 ATTACHMENT_TTL_SEC = max(int(os.getenv("ATTACHMENT_TTL_SEC", str(7 * 24 * 3600))), 0)
 # 解析后的 JSON 很小（单份最多约 24KB），容量上限比 TTL 更早触发会误删旧附件。
 MAX_ATTACHMENTS = max(int(os.getenv("ATTACHMENT_MAX_FILES", "500")), 1)
+# 附件目录总容量上限（含表格旁路、图片/视频视觉缓存）；超出按最近使用时间 LRU 淘汰。
+MAX_STORE_BYTES = max(int(os.getenv("ATTACHMENT_MAX_BYTES", str(512 * 1024 * 1024))), 1)
+# 图片视觉缓存长边上限（压缩为 JPEG，减少磁盘与重识别 token 开销）。
+MAX_VISUAL_IMAGE_SIDE = 2048
+# 每个附件最多保留几条「按追问补充识别」笔记（首次完整识别另存，不覆盖）。
+MAX_VISUAL_NOTES = 4
+MAX_VISUAL_NOTE_CHARS = 1600
+VISUAL_RECHECK_WORKERS = 3
 
 TABLE_EXTENSIONS = {".csv", ".tsv", ".xlsx", ".xls"}
 TEXT_EXTENSIONS = {".txt", ".md", ".json", ".log"}
@@ -68,6 +97,13 @@ class AttachmentError(ValueError):
     pass
 
 
+_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def _valid_file_id(file_id: str) -> bool:
+    return bool(_FILE_ID_RE.fullmatch(str(file_id or "")))
+
+
 def _store_path(file_id: str) -> Path:
     return STORE_DIR / f"{file_id}.json"
 
@@ -78,6 +114,23 @@ def _record_age_sec(record: dict[str, Any], now: float) -> float:
         return max(now - created.timestamp(), 0.0)
     except ValueError:
         return float("inf")
+
+
+def _last_used_ts(record: dict[str, Any]) -> float:
+    """LRU 排序用的最近使用时间：优先访问时间，其次重识别/创建时间。"""
+    for key in ("last_accessed_at", "vision_updated_at", "created_at"):
+        raw = str(record.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _touch_record(record: dict[str, Any]) -> None:
+    record["last_accessed_at"] = datetime.now().isoformat(timespec="seconds")
 
 
 def _expired(age_sec: float) -> bool:
@@ -108,6 +161,105 @@ def _table_sidecar_path(file_id: str) -> Path:
     return STORE_DIR / f"{file_id}.table.gz"
 
 
+def _visual_image_path(file_id: str) -> Path:
+    """图片视觉缓存：仅用于多轮追问时按新问题重新识别，随附件 TTL 清理。"""
+    return STORE_DIR / f"{file_id}.img"
+
+
+def _visual_frames_path(file_id: str) -> Path:
+    """视频关键帧视觉缓存（gzip JSON）：原始视频不落盘，只保留压缩关键帧。"""
+    return STORE_DIR / f"{file_id}.frames.gz"
+
+
+def _write_visual_image(file_id: str, content: bytes) -> bool:
+    try:
+        STORE_DIR.mkdir(parents=True, exist_ok=True)
+        target = _visual_image_path(file_id)
+        tmp_path = target.with_suffix(".tmp")
+        tmp_path.write_bytes(content)
+        tmp_path.replace(target)
+        return True
+    except OSError:
+        return False
+
+
+def _compress_visual_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
+    """把缓存原图规范成 JPEG 并限制长边，减少磁盘占用与后续重识别 token。"""
+    fallback_mime = mime_type or "image/png"
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.seek(0)
+            if image.mode in ("RGBA", "LA", "P"):
+                rgba = image.convert("RGBA")
+                canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+                canvas.paste(rgba, mask=rgba.split()[-1])
+                normalized = canvas
+            else:
+                normalized = image.convert("RGB")
+            width, height = normalized.size
+            longest = max(width, height)
+            if longest > MAX_VISUAL_IMAGE_SIDE:
+                scale = MAX_VISUAL_IMAGE_SIDE / float(longest)
+                normalized = normalized.resize(
+                    (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+            buffer = io.BytesIO()
+            normalized.save(buffer, format="JPEG", quality=85, optimize=True)
+            compressed = buffer.getvalue()
+            return (compressed, "image/jpeg") if compressed else (content, fallback_mime)
+    except Exception as exc:  # noqa: BLE001 - 异常图片保留原图，交给视觉模型处理
+        logger.warning("图片视觉缓存压缩失败，保留原图：%s", exc)
+        return content, fallback_mime
+
+
+def _read_visual_image(file_id: str) -> bytes | None:
+    try:
+        return _visual_image_path(file_id).read_bytes()
+    except OSError:
+        return None
+
+
+def _write_visual_frames(file_id: str, frames: list[tuple[float, bytes]]) -> bool:
+    if not frames:
+        return False
+    try:
+        STORE_DIR.mkdir(parents=True, exist_ok=True)
+        target = _visual_frames_path(file_id)
+        tmp_path = target.with_suffix(".tmp")
+        payload = {
+            "frames": [
+                {"t": round(float(ts), 3), "b64": base64.b64encode(jpeg).decode("ascii")}
+                for ts, jpeg in frames
+            ]
+        }
+        with gzip.open(tmp_path, "wt", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        tmp_path.replace(target)
+        return True
+    except OSError:
+        return False
+
+
+def _read_visual_frames(file_id: str) -> list[tuple[float, bytes]] | None:
+    try:
+        with gzip.open(_visual_frames_path(file_id), "rt", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        frames: list[tuple[float, bytes]] = []
+        for item in payload.get("frames") or []:
+            raw = base64.b64decode(str(item.get("b64") or ""), validate=False)
+            if raw:
+                frames.append((float(item.get("t") or 0.0), raw))
+        return frames or None
+    except (OSError, EOFError, ValueError, json.JSONDecodeError, TypeError):
+        return None
+
+
+def _question_hash(question: str) -> str:
+    normalized = " ".join(str(question or "").split()).lower()[:800]
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+
+
 def _write_table_sidecar(file_id: str, csv_text: str) -> None:
     try:
         STORE_DIR.mkdir(parents=True, exist_ok=True)
@@ -131,13 +283,30 @@ def _read_table_sidecar(file_id: str) -> str | None:
 def _remove_attachment_files(file_id: str) -> None:
     _store_path(file_id).unlink(missing_ok=True)
     _table_sidecar_path(file_id).unlink(missing_ok=True)
+    _visual_image_path(file_id).unlink(missing_ok=True)
+    _visual_frames_path(file_id).unlink(missing_ok=True)
+
+
+def _attachment_bytes(file_id: str) -> int:
+    total = 0
+    for path in (
+        _store_path(file_id),
+        _table_sidecar_path(file_id),
+        _visual_image_path(file_id),
+        _visual_frames_path(file_id),
+    ):
+        try:
+            total += path.stat().st_size
+        except OSError:
+            continue
+    return total
 
 
 def _purge_store_locked(now: float) -> None:
-    """清掉过期与超额的落盘附件；目录不可访问时静默跳过。"""
+    """清掉过期、超额或超过总容量的落盘附件；目录不可访问时静默跳过。"""
     if not STORE_DIR.exists():
         return
-    kept: list[tuple[float, Path]] = []
+    kept: list[tuple[float, str, Path]] = []
     live_ids: set[str] = set()
     for path in STORE_DIR.glob("*.json"):
         try:
@@ -149,13 +318,33 @@ def _purge_store_locked(now: float) -> None:
             path.unlink(missing_ok=True)
             continue
         live_ids.add(path.stem)
-        kept.append((now - _record_age_sec(record, now), path))
-    for _, path in sorted(kept, reverse=True)[MAX_ATTACHMENTS:]:
-        live_ids.discard(path.stem)
+        cached = _cache.get(path.stem)
+        lru_record = cached[1] if cached else record
+        kept.append((_last_used_ts(lru_record), path.stem, path))
+    # 最近使用的排在前面，超过数量上限时淘汰最久未使用的
+    kept.sort(key=lambda item: item[0], reverse=True)
+    for _, file_id, path in kept[MAX_ATTACHMENTS:]:
+        live_ids.discard(file_id)
+        _cache.pop(file_id, None)
+        path.unlink(missing_ok=True)
+    kept = kept[:MAX_ATTACHMENTS]
+    # 总容量上限：按 LRU 淘汰最久未使用的附件（至少保留最新 1 份）
+    total_bytes = sum(_attachment_bytes(file_id) for _, file_id, _ in kept)
+    while total_bytes > MAX_STORE_BYTES and len(kept) > 1:
+        _, file_id, path = kept.pop()
+        total_bytes -= _attachment_bytes(file_id)
+        live_ids.discard(file_id)
+        _cache.pop(file_id, None)
         path.unlink(missing_ok=True)
     # 清理没有对应 json 的孤儿旁路文件（过期/超额记录被删后的残留）
     for sidecar in STORE_DIR.glob("*.table.gz"):
         if sidecar.name.removesuffix(".table.gz") not in live_ids:
+            sidecar.unlink(missing_ok=True)
+    for sidecar in STORE_DIR.glob("*.img"):
+        if sidecar.name.removesuffix(".img") not in live_ids:
+            sidecar.unlink(missing_ok=True)
+    for sidecar in STORE_DIR.glob("*.frames.gz"):
+        if sidecar.name.removesuffix(".frames.gz") not in live_ids:
             sidecar.unlink(missing_ok=True)
 
 
@@ -194,14 +383,20 @@ def _cleanup(now: float) -> None:
 
 
 def put_attachment(record: dict[str, Any]) -> None:
+    _touch_record(record)
     with _lock:
         now = time.time()
         _cache[record["file_id"]] = (now, record)
+        _cache.move_to_end(record["file_id"])
         _cleanup(now)
     _write_store(record)
 
 
 def get_attachment(file_id: str) -> dict[str, Any] | None:
+    clean_id = str(file_id or "").strip()
+    if not _valid_file_id(clean_id):
+        return None
+    file_id = clean_id
     with _lock:
         item = _cache.get(file_id)
         if item:
@@ -210,6 +405,8 @@ def get_attachment(file_id: str) -> dict[str, Any] | None:
                 _cache.pop(file_id, None)
                 _remove_attachment_files(file_id)
                 return None
+            _touch_record(record)
+            _cache.move_to_end(file_id)
             return record
     # 内存未命中（如进程重启）：从落盘记录恢复，同样受 TTL 约束
     record = _read_store(file_id)
@@ -218,8 +415,10 @@ def get_attachment(file_id: str) -> dict[str, Any] | None:
     if _expired(_record_age_sec(record, time.time())):
         _remove_attachment_files(file_id)
         return None
+    _touch_record(record)
     with _lock:
         _cache[file_id] = (time.time(), record)
+        _cache.move_to_end(file_id)
         _cleanup(time.time())
     return record
 
@@ -227,10 +426,9 @@ def get_attachment(file_id: str) -> dict[str, Any] | None:
 def clear() -> None:
     with _lock:
         _cache.clear()
-    for path in STORE_DIR.glob("*.json"):
-        path.unlink(missing_ok=True)
-    for path in STORE_DIR.glob("*.table.gz"):
-        path.unlink(missing_ok=True)
+    for pattern in ("*.json", "*.table.gz", "*.img", "*.frames.gz"):
+        for path in STORE_DIR.glob(pattern):
+            path.unlink(missing_ok=True)
 
 
 def _truncate(text: str, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:
@@ -381,7 +579,11 @@ def _vision_usage_dict(usage: Any) -> dict[str, int]:
 
 
 def _vision_extract(
-    content: bytes, mime_type: str, usage_sink: dict[str, Any] | None = None
+    content: bytes,
+    mime_type: str,
+    usage_sink: dict[str, Any] | None = None,
+    question: str = "",
+    conversation_context: str = "",
 ) -> str:
     settings = get_settings()
     profile = vision_model_profile(settings)
@@ -408,8 +610,10 @@ def _vision_extract(
     )
     mime = mime_type or "image/png"
     data_url = f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+    focus = build_vision_focus(question, conversation_context)
     prompt_text = (
-        "请提取图片中的文字和关键数据，保留表格结构，用 Markdown 输出。"
+        (f"{focus}\n\n" if focus else "")
+        + "请提取图片中的文字和关键数据，保留表格结构，用 Markdown 输出。"
         "只输出图片中真实存在的信息，不要编造。"
     )
     # 预算估算不要把 base64 算进 prompt 文本 token，用「指令文本 + 图片固定预估」代替
@@ -441,8 +645,16 @@ def _vision_extract(
         }
         if thinking_off:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-        response = client.chat.completions.create(**kwargs)
-        text = (response.choices[0].message.content or "").strip()
+        try:
+            response = client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - 上游异常统一转为可展示中文提示，避免透出内部信息
+            raise AttachmentError(
+                "视觉模型调用失败，请检查模型配置、额度或稍后重试"
+            ) from exc
+        try:
+            text = (response.choices[0].message.content or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 部分网关返回空 choices
+            raise AttachmentError("视觉模型返回格式异常，请稍后重试") from exc
         usage = _vision_usage_dict(getattr(response, "usage", None))
         if usage["total_tokens"] <= 0:
             # 网关未返回 usage：按指令 + 图片固定预估 + 实际输出估算，避免整次解析零扣费
@@ -482,14 +694,31 @@ def _parse_image(
     mime_type: str,
     filename: str = "",
     usage_sink: dict[str, Any] | None = None,
+    question: str = "",
+    conversation_context: str = "",
 ) -> dict[str, Any]:
     mime = mime_type if mime_type.startswith("image/") else ""
     if not mime:
         mime = mimetypes.guess_type(filename)[0] or "image/png"
     if usage_sink is None:
-        text, truncated = _truncate(_vision_extract(content, mime))
+        text, truncated = _truncate(
+            _vision_extract(
+                content,
+                mime,
+                question=question,
+                conversation_context=conversation_context,
+            )
+        )
     else:
-        text, truncated = _truncate(_vision_extract(content, mime, usage_sink))
+        text, truncated = _truncate(
+            _vision_extract(
+                content,
+                mime,
+                usage_sink,
+                question=question,
+                conversation_context=conversation_context,
+            )
+        )
     return {
         "kind": "image",
         "columns": [],
@@ -497,6 +726,8 @@ def _parse_image(
         "row_count": 0,
         "text": text,
         "truncated": truncated,
+        "_visual_image": content,
+        "_visual_mime": mime,
     }
 
 
@@ -536,24 +767,139 @@ def promote_to_table(file_id: str, owner_id: str = "") -> dict[str, Any]:
     }
 
 
+def _register_parsed(
+    filename: str,
+    size: int,
+    owner_id: str,
+    parsed: dict[str, Any],
+    vision_question: str = "",
+) -> dict[str, Any]:
+    record = {
+        "file_id": f"f_{uuid.uuid4().hex[:12]}",
+        "filename": filename or "unnamed",
+        "size": size,
+        "owner_id": str(owner_id or ""),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        **parsed,
+    }
+    table_csv = record.pop("_table_csv", None)
+    if table_csv is not None:
+        record["table_sidecar"] = True
+    visual_image = record.pop("_visual_image", None)
+    visual_mime = str(record.pop("_visual_mime", "") or "")
+    visual_frames = record.pop("_visual_frames", None)
+    # 先登记记录再写旁路文件：put_attachment 内部会清理无主旁路文件，顺序反了会把刚落盘的表格删掉
+    put_attachment(record)
+    file_id = record["file_id"]
+    if table_csv is not None:
+        # 全量表格另存 gzip 旁路文件：正文只带前 1000 行，用户要求时再按需读取更多/全部行
+        _write_table_sidecar(file_id, table_csv)
+    visual_cached = False
+    if isinstance(visual_image, bytes) and visual_image:
+        cached_image, cached_mime = _compress_visual_image(visual_image, visual_mime or "image/png")
+        visual_cached = _write_visual_image(file_id, cached_image)
+        if visual_cached:
+            record["visual_cache"] = "image"
+            if cached_mime:
+                record["mime_type"] = cached_mime
+            if visual_mime:
+                record["original_mime_type"] = visual_mime
+    elif visual_frames:
+        visual_cached = _write_visual_frames(file_id, visual_frames)
+        if visual_cached:
+            record["visual_cache"] = "frames"
+    if visual_cached:
+        record["visual_base_text"] = str(record.get("text") or "")
+        record["visual_notes"] = []
+        record["vision_question_hash"] = _question_hash(vision_question)
+        record["vision_rounds"] = 1
+        put_attachment(record)
+    return record
+
+
+def parse_video_file(
+    filename: str,
+    path: Path,
+    size: int,
+    owner_id: str = "",
+    usage_sink: dict[str, Any] | None = None,
+    question: str = "",
+    conversation_context: str = "",
+) -> dict[str, Any]:
+    """解析已落临时文件的本地短视频，校验时长后登记附件（不保留原视频）。"""
+    if size <= 0:
+        raise AttachmentError("文件内容为空")
+    if size > MAX_VIDEO_FILE_BYTES:
+        raise AttachmentError(f"视频超过 {MAX_VIDEO_FILE_BYTES // (1024 * 1024)}MB 限制")
+    frames: list[tuple[float, bytes]] = []
+    try:
+        parsed = analyze_video(
+            filename,
+            path,
+            usage_sink=usage_sink,
+            question=question,
+            conversation_context=conversation_context,
+            frames_out=frames,
+        )
+    except VideoError as exc:
+        raise AttachmentError(str(exc)) from exc
+    except TurnBudgetExceeded:
+        raise
+    except Exception as exc:
+        raise AttachmentError(f"视频解析失败：{exc}") from exc
+    if frames:
+        parsed["_visual_frames"] = frames
+    return _register_parsed(
+        filename, size, owner_id, parsed, vision_question=question
+    )
+
+
 def parse_upload(
     filename: str,
     content: bytes,
     mime_type: str = "",
     owner_id: str = "",
     usage_sink: dict[str, Any] | None = None,
+    question: str = "",
+    conversation_context: str = "",
 ) -> dict[str, Any]:
     """解析上传文件并登记附件；owner_id 为上传者（登录用户 ID），用于后续访问校验。
 
-    usage_sink 不为空时，图片视觉解析会把累计 usage（prompt/completion/total、model、weight）
+    usage_sink 不为空时，图片/视频视觉解析会把累计 usage（prompt/completion/total、model、weight）
     写入该字典，供调用方按实际用量结算积分。
     """
     if not content:
         raise AttachmentError("文件内容为空")
+    suffix = Path(filename or "").suffix.lower()
+    if suffix in VIDEO_EXTENSIONS:
+        if len(content) > MAX_VIDEO_FILE_BYTES:
+            raise AttachmentError(
+                f"视频超过 {MAX_VIDEO_FILE_BYTES // (1024 * 1024)}MB 限制"
+            )
+        import tempfile
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="adagent_video_", suffix=suffix, delete=False
+            ) as handle:
+                handle.write(content)
+                tmp_path = Path(handle.name)
+            return parse_video_file(
+                filename,
+                tmp_path,
+                len(content),
+                owner_id=owner_id,
+                usage_sink=usage_sink,
+                question=question,
+                conversation_context=conversation_context,
+            )
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
     if len(content) > MAX_FILE_BYTES:
         raise AttachmentError(f"文件超过 {MAX_FILE_BYTES // (1024 * 1024)}MB 限制")
 
-    suffix = Path(filename or "").suffix.lower()
     try:
         if suffix in TABLE_EXTENSIONS:
             parsed = _parse_table(filename, content)
@@ -572,7 +918,14 @@ def parse_upload(
         elif suffix == ".docx":
             parsed = _parse_docx(content, filename)
         elif suffix in IMAGE_EXTENSIONS:
-            parsed = _parse_image(content, mime_type, filename, usage_sink=usage_sink)
+            parsed = _parse_image(
+                content,
+                mime_type,
+                filename,
+                usage_sink=usage_sink,
+                question=question,
+                conversation_context=conversation_context,
+            )
         else:
             raise AttachmentError(f"暂不支持的文件类型：{suffix or filename}")
     except (AttachmentError, TurnBudgetExceeded):
@@ -580,23 +933,9 @@ def parse_upload(
     except Exception as exc:
         raise AttachmentError(f"文件解析失败：{exc}") from exc
 
-    record = {
-        "file_id": f"f_{uuid.uuid4().hex[:12]}",
-        "filename": filename or "unnamed",
-        "size": len(content),
-        "owner_id": str(owner_id or ""),
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        **parsed,
-    }
-    table_csv = record.pop("_table_csv", None)
-    if table_csv is not None:
-        record["table_sidecar"] = True
-    # 先登记记录再写旁路文件：put_attachment 内部会清理无主旁路文件，顺序反了会把刚落盘的表格删掉
-    put_attachment(record)
-    if table_csv is not None:
-        # 全量表格另存 gzip 旁路文件：正文只带前 1000 行，用户要求时再按需读取更多/全部行
-        _write_table_sidecar(record["file_id"], table_csv)
-    return record
+    return _register_parsed(
+        filename, len(content), owner_id, parsed, vision_question=question
+    )
 
 
 def _truncate_to_tokens(
@@ -776,3 +1115,451 @@ def build_attachment_context(
         "\n\n".join(items), total_budget, "\n\n_（附件总内容过长，已截断）_"
     )
     return context, names
+
+
+# 明确视觉指向（动作 / 位置 / 字幕 / 画面属性）：命中即触发重识别；
+# 弱视觉词（图里 / 文字 / 背景等）遇到数据类问题时会被排除，避免「图里消耗最高」误触发。
+_VISUAL_RECHECK_STRONG = re.compile(
+    r"放大|重新看|再看看|再看|仔细看|看清|重新识别|识别一下|读一下|念一下|"
+    r"字幕|按钮|贴纸|图标|logo|标志|水印|二维码|"
+    r"画面|镜头|关键帧|帧|第\s*[0-9一二三四五六七八九十百]+\s*(?:秒|s|帧|张|个)|"
+    r"左上|右上|左下|右下|左侧|右侧|顶部|底部|封面|"
+    r"颜色|色差|配色|人物|模特|表情|动作|穿搭|服装|发型|"
+    r"写(?:了|的)?什么|是什么字|构图|画质",
+    re.IGNORECASE,
+)
+_VISUAL_RECHECK_WEAK = re.compile(
+    r"图里|图上|图片中|图片里|视频里|视频中|视频画面|截图|"
+    r"文字|标题|背景|场景|开头|结尾|中间|产品|显示",
+    re.IGNORECASE,
+)
+_DATA_QUESTION_RE = re.compile(
+    r"消耗|花费|成本|点击|曝光|展示|播放量|转化|线索|ROI|CTR|CVR|CPM|CPL|GMV|销量|收入|"
+    r"预算|达成率|环比|同比|占比|排名|最高|最低|多少|哪个计划|哪个渠道|哪条计划|哪个素材|"
+    r"总计|合计|平均|均值|总数|明细|报表|数据",
+    re.IGNORECASE,
+)
+
+
+def _is_visual_question(question: str) -> bool:
+    normalized = " ".join(str(question or "").split()).lower()[:800]
+    if not normalized:
+        return False
+    if _VISUAL_RECHECK_STRONG.search(normalized):
+        return True
+    if _VISUAL_RECHECK_WEAK.search(normalized) and not _DATA_QUESTION_RE.search(normalized):
+        return True
+    return False
+
+
+def _build_visual_history_context(
+    history: list[dict[str, Any]] | None, context_summary: str = ""
+) -> str:
+    parts: list[str] = []
+    summary = re.sub(r"\s+", " ", str(context_summary or "")).strip()[:300]
+    if summary:
+        parts.append(f"更早对话摘要：{summary}")
+    lines: list[str] = []
+    for item in (history or [])[-4:]:
+        if not isinstance(item, dict):
+            continue
+        role = "用户" if item.get("role") == "user" else "助手"
+        content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()[:220]
+        if content:
+            lines.append(f"{role}：{content}")
+    if lines:
+        parts.append("\n".join(lines))
+    return "\n".join(parts)[:1600]
+
+
+def _question_seen_visual(record: dict[str, Any], question: str) -> bool:
+    """该问题是否已经识别过（首轮上传问题或历史分轮笔记命中）。"""
+    q_hash = _question_hash(question)
+    if record.get("vision_question_hash") == q_hash:
+        return True
+    for note in record.get("visual_notes") or []:
+        if isinstance(note, dict) and note.get("question_hash") == q_hash:
+            return True
+    return False
+
+
+def _record_has_visual_cache(record: dict[str, Any], file_id: str) -> bool:
+    if record.get("kind") == "image" and record.get("visual_cache") == "image":
+        return _visual_image_path(file_id).is_file()
+    if record.get("kind") == "video" and record.get("visual_cache") == "frames":
+        return _visual_frames_path(file_id).is_file()
+    return False
+
+
+def _should_recheck_visual(record: dict[str, Any], question: str) -> bool:
+    normalized = " ".join(str(question or "").split()).lower()[:800]
+    if not normalized or not _is_visual_question(normalized):
+        return False
+    if record.get("kind") not in {"image", "video"}:
+        return False
+    if record.get("visual_cache") not in {"image", "frames"}:
+        return False
+    # 与首轮或历史某一轮使用的问题相同：直接复用已保留的识别笔记，不重复调用模型
+    if _question_seen_visual(record, normalized):
+        return False
+    return True
+
+
+def has_pending_visual_recheck(
+    file_ids: list[str] | None, owner_id: str = "", question: str = ""
+) -> bool:
+    """只判断本轮是否会调用视觉重识别（不调用模型），用于流式先推送状态事件。"""
+    normalized = " ".join(str(question or "").split()).lower()[:800]
+    if not file_ids or not normalized or not _is_visual_question(normalized):
+        return False
+    for file_id in list(file_ids)[:5]:
+        record = get_attachment(file_id)
+        if not record:
+            continue
+        record_owner = str(record.get("owner_id") or "")
+        if record_owner and owner_id and record_owner != owner_id:
+            continue
+        if not _should_recheck_visual(record, normalized):
+            continue
+        if not _record_has_visual_cache(record, file_id):
+            continue
+        return True
+    return False
+
+
+def _compose_visual_text(
+    base_text: str, notes: list[dict[str, Any]]
+) -> tuple[str, bool]:
+    """首次完整识别摘要在前，后续按问题补充的观察在后；笔记优先保留，过长时截断首段。"""
+    base = str(base_text or "").strip()
+    blocks: list[str] = []
+    for index, note in enumerate(notes, 1):
+        if not isinstance(note, dict):
+            continue
+        text = str(note.get("text") or "").strip()
+        if not text:
+            continue
+        question = str(note.get("question") or "").strip()
+        frames = note.get("frame_times") if isinstance(note.get("frame_times"), list) else []
+        frame_part = f"；重点帧：{'、'.join(str(item) for item in frames)}" if frames else ""
+        blocks.append(f"补充 {index}（问题：{question}{frame_part}）\n{text}")
+    if not blocks:
+        return base, False
+    tail = "【后续追问补充识别】\n\n" + "\n\n".join(blocks)
+    truncated = False
+    available = max(1000, MAX_TEXT_CHARS - len(tail) - 4)
+    if len(base) > available:
+        base = base[:available].rstrip() + "\n\n_（首次识别内容过长，已截断）_"
+        truncated = True
+    composed = f"{base}\n\n{tail}" if base else tail
+    if len(composed) > MAX_TEXT_CHARS:
+        composed = composed[:MAX_TEXT_CHARS] + "\n\n_（内容过长，已截断）_"
+        truncated = True
+    return composed, truncated
+
+
+def _apply_visual_note(
+    record: dict[str, Any],
+    question: str,
+    question_hash: str,
+    note_text: str,
+    note_truncated: bool,
+    frame_times: list[str] | None = None,
+) -> int:
+    base = record.get("visual_base_text")
+    if base is None:
+        base = str(record.get("text") or "")
+        record["visual_base_text"] = base
+    notes = [dict(item) for item in record.get("visual_notes") or [] if isinstance(item, dict)]
+    round_no = int(record.get("vision_rounds") or 1) + 1
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    note: dict[str, Any] = {
+        "question": question,
+        "question_hash": question_hash,
+        "text": note_text,
+        "truncated": bool(note_truncated),
+        "round": round_no,
+        "updated_at": now_iso,
+    }
+    if frame_times:
+        note["frame_times"] = list(frame_times)
+    notes = [item for item in notes if item.get("question_hash") != question_hash] + [note]
+    notes = notes[-MAX_VISUAL_NOTES:]
+    record["visual_notes"] = notes
+    composed, composed_truncated = _compose_visual_text(str(base or ""), notes)
+    record["text"] = composed
+    record["truncated"] = bool(record.get("truncated")) or composed_truncated or bool(note_truncated)
+    record["vision_question_hash"] = question_hash
+    record["vision_rounds"] = round_no
+    record["vision_updated_at"] = now_iso
+    return round_no
+
+
+def _sink_usage(sink: dict[str, Any]) -> dict[str, Any] | None:
+    total = int(sink.get("total_tokens") or 0)
+    if total <= 0:
+        return None
+    return {
+        "prompt_tokens": int(sink.get("prompt_tokens") or 0),
+        "completion_tokens": int(sink.get("completion_tokens") or 0),
+        "total_tokens": total,
+        "model": str(sink.get("model") or ""),
+        "model_id": str(sink.get("model_id") or ""),
+        "weight": float(sink.get("weight") or 0.0),
+    }
+
+
+def _recheck_one_visual(
+    file_id: str,
+    owner_id: str,
+    normalized: str,
+    context: str,
+) -> dict[str, Any]:
+    record = get_attachment(file_id)
+    if not record:
+        return {"file_id": file_id, "ok": False}
+    filename = str(record.get("filename") or file_id)
+    kind = str(record.get("kind") or "")
+    record_owner = str(record.get("owner_id") or "")
+    if record_owner and owner_id and record_owner != owner_id:
+        return {"file_id": file_id, "ok": False}
+    if not _should_recheck_visual(record, normalized):
+        return {"file_id": file_id, "ok": False}
+    sink: dict[str, Any] = {}
+    frame_times: list[str] = []
+    try:
+        if kind == "image":
+            content = _read_visual_image(file_id)
+            if not content:
+                return {"file_id": file_id, "ok": False}
+            mime = str(record.get("mime_type") or "") or (
+                mimetypes.guess_type(filename)[0] or "image/png"
+            )
+            raw_text = _vision_extract(
+                content,
+                mime,
+                sink,
+                question=normalized,
+                conversation_context=context,
+            )
+            note_text, note_truncated = _truncate(raw_text, MAX_VISUAL_NOTE_CHARS)
+        elif kind == "video":
+            frames = _read_visual_frames(file_id)
+            if not frames:
+                return {"file_id": file_id, "ok": False}
+            selected = select_frames_for_question(frames, normalized)
+            parsed = summarize_video_frames(
+                filename,
+                selected,
+                record.get("video") or {},
+                usage_sink=sink,
+                question=normalized,
+                conversation_context=context,
+            )
+            summary_text = str(parsed.get("summary") or parsed.get("text") or "")
+            note_text, note_truncated = _truncate(summary_text, MAX_VISUAL_NOTE_CHARS)
+            frame_times = [format_duration(ts) for ts, _ in selected]
+            record["video"] = {
+                **(record.get("video") or {}),
+                **(parsed.get("video") or {}),
+            }
+        else:
+            return {"file_id": file_id, "ok": False}
+        if not note_text.strip():
+            return {
+                "file_id": file_id,
+                "filename": filename,
+                "kind": kind,
+                "ok": False,
+                "failed": True,
+                "error": "视觉模型返回空内容",
+            }
+        question_hash = _question_hash(normalized)
+        rounds = _apply_visual_note(
+            record, normalized, question_hash, note_text, note_truncated, frame_times
+        )
+        put_attachment(record)
+        return {
+            "file_id": file_id,
+            "filename": filename,
+            "kind": kind,
+            "ok": True,
+            "rounds": rounds,
+            "updated_at": record.get("vision_updated_at") or "",
+            "usage": _sink_usage(sink),
+            "frame_times": frame_times,
+        }
+    except Exception as exc:  # noqa: BLE001 - 重识别失败回退原识别结果，不打断对话
+        logger.warning("附件视觉重识别失败 file_id=%s：%s", file_id, exc)
+        return {
+            "file_id": file_id,
+            "filename": filename,
+            "kind": kind,
+            "ok": False,
+            "failed": True,
+            "error": str(exc)[:200],
+        }
+
+
+def recheck_visual_attachments(
+    file_ids: list[str] | None,
+    owner_id: str = "",
+    question: str = "",
+    history: list[dict[str, Any]] | None = None,
+    context_summary: str = "",
+) -> dict[str, Any]:
+    """多轮追问时按新问题重新理解图片 / 视频关键帧，并追加到附件识别笔记。
+
+    - 仅命中视觉线索、问题未识别过且附件有视觉缓存时调用模型；同一问题复用历史笔记。
+    - 首次完整识别保留在 visual_base_text，补充观察追加到 visual_notes（最多 4 条）。
+    - 视频按问题里的时间点/位置线索只挑选最相关关键帧（最多 4 帧）。
+    - 多个附件并行识别（最多 3 并发），失败时保留原识别结果，不影响正常作答。
+    """
+    result: dict[str, Any] = {
+        "attempted": False,
+        "triggered": 0,
+        "updated": 0,
+        "failed": 0,
+        "reused": 0,
+        "names": [],
+        "updates": [],
+        "usage": None,
+        "elapsed_ms": 0.0,
+    }
+    if not file_ids:
+        return result
+    normalized = " ".join(str(question or "").split())[:800]
+    if not normalized:
+        return result
+    started = time.perf_counter()
+    context = _build_visual_history_context(history, context_summary)
+    candidates: list[str] = []
+    reused = 0
+    visual_question = _is_visual_question(normalized)
+    for file_id in list(file_ids)[:5]:
+        record = get_attachment(file_id)
+        if not record:
+            continue
+        record_owner = str(record.get("owner_id") or "")
+        if record_owner and owner_id and record_owner != owner_id:
+            continue
+        if (
+            visual_question
+            and record.get("visual_cache") in {"image", "frames"}
+            and _question_seen_visual(record, normalized)
+        ):
+            reused += 1
+            continue
+        if not _should_recheck_visual(record, normalized):
+            continue
+        if not _record_has_visual_cache(record, file_id):
+            continue
+        candidates.append(file_id)
+    result["triggered"] = len(candidates)
+    result["reused"] = reused
+    if not candidates:
+        result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
+        return result
+
+    if len(candidates) > 1:
+        # 每个线程独立复制当前 context：既能看到外层 turn_budget 的 TurnBudget 对象，
+        # 又避免多个线程同时 enter 同一个 Context 报错。
+        contexts = [contextvars.copy_context() for _ in candidates]
+        with ThreadPoolExecutor(
+            max_workers=min(VISUAL_RECHECK_WORKERS, len(candidates))
+        ) as pool:
+            futures = [
+                pool.submit(ctx.run, _recheck_one_visual, file_id, owner_id, normalized, context)
+                for file_id, ctx in zip(candidates, contexts)
+            ]
+            outcomes = [future.result() for future in futures]
+    else:
+        outcomes = [_recheck_one_visual(candidates[0], owner_id, normalized, context)]
+
+    names: list[str] = []
+    updates: list[dict[str, Any]] = []
+    failed = 0
+    usage_total: dict[str, Any] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "model": "",
+        "model_id": "",
+        "weight": 0.0,
+    }
+    for outcome in outcomes:
+        if outcome.get("ok"):
+            filename = str(outcome.get("filename") or outcome.get("file_id") or "")
+            names.append(filename)
+            updates.append(
+                {
+                    "file_id": str(outcome.get("file_id") or ""),
+                    "filename": filename,
+                    "kind": str(outcome.get("kind") or ""),
+                    "vision_rounds": int(outcome.get("rounds") or 0),
+                    "vision_updated_at": str(outcome.get("updated_at") or ""),
+                    "frame_times": outcome.get("frame_times") or [],
+                }
+            )
+            usage = outcome.get("usage") or {}
+            if int(usage.get("total_tokens") or 0) > 0:
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    usage_total[key] += int(usage.get(key) or 0)
+                if not usage_total["model"]:
+                    usage_total["model"] = str(usage.get("model") or "")
+                    usage_total["model_id"] = str(usage.get("model_id") or "")
+                    usage_total["weight"] = float(usage.get("weight") or 0.0)
+        elif outcome.get("failed"):
+            failed += 1
+
+    result.update(
+        {
+            "attempted": bool(updates),
+            "updated": len(updates),
+            "failed": failed,
+            "names": names,
+            "updates": updates,
+            "usage": usage_total if int(usage_total.get("total_tokens") or 0) > 0 else None,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+    )
+    return result
+
+
+def describe_attachment(file_id: str, owner_id: str = "") -> dict[str, Any]:
+    """返回附件当前识别文本、分轮补充笔记与视觉元信息（供前端查看识别摘要）。"""
+    record = get_attachment(file_id)
+    if not record:
+        raise AttachmentError("附件不存在或已过期，请重新上传")
+    record_owner = str(record.get("owner_id") or "")
+    if record_owner and owner_id and record_owner != owner_id:
+        raise AttachmentError("无权查看该附件")
+    notes: list[dict[str, Any]] = []
+    for index, note in enumerate(record.get("visual_notes") or [], 1):
+        if not isinstance(note, dict):
+            continue
+        notes.append(
+            {
+                "question": str(note.get("question") or ""),
+                "text": str(note.get("text") or ""),
+                "updated_at": str(note.get("updated_at") or ""),
+                "round": int(note.get("round") or index + 1),
+                "frame_times": (
+                    note.get("frame_times")
+                    if isinstance(note.get("frame_times"), list)
+                    else []
+                ),
+            }
+        )
+    return {
+        "file_id": str(record.get("file_id") or file_id),
+        "filename": str(record.get("filename") or ""),
+        "kind": str(record.get("kind") or ""),
+        "text": str(record.get("text") or ""),
+        "truncated": bool(record.get("truncated")),
+        "visual_cache": str(record.get("visual_cache") or ""),
+        "vision_rounds": int(record.get("vision_rounds") or 0),
+        "vision_updated_at": str(record.get("vision_updated_at") or ""),
+        "visual_notes": notes,
+        "video": record.get("video") or None,
+    }

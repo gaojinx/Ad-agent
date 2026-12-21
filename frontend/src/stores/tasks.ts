@@ -8,6 +8,7 @@ import {
   createTaskScript,
   deleteTask,
   emptyTaskTrash,
+  fixTaskWithAi,
   getTaskTrash,
   getTasks,
   purgeTask,
@@ -16,7 +17,7 @@ import {
   setTaskMode,
   updateTask,
 } from '@/api'
-import type { ScheduledTask, ScheduledTaskPayload, TrashedTask } from '@/api/types'
+import type { ScheduledTask, ScheduledTaskPayload, TaskFixResult, TrashedTask } from '@/api/types'
 
 /** 定时任务：侧栏与抽屉共用 */
 export const useTasksStore = defineStore('tasks', () => {
@@ -24,6 +25,8 @@ export const useTasksStore = defineStore('tasks', () => {
   const loading = ref(false)
   const saving = ref(false)
   const runningId = ref('')
+  const retryingAll = ref(false)
+  const fixingId = ref('')
   const togglingId = ref('')
   const scriptingId = ref('')
   const modeBusy = ref('')
@@ -48,8 +51,11 @@ export const useTasksStore = defineStore('tasks', () => {
       name: task.name,
       question: task.question,
       frequency: task.frequency,
+      weekday: task.weekday ?? 0,
       time: task.time,
       enabled: task.enabled,
+      // 带上同步配置：省略时后端按默认值处理会清掉 sync 并把 sync 任务降级为 smart
+      sync: task.sync ?? null,
     }
   }
 
@@ -303,14 +309,18 @@ export const useTasksStore = defineStore('tasks', () => {
   /** 立即执行，返回报告文本、最新任务与失败原因；可传区间对同步任务手动补数。 */
   async function run(
     task: ScheduledTask,
-    options?: { date_start: string; date_end: string },
+    options?: { date_start?: string; date_end?: string; silent?: boolean },
   ): Promise<{ ok: boolean; report: string; name: string; error: string; task: ScheduledTask }> {
     runningId.value = task.id
     try {
-      const updated = await runTask(task.id, options)
+      const range =
+        options?.date_start && options?.date_end
+          ? { date_start: options.date_start, date_end: options.date_end }
+          : undefined
+      const updated = await runTask(task.id, range)
       replace(updated)
       if (updated.last_status === 'success') {
-        ElMessage.success('任务执行完成')
+        if (!options?.silent) ElMessage.success('任务执行完成')
         return {
           ok: true,
           report: updated.last_report || '任务已完成，但未返回报告内容。',
@@ -320,14 +330,55 @@ export const useTasksStore = defineStore('tasks', () => {
         }
       }
       const error = updated.last_error || '任务执行失败'
-      ElMessage.error(error)
+      if (!options?.silent) ElMessage.error(error)
       return { ok: false, report: '', name: task.name, error, task: updated }
     } catch (error) {
       const message = error instanceof Error ? error.message : '执行任务失败'
-      ElMessage.error(message)
+      if (!options?.silent) ElMessage.error(message)
       return { ok: false, report: '', name: task.name, error: message, task }
     } finally {
       runningId.value = ''
+    }
+  }
+
+  /** 一键重试全部失败任务：串行执行，避免同时占满后端与模型调用。 */
+  async function runFailed(
+    failedTasks: ScheduledTask[],
+  ): Promise<{ total: number; ok: number; failed: number }> {
+    const total = failedTasks.length
+    if (!total || retryingAll.value || runningId.value) return { total: 0, ok: 0, failed: 0 }
+    retryingAll.value = true
+    let ok = 0
+    let failed = 0
+    try {
+      for (const task of failedTasks) {
+        const result = await run(task, { silent: true })
+        if (result.ok) ok += 1
+        else failed += 1
+      }
+    } finally {
+      retryingAll.value = false
+      runningId.value = ''
+    }
+    if (ok && !failed) ElMessage.success(`已重试 ${ok} 个失败任务，全部成功`)
+    else if (ok) ElMessage.warning(`重试完成：${ok} 个成功，${failed} 个仍失败`)
+    else ElMessage.error(`已重试 ${failed} 个失败任务，仍然失败`)
+    return { total, ok, failed }
+  }
+
+  /** AI 读取任务报错并执行安全修复，返回诊断结果与最新任务。 */
+  async function fixWithAi(task: ScheduledTask): Promise<TaskFixResult | null> {
+    if (fixingId.value) return null
+    fixingId.value = task.id
+    try {
+      const result = await fixTaskWithAi(task.id)
+      replace(result.task)
+      return result
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : 'AI 修复失败，请稍后重试')
+      return null
+    } finally {
+      if (fixingId.value === task.id) fixingId.value = ''
     }
   }
 
@@ -336,6 +387,8 @@ export const useTasksStore = defineStore('tasks', () => {
     loading,
     saving,
     runningId,
+    retryingAll,
+    fixingId,
     togglingId,
     scriptingId,
     modeBusy,
@@ -356,6 +409,8 @@ export const useTasksStore = defineStore('tasks', () => {
     toggle,
     remove,
     run,
+    runFailed,
+    fixWithAi,
     loadTrash,
     restoreFromTrash,
     purgeFromTrash,

@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 
 import StreamMarkdown from './StreamMarkdown.vue'
 
 /**
- * 思考过程区块：模型还在推理时实时滚动，正文开始后自动折叠成一行。
- * 没有思考内容时父组件不渲染本组件（降级时不占位）。
+ * 思考过程区块：默认收起成一行，折叠态在标题与「点击展开」之间滚动展示思考内容摘要；
+ * 点击标题可手动展开完整思考过程。没有思考内容时父组件不渲染本组件（降级时不占位）。
  */
 const props = withDefaults(
   defineProps<{
@@ -20,15 +20,8 @@ const props = withDefaults(
   { live: false, durationMs: 0, seconds: 0 },
 )
 
-const open = ref(props.live)
-
-// 思考进行中展开、正文开始后自动折叠；用户手动展开后不再被强制收起
-watch(
-  () => props.live,
-  (live) => {
-    open.value = live
-  },
-)
+// 默认收起，不再随 live 状态自动展开/收起，保留用户手动切换结果
+const open = ref(false)
 
 const durationText = computed(() => {
   if (props.durationMs > 0) return `${(props.durationMs / 1000).toFixed(1)}s`
@@ -37,6 +30,30 @@ const durationText = computed(() => {
 })
 
 const headTitle = computed(() => (props.live ? '正在深度思考' : '已深度思考'))
+
+function cleanLine(value: string): string {
+  return value
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#>*`_~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** 折叠态单行摘要：思考中显示最新一段进展，完成后显示开头摘要 */
+const previewText = computed(() => {
+  const raw = (props.text || '').trim()
+  if (!raw) return ''
+  if (props.live) {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((line) => cleanLine(line))
+      .filter(Boolean)
+    const last = lines.length ? lines[lines.length - 1] : cleanLine(raw)
+    return last.length > 90 ? `…${last.slice(-90)}` : last
+  }
+  const flat = cleanLine(raw)
+  return flat.length > 110 ? `${flat.slice(0, 110)}…` : flat
+})
 </script>
 
 <template>
@@ -47,29 +64,16 @@ const headTitle = computed(() => (props.live ? '正在深度思考' : '已深度
       :aria-expanded="open"
       @click="open = !open"
     >
-      <span class="reasoning-spark" aria-hidden="true">✦</span>
       <span class="reasoning-title">{{ headTitle }}</span>
       <span v-if="durationText" class="reasoning-time">（用时 {{ durationText }}）</span>
       <span v-if="live" class="reasoning-dots" aria-hidden="true"><i /><i /><i /></span>
-      <span class="reasoning-spacer" />
+      <span
+        v-if="!open && previewText"
+        class="reasoning-preview"
+        :title="previewText"
+      >{{ previewText }}</span>
+      <span v-else class="reasoning-spacer" />
       <span class="reasoning-action">{{ open ? '收起' : '点击展开' }}</span>
-      <svg
-        class="reasoning-chevron"
-        :class="{ open }"
-        viewBox="0 0 16 16"
-        width="12"
-        height="12"
-        aria-hidden="true"
-      >
-        <path
-          d="M4 6l4 4 4-4"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </svg>
     </button>
 
     <div v-if="open" class="reasoning-body">

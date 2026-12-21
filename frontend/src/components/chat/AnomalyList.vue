@@ -90,7 +90,10 @@ function followupQuestion(item: Anomaly): string {
   if (item.kind === 'consistency') {
     return `「${object}」的${label}口径异常：${value} / 阈值 ${threshold}${tail}，请核对口径差异，并给出修复建议和后续处理决策`
   }
-  return `「${object}」的${label}为 ${value}，超过阈值 ${threshold}${tail}，请分析原因，并给出具体的修复建议和投放决策`
+  // CTR/CVR/ROI 等“低于阈值”类异常不能一律写“超过阈值”
+  const lower = item.threshold_op === 'lt' || (!item.threshold_op && item.level === 'low')
+  const relation = lower ? '低于' : '超过'
+  return `「${object}」的${label}为 ${value}，${relation}阈值 ${threshold}${tail}，请分析原因，并给出具体的修复建议和投放决策`
 }
 </script>
 

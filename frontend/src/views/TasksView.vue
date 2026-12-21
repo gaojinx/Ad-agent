@@ -524,6 +524,8 @@ onActivated(() => {
                   content="复制任务标识，可在对话里直接引用"
                   placement="top"
                   :show-after="0"
+                  :enterable="false"
+                  :hide-after="0"
                 >
                   <button
                     class="task-code"
@@ -579,6 +581,8 @@ onActivated(() => {
                 :content="task.last_error"
                 placement="top"
                 :show-after="0"
+                :enterable="false"
+                :hide-after="0"
               >
                 <el-tag size="small" effect="light" type="danger" class="task-status-tag">
                   失败
@@ -918,7 +922,8 @@ onActivated(() => {
         </div>
 
         <p class="script-hint">
-          启用后直接执行脚本；失败会自动回退智能模式并标记「已回退」。
+          启用后每次运行只执行脚本文件取数输出结果，AI 只根据脚本输出做分析判断生成报告；
+          脚本失败会自动回退智能模式并标记「已回退」。
         </p>
       </div>
       <template #footer>

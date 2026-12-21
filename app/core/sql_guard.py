@@ -162,6 +162,20 @@ def _select_stars(statement: exp.Expression) -> list[exp.Expression]:
     return stars
 
 
+def _is_alias_reference(column: exp.Column, aliases: set[str]) -> bool:
+    """列是否只是在 GROUP BY / ORDER BY / HAVING 中引用 SELECT 输出别名。"""
+    if not aliases or column.table or column.name.lower() not in aliases:
+        return False
+    parent = column.parent
+    while parent is not None:
+        if isinstance(parent, (exp.Alias, exp.Select)):
+            return False
+        if isinstance(parent, (exp.Order, exp.Group, exp.Having, exp.Qualify)):
+            return True
+        parent = parent.parent
+    return False
+
+
 def validate_sql(
     sql: str,
     *,
@@ -299,7 +313,11 @@ def validate_sql(
         unknown: list[str] = []
         for column in statement.find_all(exp.Column):
             name = column.name.lower()
-            if not name or name in aliases:
+            if not name:
+                continue
+            # 只有 GROUP BY / ORDER BY / HAVING 中引用 SELECT 别名时才跳过字段校验；
+            # 不能因为表达式恰好 `SUM(conversion) AS conversion` 同名就放过不存在的列。
+            if _is_alias_reference(column, aliases):
                 continue
 
             qualifier = column.table.lower()

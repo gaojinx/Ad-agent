@@ -19,6 +19,8 @@ import io
 import json
 import logging
 import re
+import threading
+import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -65,6 +67,9 @@ _PLATFORM_SLUGS = {
 # 导入表名禁止触碰的核心前缀（imp_ 之外一律拒绝）
 PROTECTED_PREFIXES = ("ad_", "eval_", "chat_", "imported_", "suggestion_", "mysql", "sys")
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# 覆盖导入撤销：被替换旧行快照目录与最大备份行数（超过不备份，该批次不可还原）
+_BACKUP_DIR = Path(__file__).resolve().parents[2] / "config" / "import_backups"
+_BACKUP_MAX_ROWS = 20000
 
 # 平台报表常见表头 → 语义列名的补充词典（COLUMN_ALIASES 覆盖不到的带单位/别名格式）
 _EXTRA_HEADER_ALIASES = {
@@ -115,6 +120,12 @@ _EXTRA_HEADER_ALIASES = {
 
 class DataImportError(ValueError):
     """导入校验失败（文件格式/超限/表名冲突等，可直接作为 400 响应）。"""
+
+
+# 合计/汇总行：首列（或整行第一个非空单元格）命中即整行跳过
+_TOTAL_ROW_RE = re.compile(r"^(合计|总计|小计|汇总|total|sum|grandtotal)\s*[:：]?$", re.IGNORECASE)
+_DATE_HINT_RE = re.compile(r"^\d{4}[-/年]\d{1,2}([-/月]\d{1,2})?")
+_FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 def _header_aliases() -> dict[str, str]:
@@ -245,14 +256,204 @@ def _platform_table_name(platform: str) -> str:
     return _sanitize_table_name(f"{TABLE_PREFIX}{_platform_slug(platform)}")
 
 
-def _read_dataframe(filename: str, content: bytes) -> pd.DataFrame:
+def _clean_cell_text(value: Any) -> str:
+    """单元格 → 去空白文本；None / NaN 视为空串。"""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text_value = str(value).strip()
+    if text_value.lower().startswith("unnamed:"):
+        return ""
+    return text_value
+
+
+def _dedupe_columns(columns: list[Any]) -> list[str]:
+    """原始表头清洗：空表头补「列N」，重名追加 _2/_3 保证唯一。"""
+    result: list[str] = []
+    seen: dict[str, int] = {}
+    for index, raw in enumerate(columns):
+        name = _clean_cell_text(raw) or f"列{index + 1}"
+        count = seen.get(name, 0)
+        seen[name] = count + 1
+        result.append(name if count == 0 else f"{name}_{count + 1}")
+    return result
+
+
+def _json_cell(value: Any) -> Any:
+    """预览单元格 JSON 化：日期转 ISO 字符串、NaN 转 None、numpy 标量转原生类型。"""
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat(sep=" ", timespec="seconds")
+    if isinstance(value, date):
+        return value.isoformat()
+    if hasattr(value, "item"):
+        try:
+            return value.item()
+        except (TypeError, ValueError):
+            pass
+    return value if isinstance(value, (int, float, str, bool)) else str(value)
+
+
+def _read_raw(filename: str, content: bytes, sheet_name: str | None = None):
+    """读文件为无表头原始矩阵：返回 (kind, sheet_names, chosen_sheet, DataFrame)。"""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix in {".xlsx", ".xls"}:
+        try:
+            book = pd.ExcelFile(io.BytesIO(content))
+        except Exception as exc:
+            raise DataImportError(f"文件解析失败：{exc}") from exc
+        sheets = [str(name) for name in book.sheet_names]
+        if not sheets:
+            raise DataImportError("工作簿里没有工作表")
+        if sheet_name and sheet_name not in sheets:
+            raise DataImportError(
+                f"工作表「{sheet_name}」不存在，可选：{'、'.join(sheets[:10])}"
+            )
+        chosen = sheet_name or sheets[0]
+        try:
+            raw = pd.read_excel(io.BytesIO(content), sheet_name=chosen, header=None)
+        except Exception as exc:
+            raise DataImportError(f"工作表「{chosen}」解析失败：{exc}") from exc
+        return "excel", sheets, chosen, raw
+    text = content.decode("utf-8-sig") if _is_utf8(content) else _decode_any(content)
+    try:
+        raw = pd.read_csv(io.StringIO(text), sep=None, engine="python", header=None)
+    except Exception as exc:
+        raise DataImportError(f"文件解析失败：{exc}") from exc
+    return "csv", ["CSV"], "CSV", raw
+
+
+def _guess_header_row(raw: pd.DataFrame, scan: int = 15) -> int:
+    """在前 15 行里找非空单元格最多、且最早出现的那一行作为表头行（0 基）。
+
+    平台后台导出的报表常带一行标题说明（仅 1 个非空单元格）或空行，
+    默认第一行当表头会把「2026年12月投放报表」当成唯一列名。
+    """
+    if raw.empty:
+        return 0
+    limit = min(len(raw), max(1, scan))
+    scores = [
+        sum(1 for value in raw.iloc[index] if _clean_cell_text(value))
+        for index in range(limit)
+    ]
+    best = max(scores) if scores else 0
+    if best < 2:
+        return 0
+    for index, score in enumerate(scores):
+        if score >= best:
+            return index
+    return 0
+
+
+def _detect_total_rows(frame: pd.DataFrame) -> list[int]:
+    """检测合计/汇总行（0 基位置）：每行看第一个非空单元格是否命中合计词。"""
+    hits: list[int] = []
+    for index, row in enumerate(frame.itertuples(index=False, name=None)):
+        for value in row:
+            text_value = re.sub(r"\s+", "", _clean_cell_text(value))
+            if not text_value:
+                continue
+            if _TOTAL_ROW_RE.match(text_value):
+                hits.append(index)
+            break
+    return hits
+
+
+def _drop_total_rows(frame: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """去掉合计/汇总行，避免把汇总行当明细入库、重复计数。"""
+    hits = set(_detect_total_rows(frame))
+    if not hits:
+        return frame, 0
+    kept = frame.drop(index=frame.index[list(hits)]).reset_index(drop=True)
+    return kept, len(hits)
+
+
+def _validate_field_name(name: str) -> str:
+    cleaned = (name or "").strip().lower()
+    if not cleaned or len(cleaned) > 60 or not _FIELD_NAME_RE.match(cleaned):
+        raise DataImportError(
+            f"目标字段名「{name}」不合法：需以小写字母开头，只能包含小写字母、数字和下划线，最长 60 个字符"
+        )
+    return cleaned
+
+
+def _apply_column_overrides(
+    columns: list[tuple[str, str, str]],
+    column_map: dict[str, str] | None,
+) -> list[tuple[str, str, str]]:
+    """把用户在预览里确认/修改的「原列名 → 目标字段」映射应用上去。"""
+    if not column_map:
+        return columns
+    normalized: dict[str, str] = {}
+    for key, value in column_map.items():
+        if value is None or not str(value).strip():
+            continue
+        normalized[str(key).strip()] = _validate_field_name(str(value))
+    if not normalized:
+        return columns
+    result: list[tuple[str, str, str]] = []
+    for original, mapped, kind in columns:
+        target = normalized.get(original)
+        if target is None:
+            target = normalized.get(_normalize_header(original))
+        if target is not None and target != mapped:
+            mapped, kind = target, "custom"
+        result.append((original, mapped, kind))
+    names = [mapped for _original, mapped, _kind in result]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise DataImportError(
+            f"目标字段名重复：{'、'.join(duplicates)}，每个字段名只能对应一列"
+        )
+    return result
+
+
+def _read_dataframe(
+    filename: str,
+    content: bytes,
+    *,
+    sheet_name: str | None = None,
+    header_row: int | None = None,
+) -> pd.DataFrame:
     suffix = Path(filename or "").suffix.lower()
     try:
         if suffix in {".xlsx", ".xls"}:
-            dataframe = pd.read_excel(io.BytesIO(content))
+            book = pd.ExcelFile(io.BytesIO(content))
+            sheets = [str(name) for name in book.sheet_names]
+            if sheet_name and sheet_name not in sheets:
+                raise DataImportError(
+                    f"工作表「{sheet_name}」不存在，可选：{'、'.join(sheets[:10])}"
+                )
+            if header_row is not None and header_row < 0:
+                raise DataImportError("表头行不能为负数")
+            chosen = sheet_name or (sheets[0] if sheets else 0)
+            dataframe = pd.read_excel(
+                io.BytesIO(content),
+                sheet_name=chosen,
+                header=header_row if header_row is not None else 0,
+            )
         else:
             text = content.decode("utf-8-sig") if _is_utf8(content) else _decode_any(content)
-            dataframe = pd.read_csv(io.StringIO(text), sep=None, engine="python")
+            if header_row is not None and header_row > 0:
+                raw = pd.read_csv(io.StringIO(text), sep=None, engine="python", header=None)
+                if header_row >= len(raw):
+                    raise DataImportError(f"表头行（第 {header_row + 1} 行）超出文件行数")
+                columns = _dedupe_columns(list(raw.iloc[header_row]))
+                dataframe = raw.iloc[header_row + 1 :].copy()
+                dataframe.columns = columns
+                dataframe = dataframe.reset_index(drop=True)
+            else:
+                dataframe = pd.read_csv(io.StringIO(text), sep=None, engine="python")
     except DataImportError:
         raise
     except Exception as exc:
@@ -261,6 +462,292 @@ def _read_dataframe(filename: str, content: bytes) -> pd.DataFrame:
     if dataframe.empty:
         raise DataImportError("文件没有可导入的数据行")
     return dataframe
+
+
+def _looks_like_date_series(series: pd.Series) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return True
+    values = [_clean_cell_text(value) for value in series.head(50)]
+    values = [value for value in values if value]
+    if not values:
+        return False
+    hits = sum(1 for value in values if _DATE_HINT_RE.match(value))
+    return hits / len(values) >= 0.8
+
+
+def _guess_date_column(
+    frame: pd.DataFrame, mapping: list[tuple[str, str, str]]
+) -> str | None:
+    """按日期列语义名或样本值判断哪一列是日期列。"""
+    for index, (_original, mapped, _kind) in enumerate(mapping):
+        if mapped in {"stat_date", "date", "dt"} and index < len(frame.columns):
+            return mapped
+    for index, (_original, mapped, _kind) in enumerate(mapping):
+        if index < len(frame.columns) and _looks_like_date_series(frame.iloc[:, index]):
+            return mapped
+    return None
+
+
+_QUALITY_FIELD_LABELS: dict[str, str] = {
+    "cost": "消耗",
+    "impression": "曝光/展示",
+    "click": "点击",
+    "ctr": "点击率",
+    "cvr": "转化率",
+    "cpm": "千次曝光成本",
+    "cpl": "线索成本",
+    "conversion": "转化数",
+    "leads": "线索数",
+    "revenue": "成交金额",
+    "roi": "投产比",
+}
+
+
+def _preview_quality(
+    frame: pd.DataFrame,
+    total_rows: list[int],
+    mapping: list[tuple[str, str, str]],
+    date_column: str | None,
+) -> dict[str, Any]:
+    """导入前数据质量自检：日期范围/异常日期/重复行/数值列脏数据，仅提示不改数据。"""
+    kept = frame.drop(index=[idx for idx in total_rows if idx in frame.index]) if total_rows else frame
+    quality: dict[str, Any] = {
+        "data_rows": int(len(kept)),
+        "date_start": "",
+        "date_end": "",
+        "missing_date_rows": 0,
+        "invalid_date_rows": 0,
+        "future_date_rows": 0,
+        "missing_days": 0,
+        "duplicate_rows": 0,
+        "invalid_numeric": [],
+        "negative_values": [],
+    }
+    if kept.empty:
+        return quality
+    mapped_originals = {mapped: original for original, mapped, _kind in mapping}
+    if date_column and date_column in mapped_originals and mapped_originals[date_column] in kept.columns:
+        raw_dates = kept[mapped_originals[date_column]]
+        empty_mask = raw_dates.isna() | (raw_dates.astype("string").fillna("").str.strip() == "")
+        try:
+            parsed = pd.to_datetime(raw_dates, errors="coerce", format="mixed")
+        except Exception:  # noqa: BLE001 - 混合类型回退通用解析
+            parsed = pd.to_datetime(raw_dates, errors="coerce")
+        if isinstance(parsed, pd.Series):
+            valid = parsed.dropna()
+            quality["missing_date_rows"] = int(empty_mask.sum())
+            quality["invalid_date_rows"] = int((parsed.isna() & ~empty_mask).sum())
+            if not valid.empty:
+                days = valid.dt.date
+                today = date.today()
+                quality["date_start"] = days.min().isoformat()
+                quality["date_end"] = days.max().isoformat()
+                quality["future_date_rows"] = int((days > today).sum())
+                span_days = (days.max() - days.min()).days + 1
+                distinct_days = len(set(days.tolist()))
+                # 日期跨度超过一年（通常是日期列错位或混入异常年份）时缺天数无参考意义，不做提示
+                if distinct_days < span_days <= 366:
+                    quality["missing_days"] = int(span_days - distinct_days)
+    try:
+        quality["duplicate_rows"] = int(kept.duplicated().sum())
+    except Exception:  # noqa: BLE001 - 含不可哈希值时跳过重复检测
+        quality["duplicate_rows"] = 0
+    invalid_numeric: list[dict[str, Any]] = []
+    negative_values: list[dict[str, Any]] = []
+    for field_name, label in _QUALITY_FIELD_LABELS.items():
+        original = mapped_originals.get(field_name)
+        if not original or original not in kept.columns:
+            continue
+        text_s = kept[original].astype("string").fillna("").str.strip()
+        non_empty = text_s != ""
+        normalized = text_s.str.replace(",", "", regex=False).str.replace("，", "", regex=False).str.rstrip("%")
+        coerced = pd.to_numeric(normalized, errors="coerce")
+        bad_count = int((non_empty & coerced.isna()).sum())
+        neg_count = int((coerced < 0).sum())
+        if bad_count > 0:
+            invalid_numeric.append({"field": field_name, "label": label, "count": bad_count})
+        if neg_count > 0:
+            negative_values.append({"field": field_name, "label": label, "count": neg_count})
+    quality["invalid_numeric"] = invalid_numeric
+    quality["negative_values"] = negative_values
+    return quality
+
+
+def _preview_dates(
+    frame: pd.DataFrame,
+    total_rows: list[int],
+    mapping: list[tuple[str, str, str]],
+    date_column: str | None,
+) -> list[date]:
+    kept = frame.drop(index=[idx for idx in total_rows if idx in frame.index]) if total_rows else frame
+    if kept.empty or not date_column:
+        return []
+    mapped_originals = {mapped: original for original, mapped, _kind in mapping}
+    original = mapped_originals.get(date_column)
+    if not original or original not in kept.columns:
+        return []
+    try:
+        parsed = pd.to_datetime(kept[original], errors="coerce", format="mixed")
+    except Exception:  # noqa: BLE001 - 混合类型回退通用解析
+        parsed = pd.to_datetime(kept[original], errors="coerce")
+    if not isinstance(parsed, pd.Series):
+        return []
+    return sorted({value.date() for value in parsed.dropna()})
+
+
+def _preview_overlap(
+    platform: str,
+    table_name: str,
+    date_column: str | None,
+    dates: list[date],
+) -> dict[str, Any] | None:
+    """预览时估算合并导入会覆盖掉多少行旧数据（仅提示，不修改数据）。"""
+    platform = (platform or "").strip()
+    if not platform or not date_column or not dates:
+        return None
+    try:
+        conn_engine = db.get_rw_engine()
+        with conn_engine.connect() as conn:
+            target = _resolve_merge_target(conn, platform, (table_name or "").strip())
+            if not target or not _table_exists(conn, target):
+                return None
+            schema = _table_columns(conn, target)
+            if date_column not in schema or PLATFORM_COLUMN not in schema:
+                return None
+            col_type = str(schema.get(date_column, "")).upper()
+            # 与 _import_merge 的日期过滤表达式保持一致（DATE 列直接用列，其余用 DATE()）
+            date_expr = f"`{date_column}`" if col_type == "DATE" else f"DATE(`{date_column}`)"
+            sql = text(
+                f"SELECT COUNT(*) FROM `{target}` WHERE `{PLATFORM_COLUMN}` = :p "
+                f"AND {date_expr} IN :dates"
+            ).bindparams(bindparam("dates", expanding=True))
+            rows = int(conn.execute(sql, {"p": platform, "dates": [day.isoformat() for day in dates]}).scalar() or 0)
+            return {
+                "table_name": target,
+                "rows": rows,
+                "dates": [day.isoformat() for day in dates],
+            }
+    except Exception:  # noqa: BLE001 - 数据库不可用或表结构不匹配时不做覆盖提示
+        return None
+
+
+def _existing_map_for_preview(platform: str, table_name: str) -> dict[str, str]:
+    """预览时尽量沿用目标表已登记字段（表不存在或 DB 不可用时返回空映射）。"""
+    if not platform.strip() and not table_name.strip():
+        return {}
+    try:
+        conn_engine = db.get_rw_engine()
+        with conn_engine.connect() as conn:
+            target = _resolve_merge_target(conn, platform.strip(), table_name.strip())
+            if not target:
+                return {}
+            return _existing_original_map(_registry_row(conn, target))
+    except Exception:
+        return {}
+
+
+def preview_import_file(
+    filename: str,
+    content: bytes,
+    *,
+    sheet_name: str | None = None,
+    header_row: int | None = None,
+    platform: str = "",
+    table_name: str = "",
+) -> dict[str, Any]:
+    """导入前预览：多 Sheet 列表、原始前 12 行、表头行候选、列映射建议与样例数据。
+
+    前端用这份结果渲染「选 Sheet / 选表头行 / 确认列映射 / 是否跳过合计行」确认界面，
+    用户确认后再把同样的选项传给 import_table，避免猜错表头导致建出错误的表。
+    """
+    if len(content) > 10 * 1024 * 1024:
+        raise DataImportError("文件超过 10MB 限制")
+    kind, sheets, chosen, raw = _read_raw(filename, content, sheet_name)
+    if raw is None or raw.dropna(how="all").empty:
+        raise DataImportError("文件没有可导入的数据行")
+    # 注意：不要先 dropna 掉空行——表头行号要按文件原始行序计算，
+    # 否则预览选出的行号传回 pd.read_excel(header=N) 会错位。
+    if len(raw.columns) > MAX_COLUMNS:
+        raise DataImportError(f"列数 {len(raw.columns)} 超过上限 {MAX_COLUMNS}")
+    guessed_header = _guess_header_row(raw)
+    if header_row is None:
+        header_row = guessed_header
+    if header_row < 0 or header_row >= len(raw):
+        raise DataImportError(f"表头行（第 {header_row + 1} 行）超出文件范围（共 {len(raw)} 行）")
+
+    columns = _dedupe_columns(list(raw.iloc[header_row]))
+    data = raw.iloc[header_row + 1 :].copy()
+    data.columns = columns
+    data = data.dropna(how="all").reset_index(drop=True)
+    total_rows = _detect_total_rows(data)
+
+    existing = _existing_map_for_preview(platform, table_name)
+    mapping = map_columns(columns, existing=existing)
+    date_column = _guess_date_column(data, mapping)
+
+    warnings: list[str] = []
+    data_rows = len(data) - len(total_rows)
+    if data_rows <= 0:
+        warnings.append("表头行之后没有数据行，请确认表头行是否选对")
+    if not date_column:
+        warnings.append(
+            "未识别到日期列：按平台合并导入需要日期列，可把日期列的目标字段改为 stat_date"
+        )
+    quality = _preview_quality(data, total_rows, mapping, date_column)
+    if quality["invalid_date_rows"]:
+        warnings.append(f"日期列有 {quality['invalid_date_rows']} 行无法识别，合并导入时这些行会被跳过")
+    if quality["future_date_rows"]:
+        warnings.append(f"有 {quality['future_date_rows']} 行日期晚于今天，请确认日期列是否选对")
+    if quality["duplicate_rows"]:
+        warnings.append(f"有 {quality['duplicate_rows']} 行与其它行完全相同，导入后会重复计入")
+    if quality["invalid_numeric"]:
+        detail = "、".join(f"{item['label']} {item['count']} 个" for item in quality["invalid_numeric"][:4])
+        warnings.append(f"数值列含非数值内容（{detail}），导入时按空值处理")
+    if quality["negative_values"]:
+        detail = "、".join(f"{item['label']} {item['count']} 个" for item in quality["negative_values"][:4])
+        warnings.append(f"数值列含负数（{detail}），请确认是冲抵还是填错")
+    overlap = _preview_overlap(
+        platform,
+        table_name,
+        date_column,
+        _preview_dates(data, total_rows, mapping, date_column),
+    )
+    if overlap and overlap["rows"] > 0:
+        warnings.append(
+            f"目标表 {overlap['table_name']} 在这些日期已有 {overlap['rows']} 行旧数据，"
+            "导入后将按“平台+日期”覆盖；系统会自动备份被替换的旧行，可在「导入记录」里撤销"
+        )
+
+    raw_rows = [
+        [_json_cell(value) for value in row]
+        for row in raw.head(12).itertuples(index=False, name=None)
+    ]
+    sample_rows = [
+        [_json_cell(value) for value in row]
+        for row in data.head(8).itertuples(index=False, name=None)
+    ]
+    return {
+        "filename": filename or "",
+        "kind": kind,
+        "sheets": [{"name": name} for name in sheets],
+        "sheet": chosen,
+        "header_row": int(header_row),
+        "header_row_guessed": bool(header_row == guessed_header),
+        "raw_rows": raw_rows,
+        "columns": columns,
+        "mapping": [
+            {"original": original, "name": mapped, "hit": hit}
+            for original, mapped, hit in mapping
+        ],
+        "sample_rows": sample_rows,
+        "row_count": len(data),
+        "data_rows": max(data_rows, 0),
+        "total_rows": len(total_rows),
+        "date_column": date_column,
+        "quality": quality,
+        "overlap": overlap,
+        "warnings": warnings,
+    }
 
 
 def _is_utf8(content: bytes) -> bool:
@@ -630,6 +1117,9 @@ def _import_merge(
     display_name: str,
     platform: str,
     engine=None,
+    column_map: dict[str, str] | None = None,
+    sheet_name: str = "",
+    operator: str = "",
 ) -> dict[str, Any]:
     """按“平台 + 日期”增量合并：同一天旧数据先删后插，新日期直接追加。"""
     conn_engine = engine or db.get_rw_engine()
@@ -658,6 +1148,7 @@ def _import_merge(
             [str(column) for column in dataframe.columns],
             existing=_existing_original_map(registry),
         )
+        incoming = _apply_column_overrides(incoming, column_map)
         mapped_names = [mapped for _original, mapped, _kind in incoming]
         work = dataframe.copy()
         work.columns = mapped_names
@@ -779,6 +1270,7 @@ def _import_merge(
                 )
 
         replaced_rows = 0
+        replaced_snapshot: dict[str, Any] | None = None
         if exists:
             date_expr = (
                 f"`{date_column}`"
@@ -793,6 +1285,27 @@ def _import_merge(
             replaced_rows = int(
                 conn.execute(count_sql, {"p": platform, "dates": date_values}).scalar() or 0
             )
+            # 覆盖前先快照被替换的旧行（最多 _BACKUP_MAX_ROWS 行），供「撤销导入」还原
+            if 0 < replaced_rows <= _BACKUP_MAX_ROWS and engine is None:
+                try:
+                    snapshot_result = conn.execute(
+                        text(f"SELECT * FROM `{target}` WHERE {where_sql}").bindparams(
+                            bindparam("dates", expanding=True)
+                        ),
+                        {"p": platform, "dates": date_values},
+                    ).mappings().all()
+                    snapshot_rows = [dict(item) for item in snapshot_result]
+                    if snapshot_rows:
+                        replaced_snapshot = {
+                            "table_name": target,
+                            "platform": platform,
+                            "dates": [value.isoformat() for value in date_values],
+                            "columns": [str(key) for key in snapshot_rows[0].keys()],
+                            "rows": snapshot_rows,
+                        }
+                except Exception as exc:  # noqa: BLE001 - 备份失败不阻断导入
+                    logger.warning("备份被替换旧数据失败 %s：%s", target, exc)
+                    replaced_snapshot = None
             delete_sql = text(f"DELETE FROM `{target}` WHERE {where_sql}").bindparams(
                 bindparam("dates", expanding=True)
             )
@@ -879,6 +1392,22 @@ def _import_merge(
     finally:
         # 无论并入是否成功，导入表本身日期已变化（可能被相对时间/新鲜度使用）
         fact_sync.invalidate_analysis_caches()
+    if engine is None:
+        record_import_batch(
+            filename=filename,
+            table_name=target,
+            display_name=display,
+            platform=platform,
+            mode="merge_append" if exists else "merge_create",
+            date_column=date_column,
+            imported_rows=len(work),
+            replaced_rows=replaced_rows,
+            total_rows=total_rows,
+            dates=[value.isoformat() for value in date_values],
+            sheet_name=sheet_name,
+            operator=operator,
+            backup=replaced_snapshot,
+        )
     return {
         "fact": fact_result,
         "table_name": target,
@@ -907,15 +1436,28 @@ def import_table(
     platform: str = "",
     merge: bool = False,
     engine=None,
+    sheet_name: str | None = None,
+    header_row: int | None = None,
+    column_map: dict[str, str] | None = None,
+    skip_total_rows: bool = True,
+    operator: str = "",
 ) -> dict[str, Any]:
     """导入主流程：解析 → 转写 → 建表 → 灌数 → 登记 + 元信息 → 失效缓存。
 
     platform 非空或 merge=True 时走增量合并：同一平台按日期覆盖，不同日期追加。
     replace=True 时同名旧表连同登记与元信息一并替换（仅非合并模式）。
+    sheet_name/header_row 指定 Excel 工作表与表头所在行（0 基，和预览接口一致）；
+    column_map 为「原列名 → 目标字段」的确认映射；skip_total_rows 跳过合计/汇总行。
     """
     if len(content) > 10 * 1024 * 1024:
         raise DataImportError("文件超过 10MB 限制")
-    dataframe = _read_dataframe(filename, content)
+    dataframe = _read_dataframe(
+        filename, content, sheet_name=sheet_name or None, header_row=header_row
+    )
+    if skip_total_rows:
+        dataframe, _removed_totals = _drop_total_rows(dataframe)
+        if dataframe.empty:
+            raise DataImportError("去掉合计行后没有可导入的数据行")
     if len(dataframe) > MAX_ROWS:
         raise DataImportError(f"行数 {len(dataframe)} 超过上限 {MAX_ROWS}，请分批导入")
     if len(dataframe.columns) > MAX_COLUMNS:
@@ -928,6 +1470,9 @@ def import_table(
             display_name=display_name,
             platform=platform,
             engine=engine,
+            column_map=column_map,
+            sheet_name=sheet_name or "",
+            operator=operator,
         )
 
     target = _sanitize_table_name(table_name or Path(filename or "data.csv").stem)
@@ -938,6 +1483,7 @@ def import_table(
         raise DataImportError(f"表名 {target} 与核心表冲突，请换一个名字")
 
     columns = map_columns([str(column) for column in dataframe.columns])
+    columns = _apply_column_overrides(columns, column_map)
     sql_types: dict[str, str] = {}
     type_notes: dict[str, str] = {}
     for _original, mapped, _hit in columns:
@@ -950,8 +1496,10 @@ def import_table(
     )
 
     conn_engine = engine or db.get_rw_engine()
+    existed_before = False
     with conn_engine.begin() as conn:
         if _table_exists(conn, target):
+            existed_before = True
             if not replace:
                 raise DataImportError(
                     f"表 {target} 已存在；可选择覆盖导入（旧表与数据将被替换），或换一个表名"
@@ -1038,6 +1586,29 @@ def import_table(
 
     # 失效缓存：白名单 + information_schema 字段缓存 + 相对时间基准 + 日期覆盖/新鲜度
     fact_sync.invalidate_analysis_caches()
+    if engine is None:
+        date_values: list[str] = []
+        original_date = next((o for o, m, _h in columns if m == date_column), None)
+        if original_date:
+            try:
+                parsed = pd.to_datetime(dataframe[original_date], errors="coerce")
+                date_values = sorted({value.date().isoformat() for value in parsed.dropna()})
+            except Exception:  # noqa: BLE001 - 仅用于历史记录展示
+                date_values = []
+        record_import_batch(
+            filename=filename,
+            table_name=target,
+            display_name=display_name or Path(filename or target).stem,
+            platform="",
+            mode="replace" if existed_before else "new_table",
+            date_column=date_column or "",
+            imported_rows=len(dataframe),
+            replaced_rows=0,
+            total_rows=len(dataframe),
+            dates=date_values,
+            sheet_name=sheet_name or "",
+            operator=operator,
+        )
     return {
         "table_name": target,
         "display_name": display_name or Path(filename or target).stem,
@@ -1138,7 +1709,7 @@ def purge_orphan_attachment_tables(
 def drop_imported(table_name: str, engine=None) -> bool:
     """删除导入表：仅允许删 imp_ 前缀且已登记的表。"""
     name = (table_name or "").strip().lower()
-    if not name.startswith(TABLE_PREFIX):
+    if not name.startswith(TABLE_PREFIX) or not _IDENTIFIER_RE.match(name):
         raise DataImportError("只允许删除 imp_ 前缀的导入表")
     conn_engine = engine or db.get_rw_engine()
     with conn_engine.begin() as conn:
@@ -1153,6 +1724,14 @@ def drop_imported(table_name: str, engine=None) -> bool:
             text("DELETE FROM ad_metric_meta WHERE meta_type = 'table' AND meta_key = :k"),
             {"k": name},
         )
+    if engine is None:
+        # 表删了但分析主表里还留着该来源行的话，问答会继续查到“已删除的数据”
+        try:
+            removed = fact_sync.remove_source(name)
+            if removed:
+                logger.info("drop imported table %s: removed %s source rows from ad_stat", name, removed)
+        except Exception as exc:  # noqa: BLE001 - 来源行清理失败不阻断删表
+            logger.warning("清理分析主表来源行失败 %s：%s", name, exc)
     sql_guard.reset_allowed_cache()
     _nodes.reset_schema_cache()
     _nodes.reset_date_cache()
@@ -1163,7 +1742,7 @@ def drop_imported(table_name: str, engine=None) -> bool:
 def preview_imported(table_name: str, limit: int = 20, engine=None) -> dict[str, Any]:
     """预览导入表前 N 行：仅允许 imp_ 前缀且已登记的表，防止借预览读任意表。"""
     name = (table_name or "").strip().lower()
-    if not name.startswith(TABLE_PREFIX):
+    if not name.startswith(TABLE_PREFIX) or not _IDENTIFIER_RE.match(name):
         raise DataImportError("只允许预览 imp_ 前缀的导入表")
     safe_limit = max(1, min(int(limit), 100))
     if engine is None:
@@ -1275,3 +1854,490 @@ def purge_expired_imported(engine=None) -> list[str]:
     if dropped:
         logger.info("purged expired imported tables: %s", ", ".join(dropped))
     return dropped
+
+
+# ------------------------------------------------------------------ 导入批次记录与撤销
+
+_BATCH_TABLE = "import_batch"
+_BATCH_DDL = (
+    "CREATE TABLE IF NOT EXISTS import_batch ("
+    " id VARCHAR(32) PRIMARY KEY,"
+    " created_at DATETIME(6) NOT NULL,"
+    " operator VARCHAR(64) NOT NULL DEFAULT '',"
+    " filename VARCHAR(255) NOT NULL DEFAULT '',"
+    " sheet_name VARCHAR(128) NOT NULL DEFAULT '',"
+    " table_name VARCHAR(64) NOT NULL DEFAULT '',"
+    " display_name VARCHAR(128) NOT NULL DEFAULT '',"
+    " platform VARCHAR(64) NOT NULL DEFAULT '',"
+    " mode VARCHAR(16) NOT NULL DEFAULT '',"
+    " date_column VARCHAR(64) NOT NULL DEFAULT '',"
+    " imported_rows INT NOT NULL DEFAULT 0,"
+    " replaced_rows INT NOT NULL DEFAULT 0,"
+    " total_rows INT NOT NULL DEFAULT 0,"
+    " dates_json TEXT,"
+    " undone TINYINT NOT NULL DEFAULT 0,"
+    " undone_at DATETIME(6) NULL,"
+    " KEY idx_import_batch_table (table_name, created_at)"
+    ") COMMENT='导入批次记录（导入历史与撤销）'"
+)
+_BATCH_COLUMNS = (
+    "id, created_at, operator, filename, sheet_name, table_name, display_name, platform, "
+    "mode, date_column, imported_rows, replaced_rows, total_rows, dates_json, undone, undone_at"
+)
+_MODE_LABELS = {
+    "new_table": "新建表",
+    "replace": "覆盖导入",
+    "merge_create": "新建并合并",
+    "merge_append": "增量合并",
+}
+_batch_ensured = False
+_batch_ensure_lock = threading.Lock()
+_batch_memory_lock = threading.Lock()
+_memory_batches: list[dict[str, Any]] = []
+
+
+def reset_batches_for_tests() -> None:
+    """测试辅助：清空进程内批次缓存（不重置建表标记，配合 monkeypatch 使用）。"""
+    with _batch_memory_lock:
+        _memory_batches.clear()
+
+
+def _ensure_batch_table() -> bool:
+    global _batch_ensured
+    if _batch_ensured:
+        return True
+    with _batch_ensure_lock:
+        if _batch_ensured:
+            return True
+        try:
+            with db.get_rw_engine().begin() as conn:
+                conn.execute(text(_BATCH_DDL))
+            _batch_ensured = True
+        except Exception as exc:  # noqa: BLE001 - 建表失败退回进程内存
+            logger.warning("导入批次表初始化失败，降级为进程内存：%s", exc)
+        return _batch_ensured
+
+
+def _batch_from_row(row: Any) -> dict[str, Any]:
+    mapping = row._mapping if hasattr(row, "_mapping") else row
+    try:
+        dates = json.loads(mapping.get("dates_json") or "[]")
+    except (TypeError, ValueError):
+        dates = []
+    created = mapping.get("created_at")
+    undone_at = mapping.get("undone_at")
+    return {
+        "id": str(mapping.get("id") or ""),
+        "created_at": str(created or "")[:26],
+        "operator": str(mapping.get("operator") or ""),
+        "filename": str(mapping.get("filename") or ""),
+        "sheet_name": str(mapping.get("sheet_name") or ""),
+        "table_name": str(mapping.get("table_name") or ""),
+        "display_name": str(mapping.get("display_name") or ""),
+        "platform": str(mapping.get("platform") or ""),
+        "mode": str(mapping.get("mode") or ""),
+        "date_column": str(mapping.get("date_column") or ""),
+        "imported_rows": int(mapping.get("imported_rows") or 0),
+        "replaced_rows": int(mapping.get("replaced_rows") or 0),
+        "total_rows": int(mapping.get("total_rows") or 0),
+        "dates": dates if isinstance(dates, list) else [],
+        "undone": bool(mapping.get("undone")),
+        "undone_at": str(undone_at or "")[:26],
+    }
+
+
+def _all_batches_raw() -> list[dict[str, Any]]:
+    if not _ensure_batch_table():
+        with _batch_memory_lock:
+            return [dict(item) for item in _memory_batches]
+    try:
+        with db.get_read_engine().connect() as conn:
+            rows = conn.execute(
+                text(f"SELECT {_BATCH_COLUMNS} FROM {_BATCH_TABLE} ORDER BY created_at DESC LIMIT 200")
+            ).fetchall()
+        return [_batch_from_row(row) for row in rows]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取导入批次失败，回退进程内存：%s", exc)
+        with _batch_memory_lock:
+            return [dict(item) for item in _memory_batches]
+
+
+def _backup_path(batch_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", str(batch_id or ""))
+    return _BACKUP_DIR / f"{safe}.json"
+
+
+def _backup_exists(batch_id: str) -> bool:
+    try:
+        if not batch_id:
+            return False
+        path = _backup_path(batch_id)
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _load_backup(batch_id: str) -> dict[str, Any] | None:
+    if not _backup_exists(batch_id):
+        return None
+    try:
+        data = json.loads(_backup_path(batch_id).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _coerce_backup_value(value: Any, column_type: str) -> Any:
+    if value is None:
+        return None
+    kind = str(column_type or "").upper()
+    if "INT" in kind:
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return value
+    if any(token in kind for token in ("DOUBLE", "FLOAT", "DECIMAL")):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return value
+    return value
+
+
+def _restore_backup_rows(
+    conn, table: str, table_columns: dict[str, str], backup: dict[str, Any]
+) -> int:
+    """把备份快照里的旧行插回导入表（只恢复当前表仍存在的列），返回插入行数。"""
+    columns = [str(col) for col in (backup.get("columns") or []) if str(col) in table_columns]
+    raw_rows = backup.get("rows") or []
+    if not columns or not isinstance(raw_rows, list):
+        return 0
+    rows_to_insert: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        rows_to_insert.append(
+            {col: _coerce_backup_value(row.get(col), table_columns.get(col, "")) for col in columns}
+        )
+    if not rows_to_insert:
+        return 0
+    col_sql = ", ".join(f"`{col}`" for col in columns)
+    val_sql = ", ".join(f":{col}" for col in columns)
+    conn.execute(text(f"INSERT INTO `{table}` ({col_sql}) VALUES ({val_sql})"), rows_to_insert)
+    return len(rows_to_insert)
+
+
+def _undo_decision(
+    batch: dict[str, Any], newer_active: dict[str, Any] | None, *, has_backup: bool = False
+) -> tuple[bool, str]:
+    """判断一个批次能否撤销：只有“最新且未撤销的活跃批次”才可能撤销。"""
+    if batch.get("undone"):
+        return False, "该批次已撤销"
+    mode = str(batch.get("mode") or "")
+    if mode == "replace":
+        return False, "覆盖导入替换了旧表，旧表数据无法恢复"
+    if newer_active is not None:
+        return False, "该表之后又有新的导入，请先撤销更新的批次"
+    if mode in ("new_table", "merge_create"):
+        return True, ""
+    if mode == "merge_append":
+        if int(batch.get("replaced_rows") or 0) > 0:
+            if has_backup:
+                return True, ""
+            return False, "该批次覆盖的旧数据没有备份快照（覆盖行数超过上限或备份失败），无法还原，可重新导入原文件修正"
+        return True, ""
+    return False, "未知的导入方式"
+
+
+def _decorate_batches(batches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ordered = sorted(batches, key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    newer_active: dict[str, dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    for batch in ordered:
+        table = str(batch.get("table_name") or "")
+        is_undone = bool(batch.get("undone"))
+        newer = None if is_undone else newer_active.get(table)
+        has_backup = (
+            not is_undone
+            and str(batch.get("mode") or "") == "merge_append"
+            and int(batch.get("replaced_rows") or 0) > 0
+            and _backup_exists(str(batch.get("id") or ""))
+        )
+        can_undo, reason = _undo_decision(batch, newer, has_backup=has_backup)
+        mode = str(batch.get("mode") or "")
+        out.append(
+            {
+                "id": batch.get("id", ""),
+                "created_at": str(batch.get("created_at") or ""),
+                "operator": batch.get("operator", ""),
+                "filename": batch.get("filename", ""),
+                "sheet_name": batch.get("sheet_name", ""),
+                "table_name": table,
+                "display_name": batch.get("display_name", ""),
+                "platform": batch.get("platform", ""),
+                "mode": mode,
+                "mode_label": _MODE_LABELS.get(mode, mode),
+                "imported_rows": int(batch.get("imported_rows") or 0),
+                "replaced_rows": int(batch.get("replaced_rows") or 0),
+                "total_rows": int(batch.get("total_rows") or 0),
+                "dates": batch.get("dates") or [],
+                "has_backup": has_backup,
+                "can_undo": can_undo,
+                "undo_reason": "" if can_undo else reason,
+                "undone": is_undone,
+                "undone_at": str(batch.get("undone_at") or ""),
+            }
+        )
+        if not is_undone:
+            newer_active[table] = batch
+    return out
+
+
+def list_import_batches(limit: int = 30) -> list[dict[str, Any]]:
+    """最近的导入批次记录（含实时计算的 can_undo / undo_reason）。"""
+    safe_limit = max(1, min(int(limit or 30), 100))
+    return _decorate_batches(_all_batches_raw())[:safe_limit]
+
+
+def record_import_batch(
+    *,
+    filename: str,
+    table_name: str,
+    display_name: str = "",
+    platform: str = "",
+    mode: str = "new_table",
+    date_column: str = "",
+    imported_rows: int = 0,
+    replaced_rows: int = 0,
+    total_rows: int = 0,
+    dates: list[str] | None = None,
+    sheet_name: str = "",
+    operator: str = "",
+    backup: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """记录一次成功的导入批次；任何失败只记日志，不影响导入主流程。
+
+    backup 非空时把被替换旧行快照写到 config/import_backups/<batch_id>.json，供撤销时还原。
+    """
+    try:
+        batch = {
+            "id": f"ib_{uuid.uuid4().hex[:12]}",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "operator": (operator or "")[:64],
+            "filename": (filename or "")[:255],
+            "sheet_name": (sheet_name or "")[:128],
+            "table_name": (table_name or "")[:64],
+            "display_name": (display_name or "")[:128],
+            "platform": (platform or "")[:64],
+            "mode": mode,
+            "date_column": (date_column or "")[:64],
+            "imported_rows": int(imported_rows or 0),
+            "replaced_rows": int(replaced_rows or 0),
+            "total_rows": int(total_rows or 0),
+            "dates": [str(item) for item in (dates or [])],
+            "undone": False,
+            "undone_at": "",
+        }
+        if backup and isinstance(backup.get("rows"), list) and backup["rows"]:
+            try:
+                _BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                _backup_path(batch["id"]).write_text(
+                    json.dumps(backup, ensure_ascii=False, default=str),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                logger.warning("保存导入备份快照失败 %s：%s", batch["id"], exc)
+        stored = False
+        if _ensure_batch_table():
+            try:
+                params = {
+                    "id": batch["id"],
+                    "created_at": batch["created_at"],
+                    "operator": batch["operator"],
+                    "filename": batch["filename"],
+                    "sheet_name": batch["sheet_name"],
+                    "table_name": batch["table_name"],
+                    "display_name": batch["display_name"],
+                    "platform": batch["platform"],
+                    "mode": batch["mode"],
+                    "date_column": batch["date_column"],
+                    "imported_rows": batch["imported_rows"],
+                    "replaced_rows": batch["replaced_rows"],
+                    "total_rows": batch["total_rows"],
+                    "dates_json": json.dumps(batch["dates"], ensure_ascii=False),
+                }
+                with db.get_rw_engine().begin() as conn:
+                    conn.execute(
+                        text(
+                            f"INSERT INTO {_BATCH_TABLE} (id, created_at, operator, filename, sheet_name, "
+                            "table_name, display_name, platform, mode, date_column, imported_rows, "
+                            "replaced_rows, total_rows, dates_json, undone) VALUES (:id, :created_at, "
+                            ":operator, :filename, :sheet_name, :table_name, :display_name, :platform, "
+                            ":mode, :date_column, :imported_rows, :replaced_rows, :total_rows, "
+                            ":dates_json, 0)"
+                        ),
+                        params,
+                    )
+                stored = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("写入导入批次失败，改存进程内存：%s", exc)
+        if not stored:
+            with _batch_memory_lock:
+                _memory_batches.insert(0, dict(batch))
+                del _memory_batches[200:]
+        return batch
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("记录导入批次失败：%s", exc)
+        return None
+
+
+def _mark_batch_undone(batch_id: str, undone_at: str) -> None:
+    updated = False
+    if _ensure_batch_table():
+        try:
+            with db.get_rw_engine().begin() as conn:
+                conn.execute(
+                    text(f"UPDATE {_BATCH_TABLE} SET undone = 1, undone_at = :now WHERE id = :id"),
+                    {"now": undone_at, "id": batch_id},
+                )
+            updated = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("更新导入批次撤销状态失败：%s", exc)
+    with _batch_memory_lock:
+        for item in _memory_batches:
+            if item.get("id") == batch_id:
+                item["undone"] = True
+                item["undone_at"] = undone_at
+    if updated:
+        return
+
+
+def undo_import_batch(batch_id: str, operator: str = "") -> dict[str, Any]:
+    """撤销一个导入批次。
+
+    可撤销条件（实时判断）：批次未撤销、不是覆盖导入、是所在表最新的活跃批次；
+    增量合并批次若覆盖过同日期旧数据，需要存在被替换旧行的备份快照（撤销时还原旧行）。
+    """
+    batches = _all_batches_raw()
+    decorated = next((item for item in _decorate_batches(batches) if item.get("id") == batch_id), None)
+    if decorated is None:
+        raise LookupError("导入记录不存在")
+    if not decorated.get("can_undo"):
+        raise DataImportError(str(decorated.get("undo_reason") or "该批次不可撤销"))
+    raw = next((item for item in batches if item.get("id") == batch_id), {})
+    mode = str(raw.get("mode") or "")
+    table = str(raw.get("table_name") or "").strip().lower()
+    _validate_target(table)
+    dates = [str(item) for item in (raw.get("dates") or [])]
+    try:
+        conn_engine = db.get_rw_engine()
+    except Exception as exc:  # noqa: BLE001
+        raise DataImportError(f"数据库不可用，暂时无法撤销：{exc}") from exc
+
+    removed_rows = 0
+    restored_rows = 0
+    if mode in ("new_table", "merge_create"):
+        try:
+            with conn_engine.begin() as conn:
+                registered = (
+                    conn.execute(
+                        text("SELECT row_count FROM imported_table WHERE table_name = :t"),
+                        {"t": table},
+                    )
+                    .mappings()
+                    .first()
+                )
+                removed_rows = int((registered or {}).get("row_count") or 0)
+                conn.execute(text(f"DROP TABLE IF EXISTS `{table}`"))
+                conn.execute(text("DELETE FROM imported_table WHERE table_name = :t"), {"t": table})
+                conn.execute(
+                    text("DELETE FROM ad_metric_meta WHERE meta_type = 'table' AND meta_key = :k"),
+                    {"k": table},
+                )
+        except Exception as exc:  # noqa: BLE001
+            raise DataImportError(f"撤销导入失败：{exc}") from exc
+        try:
+            fact_sync.remove_source(table)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("撤销后清理分析主表失败 %s：%s", table, exc)
+        sql_guard.reset_allowed_cache()
+        _nodes.reset_schema_cache()
+        _nodes.reset_date_cache()
+        fact_sync.invalidate_analysis_caches()
+    elif mode == "merge_append":
+        date_column = str(raw.get("date_column") or "")
+        platform_name = str(raw.get("platform") or "")
+        if not _IDENTIFIER_RE.match(date_column) or not dates:
+            raise DataImportError("导入记录缺少日期信息，无法撤销")
+        replaced_rows = int(raw.get("replaced_rows") or 0)
+        backup = _load_backup(batch_id) if replaced_rows > 0 else None
+        if replaced_rows > 0 and not backup:
+            raise DataImportError("该批次覆盖的旧数据备份快照缺失，无法还原")
+        try:
+            with conn_engine.begin() as conn:
+                table_columns = _table_columns(conn, table)
+                if not table_columns:
+                    raise DataImportError(f"表 {table} 不存在，可能已被删除")
+                if date_column not in table_columns:
+                    raise DataImportError("日期列已不存在，无法撤销")
+                params: dict[str, Any] = {f"d{index}": value for index, value in enumerate(dates)}
+                if PLATFORM_COLUMN in table_columns and platform_name:
+                    params["p"] = platform_name
+                    where_sql = f"`{PLATFORM_COLUMN}` = :p AND `{date_column}` IN :dates"
+                else:
+                    where_sql = f"`{date_column}` IN :dates"
+                stmt = text(f"DELETE FROM `{table}` WHERE {where_sql}").bindparams(
+                    bindparam("dates", expanding=True)
+                )
+                result = conn.execute(stmt, {**params, "dates": dates})
+                removed_rows = int(getattr(result, "rowcount", 0) or 0)
+                if backup:
+                    restored_rows = _restore_backup_rows(conn, table, table_columns, backup)
+                remaining = int(conn.execute(text(f"SELECT COUNT(*) FROM `{table}`")).scalar() or 0)
+                conn.execute(
+                    text("UPDATE imported_table SET row_count = :n WHERE table_name = :t"),
+                    {"n": remaining, "t": table},
+                )
+        except DataImportError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise DataImportError(f"撤销导入失败：{exc}") from exc
+        try:
+            if restored_rows > 0:
+                # 旧行已还原，按当前表内容重建该来源在 ad_stat 的行
+                fact_sync.sync_table(table)
+            else:
+                fact_sync.remove_source(table, dates=dates)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("撤销后重建分析主表失败 %s：%s", table, exc)
+        fact_sync.invalidate_analysis_caches()
+    else:  # pragma: no cover - _undo_decision 已拦截
+        raise DataImportError("该批次不可撤销")
+
+    undone_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+    _mark_batch_undone(batch_id, undone_at)
+    if _backup_exists(batch_id):
+        try:
+            _backup_path(batch_id).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("清理导入备份快照失败 %s：%s", batch_id, exc)
+    logger.info(
+        "import batch undone id=%s table=%s mode=%s rows=%s restored=%s by=%s",
+        batch_id,
+        table,
+        mode,
+        removed_rows,
+        restored_rows,
+        (operator or "-")[:64],
+    )
+    return {
+        "ok": True,
+        "batch_id": batch_id,
+        "table_name": table,
+        "mode": mode,
+        "mode_label": _MODE_LABELS.get(mode, mode),
+        "removed_rows": removed_rows,
+        "restored_rows": restored_rows,
+        "dates": dates,
+        "undone_at": undone_at,
+    }

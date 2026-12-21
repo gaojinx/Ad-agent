@@ -7,6 +7,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 
 import { dirtyUnsavedSources, unsavedScopes } from '@/composables/useUnsavedGuard'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 
 import AccountView from '@/views/AccountView.vue'
 import AppearanceView from '@/views/AppearanceView.vue'
@@ -167,14 +168,6 @@ function tabIsDirty(key: string): boolean {
   return dirtyTabSet.value.has(key)
 }
 
-watch(
-  dirtyTabSet,
-  () => {
-    void nextTick(scheduleMeasure)
-  },
-  { immediate: true },
-)
-
 onBeforeRouteLeave(async () => {
   const dirty = dirtyUnsavedSources()
   if (!dirty.length) return true
@@ -196,49 +189,34 @@ onBeforeRouteLeave(async () => {
   }
 })
 
-/** 页签高亮滑块：跟随当前页签的位置与尺寸滑动，四个设置中心共用同一套动画 */
+/** 页签高亮滑块：与输入框「回答模式」同款胶囊滑块，四个设置中心共用同一套设计 */
 const tabsEl = ref<HTMLElement | null>(null)
-const indicator = ref({ left: 0, top: 0, width: 0, height: 0, ready: false })
-let tabsObserver: ResizeObserver | null = null
-let measureFrame = 0
-
-function measureIndicator(): void {
-  const container = tabsEl.value
-  const activeButton = container?.querySelector<HTMLElement>('.settings-hub-tab.active')
-  if (!container || !activeButton) {
-    indicator.value.ready = false
-    return
-  }
-  const containerRect = container.getBoundingClientRect()
-  const buttonRect = activeButton.getBoundingClientRect()
-  indicator.value = {
-    left: buttonRect.left - containerRect.left - container.clientLeft,
-    top: buttonRect.top - containerRect.top - container.clientTop,
-    width: buttonRect.width,
-    height: buttonRect.height,
-    ready: true,
-  }
-}
-
-function scheduleMeasure(): void {
-  if (measureFrame) cancelAnimationFrame(measureFrame)
-  measureFrame = requestAnimationFrame(() => {
-    measureFrame = 0
-    measureIndicator()
-  })
-}
+const {
+  indicator,
+  pulse,
+  scheduleMeasure,
+  pulseIndicator,
+  observe: observeTabs,
+} = useCapsuleIndicator(tabsEl, '.settings-hub-tab.active')
 
 const indicatorStyle = computed(() => ({
   width: `${indicator.value.width}px`,
   height: `${indicator.value.height}px`,
-  transform: `translate3d(${indicator.value.left}px, ${indicator.value.top}px, 0)`,
-  opacity: indicator.value.ready ? 1 : 0,
+  transform: `translate(${indicator.value.left}px, ${indicator.value.top}px)`,
 }))
+
+watch(
+  dirtyTabSet,
+  () => {
+    void nextTick(() => scheduleMeasure())
+  },
+  { immediate: true },
+)
 
 watch(
   [tabs, activeKey],
   () => {
-    void nextTick(scheduleMeasure)
+    void nextTick(() => scheduleMeasure())
   },
   { immediate: true },
 )
@@ -251,22 +229,14 @@ onMounted(() => {
   }
 })
 
-watch(tabsEl, (el, prevEl) => {
-  if (typeof ResizeObserver !== 'undefined' && !tabsObserver) {
-    tabsObserver = new ResizeObserver(() => measureIndicator())
-  }
-  if (prevEl) tabsObserver?.unobserve(prevEl)
-  if (el) {
-    tabsObserver?.observe(el)
-    scheduleMeasure()
-  }
+watch(tabsEl, (el) => {
+  if (!el) return
+  observeTabs()
+  scheduleMeasure()
 })
 
 onBeforeUnmount(() => {
-  tabsObserver?.disconnect()
-  tabsObserver = null
   window.removeEventListener('resize', scheduleMeasure)
-  if (measureFrame) cancelAnimationFrame(measureFrame)
 })
 
 function selectTab(key: string): void {
@@ -275,6 +245,10 @@ function selectTab(key: string): void {
     path: route.path,
     query: { ...route.query, tab: key },
     hash: route.hash,
+  })
+  void nextTick(() => {
+    scheduleMeasure()
+    pulseIndicator()
   })
 }
 
@@ -314,7 +288,12 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
         role="tablist"
         :aria-label="`${hubDef.title}分类`"
       >
-        <span class="settings-hub-tab-indicator" :style="indicatorStyle" aria-hidden="true" />
+        <span
+          class="settings-hub-tab-indicator"
+          :class="{ ready: indicator.ready, moving: pulse }"
+          :style="indicatorStyle"
+          aria-hidden="true"
+        />
         <button
           v-for="(tab, index) in tabs"
           :id="`settings-tab-${hub}-${tab.key}`"
@@ -331,7 +310,7 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
           @click="selectTab(tab.key)"
           @keydown="onTabKeydown($event, index)"
         >
-          {{ tab.label }}
+          <span class="settings-hub-tab-label">{{ tab.label }}</span>
           <span v-if="tabIsDirty(tab.key)" class="settings-tab-dirty-dot" aria-hidden="true" />
         </button>
       </div>

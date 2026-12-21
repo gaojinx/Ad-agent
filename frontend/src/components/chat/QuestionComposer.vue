@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
-import { Check, Close, Document, Loading, Paperclip, Picture, Plus, Search, Top } from '@element-plus/icons-vue'
+import { Check, Close, Document, Loading, Paperclip, Picture, Plus, Search, Top, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { formatSize } from '@/utils/format'
@@ -19,6 +19,7 @@ import type {
   SkillItem,
   ThinkingMode,
 } from '@/api/types'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 import { useHealthStore } from '@/stores/health'
 import { usePreferencesStore } from '@/stores/preferences'
 import { useTasksStore } from '@/stores/tasks'
@@ -39,12 +40,19 @@ const emit = defineEmits<{
     thinkingMode: ThinkingMode,
   ): void
   (event: 'remove-quote'): void
+  /** 点击暂停按钮：停止当前正在生成的回答 */
+  (event: 'stop'): void
 }>()
 
 const MAX_FILES = 5
 const MAX_SIZE = 10 * 1024 * 1024
+const MAX_VIDEO_SIZE = 200 * 1024 * 1024
+const MAX_VIDEO_DURATION_SEC = 120
+const VIDEO_DURATION_TOLERANCE_SEC = 0.5
 const DOC_EXTENSIONS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt', 'md', 'json']
-const ACCEPT = 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.md,.json'
+const VIDEO_EXTENSIONS = ['mp4', 'mov', 'webm', 'm4v', 'mkv']
+const ACCEPT =
+  'image/*,video/mp4,video/quicktime,video/webm,video/x-m4v,video/x-matroska,.mp4,.mov,.webm,.m4v,.mkv,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.md,.json'
 
 const text = ref('')
 const attachments = ref<AttachmentMeta[]>([])
@@ -90,47 +98,15 @@ function setThinkingMode(mode: ThinkingMode): void {
   focusInput()
 }
 
-/* 回答模式滑块：按当前选中按钮的实际位置和宽度平移，切换时平滑滑动 */
+/* 回答模式滑块：与全站胶囊横条切换共用同一套测量与动效 */
 const modeCapsule = ref<HTMLElement | null>(null)
-const modeIndicator = ref({ left: 0, top: 0, width: 0, height: 0, ready: false })
-const modePulse = ref(false)
-let modeResizeObserver: ResizeObserver | null = null
-let modePulseTimer: number | undefined
-
-function pulseModeIndicator(): void {
-  modePulse.value = false
-  window.requestAnimationFrame(() => {
-    modePulse.value = true
-    window.clearTimeout(modePulseTimer)
-    modePulseTimer = window.setTimeout(() => {
-      modePulse.value = false
-    }, 420)
-  })
-}
-
-function measureModeIndicator(): void {
-  const capsule = modeCapsule.value
-  if (!capsule) return
-  const active = capsule.querySelector<HTMLElement>('.mode-btn.active')
-  if (!active) return
-  const capsuleRect = capsule.getBoundingClientRect()
-  const activeRect = active.getBoundingClientRect()
-  const style = window.getComputedStyle(capsule)
-  const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0
-  const borderTop = Number.parseFloat(style.borderTopWidth) || 0
-  const board = {
-    left: activeRect.left - capsuleRect.left - borderLeft,
-    top: activeRect.top - capsuleRect.top - borderTop,
-    width: activeRect.width,
-    height: activeRect.height,
-  }
-  modeIndicator.value = { ...board, ready: modeIndicator.value.ready }
-  if (!modeIndicator.value.ready) {
-    window.requestAnimationFrame(() => {
-      modeIndicator.value = { ...board, ready: true }
-    })
-  }
-}
+const {
+  indicator: modeIndicator,
+  pulse: modePulse,
+  measure: measureModeIndicator,
+  pulseIndicator: pulseModeIndicator,
+  observe: observeModeIndicator,
+} = useCapsuleIndicator(modeCapsule, '.mode-btn.active')
 
 /* ---------- 引用：技能 / 知识 / 指标口径 / 数据表 / 定时任务 ---------- */
 const MAX_REFS = 6
@@ -383,18 +359,9 @@ onMounted(() => {
   consumePendingImportedTable()
   nextTick(() => {
     measureModeIndicator()
-    if (modeCapsule.value && typeof ResizeObserver !== 'undefined') {
-      modeResizeObserver = new ResizeObserver(() => measureModeIndicator())
-      modeResizeObserver.observe(modeCapsule.value)
-    }
+    observeModeIndicator()
     document.fonts?.ready.then(() => measureModeIndicator()).catch(() => {})
   })
-})
-
-onBeforeUnmount(() => {
-  modeResizeObserver?.disconnect()
-  modeResizeObserver = null
-  window.clearTimeout(modePulseTimer)
 })
 
 watch(
@@ -411,6 +378,28 @@ defineExpose({ focus: focusInput })
 // 处理中仍可发送：新问题会进入队列等待依次执行；附件或文字任一存在即可发送
 const canSubmit = computed(() => text.value.trim().length > 0 || attachments.value.length > 0)
 
+/** 回答生成中：空输入时显示暂停；用户开始输入（或有附件）后切换为发送按钮（追问进入队列） */
+const showPause = computed(() => props.loading && !canSubmit.value)
+
+const placeholder = computed(() =>
+  props.loading
+    ? '正在生成回答，可继续输入追问，按 Enter 排队发送'
+    : '用一句话问投放数据，也可以粘贴或拖入图片 / 视频 / 文档',
+)
+
+const sendButtonHint = computed(() => {
+  if (!props.loading) return '发送'
+  return canSubmit.value ? '发送追问（排队中执行）' : '暂停生成'
+})
+
+function onSendButtonClick(): void {
+  if (showPause.value) {
+    emit('stop')
+    return
+  }
+  submit()
+}
+
 function newId(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID()
@@ -423,13 +412,46 @@ function extOf(name: string): string {
   return index >= 0 ? name.slice(index + 1).toLowerCase() : ''
 }
 
+function formatDurationText(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds))
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+}
+
+/** 浏览器本地预检视频时长；读取不到（如部分 webm 元数据缺失）时返回 null，交由后端兜底校验 */
+function probeVideoDuration(file: File): Promise<number | null> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    let settled = false
+    const finish = (value: number | null) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      video.removeAttribute('src')
+      video.load()
+      URL.revokeObjectURL(url)
+      resolve(value)
+    }
+    const timer = window.setTimeout(() => finish(null), 5000)
+    video.preload = 'metadata'
+    video.muted = true
+    video.onloadedmetadata = () => {
+      const duration = video.duration
+      finish(Number.isFinite(duration) && duration > 0 ? duration : null)
+    }
+    video.onerror = () => finish(null)
+    video.src = url
+  })
+}
+
 function kindOf(file: File): AttachmentKind | null {
   if (file.type.startsWith('image/')) return 'image'
+  if (file.type.startsWith('video/') || VIDEO_EXTENSIONS.includes(extOf(file.name))) return 'video'
   if (DOC_EXTENSIONS.includes(extOf(file.name))) return 'document'
   return null
 }
 
-function addFiles(files: Iterable<File>): void {
+async function addFiles(files: Iterable<File>): Promise<void> {
   for (const file of files) {
     if (attachments.value.length >= MAX_FILES) {
       ElMessage.warning(`单条消息最多 ${MAX_FILES} 个附件`)
@@ -447,8 +469,42 @@ function addFiles(files: Iterable<File>): void {
       )
       continue
     }
-    if (file.size > MAX_SIZE) {
-      ElMessage.warning(`文件超过 10MB 上限：${file.name}`)
+    if (kind === 'video' && healthStore.loaded && !healthStore.videoReady) {
+      ElMessage.warning(
+        `未配置视频读取模型，暂不能解析视频（${file.name}）；可在「设置 → AI 模型配置 → 模型角色」中选择视频读取模型`,
+      )
+      continue
+    }
+    const maxSize = kind === 'video' ? MAX_VIDEO_SIZE : MAX_SIZE
+    if (file.size > maxSize) {
+      ElMessage.warning(
+        `${kind === 'video' ? '视频' : '文件'}超过 ${kind === 'video' ? '200MB' : '10MB'} 上限：${file.name}`,
+      )
+      continue
+    }
+    if (kind === 'video') {
+      const duration = await probeVideoDuration(file)
+      if (duration !== null && duration > MAX_VIDEO_DURATION_SEC + VIDEO_DURATION_TOLERANCE_SEC) {
+        ElMessage.warning(
+          `视频时长 ${formatDurationText(duration)} 超过 2 分钟限制，请裁剪后重新上传：${file.name}`,
+        )
+        continue
+      }
+      if (attachments.value.length >= MAX_FILES) {
+        ElMessage.warning(`单条消息最多 ${MAX_FILES} 个附件`)
+        break
+      }
+      attachments.value.push({
+        id: newId(),
+        name: file.name,
+        size: file.size,
+        mime: file.type || 'video/mp4',
+        kind,
+        ...(duration !== null
+          ? { video: { duration_sec: duration, duration_text: formatDurationText(duration) } }
+          : {}),
+        file,
+      })
       continue
     }
     attachments.value.push({
@@ -575,10 +631,14 @@ function onKeydown(event: KeyboardEvent): void {
       <div v-for="item in attachments" :key="item.id" class="attach-chip">
         <img v-if="item.preview_url" :src="item.preview_url" class="attach-thumb" alt="" />
         <el-icon v-else :size="15" class="attach-icon">
-          <Picture v-if="item.kind === 'image'" />
+          <VideoCamera v-if="item.kind === 'video'" />
+          <Picture v-else-if="item.kind === 'image'" />
           <Document v-else />
         </el-icon>
         <span class="attach-name" :title="item.name">{{ item.name }}</span>
+        <span v-if="item.kind === 'video' && item.video?.duration_text" class="attach-duration">
+          {{ item.video.duration_text }}
+        </span>
         <span class="attach-size">{{ formatSize(item.size) }}</span>
         <button
           v-if="isTableAttachment(item)"
@@ -629,19 +689,20 @@ function onKeydown(event: KeyboardEvent): void {
       :autosize="{ minRows: 2, maxRows: 8 }"
       maxlength="500"
       resize="none"
-      placeholder="用一句话问投放数据，也可以粘贴或拖入图片 / 文档"
+      :placeholder="placeholder"
       @keydown="onKeydown"
       @paste="onPaste"
     />
 
     <div class="composer-toolbar">
       <el-tooltip
-        content="支持图片 / PDF / Word / Excel / CSV / TXT / MD / JSON，单个 10MB 内；表格默认读取前 1000 行，可回复「读取全部」或「读取 3000 行」按需展开；点附件上的「转数据表」可导入全量数据表做精确 SQL 统计"
+        content="支持图片 / 短视频 / PDF / Word / Excel / CSV / TXT / MD / JSON：图片单个 10MB 内；视频支持 mp4 / mov / webm / m4v / mkv，单个 200MB 且时长不超过 2 分钟（按关键帧与画面文字识别，不含语音转写）；表格默认读取前 1000 行，可回复「读取全部」或「读取 3000 行」按需展开；点附件上的「转数据表」可导入全量数据表做精确 SQL 统计"
         placement="top"
         :show-after="0"
         :hide-after="0"
+        :enterable="false"
       >
-        <el-button text class="attach-btn" aria-label="添加图片或文档" @click="pickFiles">
+        <el-button text class="attach-btn" aria-label="添加图片、视频或文档" @click="pickFiles">
           <el-icon :size="16"><Paperclip /></el-icon>
         </el-button>
       </el-tooltip>
@@ -812,13 +873,16 @@ function onKeydown(event: KeyboardEvent): void {
         </div>
       </el-popover>
 
-      <span class="composer-hint">Enter 发送 · Ctrl + Enter 换行</span>
+      <span class="composer-hint">
+        {{ loading ? 'Enter 排队追问 · Ctrl + Enter 换行' : 'Enter 发送 · Ctrl + Enter 换行' }}
+      </span>
 
       <el-tooltip
         :content="thinkingHint"
         placement="top"
         :show-after="0"
         :hide-after="0"
+        :enterable="false"
       >
         <div ref="modeCapsule" class="mode-capsule" role="group" aria-label="回答模式">
           <span
@@ -845,16 +909,35 @@ function onKeydown(event: KeyboardEvent): void {
         </div>
       </el-tooltip>
 
-      <el-tooltip content="发送" placement="top" :show-after="0" :hide-after="0">
+      <el-tooltip
+        :content="sendButtonHint"
+        placement="top"
+        :show-after="0"
+        :hide-after="0"
+        :enterable="false"
+      >
         <button
+          type="button"
           class="send-btn"
-          :class="{ busy: loading }"
-          :disabled="!canSubmit"
-          aria-label="发送"
-          @click="submit"
+          :class="{ pause: showPause, queue: loading && canSubmit }"
+          :disabled="!loading && !canSubmit"
+          :aria-label="sendButtonHint"
+          @click="onSendButtonClick"
         >
-          <el-icon v-if="loading" :size="17" class="is-loading"><Loading /></el-icon>
-          <el-icon v-else :size="18"><Top /></el-icon>
+          <span :key="showPause ? 'pause' : 'send'" class="send-btn-icon">
+            <svg
+              v-if="showPause"
+              class="pause-icon"
+              viewBox="0 0 24 24"
+              width="16"
+              height="16"
+              aria-hidden="true"
+            >
+              <rect x="6" y="4.5" width="4" height="15" rx="1.6" fill="currentColor" />
+              <rect x="14" y="4.5" width="4" height="15" rx="1.6" fill="currentColor" />
+            </svg>
+            <el-icon v-else :size="18"><Top /></el-icon>
+          </span>
         </button>
       </el-tooltip>
     </div>

@@ -141,12 +141,24 @@ def test_file_size_limit(monkeypatch):
 
 
 def test_image_uses_vision_model(monkeypatch):
-    monkeypatch.setattr(
-        attachments, "_vision_extract", lambda content, mime: "| 计划 | 消耗 |\n| --- | --- |"
+    captured: dict = {}
+
+    def fake_vision(content, mime, *args, **kwargs):
+        captured.update(kwargs)
+        return "| 计划 | 消耗 |\n| --- | --- |"
+
+    monkeypatch.setattr(attachments, "_vision_extract", fake_vision)
+    record = parse_upload(
+        "dashboard.png",
+        b"fake-image",
+        "image/png",
+        question="这个表格里消耗最高的是哪个计划？",
+        conversation_context="用户：帮我看下昨天的投放表",
     )
-    record = parse_upload("dashboard.png", b"fake-image", "image/png")
     assert record["kind"] == "image"
     assert "计划" in record["text"]
+    assert captured["question"] == "这个表格里消耗最高的是哪个计划？"
+    assert captured["conversation_context"] == "用户：帮我看下昨天的投放表"
 
 
 def test_longcat_vision_disables_thinking_and_reserves_output(monkeypatch):

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -7,8 +7,17 @@ import { ElMessage } from 'element-plus'
 import { getAdminOpsOverview } from '@/api/chat'
 import type { AdminOpsOverview } from '@/api/types'
 import BackupStatusPanel from '@/components/admin/BackupStatusPanel.vue'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 
 const days = ref(7)
+const rangeCapsuleEl = ref<HTMLElement | null>(null)
+const {
+  indicator: rangeIndicator,
+  pulse: rangePulse,
+  measure: measureRangeIndicator,
+  pulseIndicator: pulseRangeIndicator,
+  observe: observeRangeCapsule,
+} = useCapsuleIndicator(rangeCapsuleEl, '.ops-range .mode-btn.active')
 const loading = ref(false)
 const errorText = ref('')
 const data = ref<AdminOpsOverview | null>(null)
@@ -78,6 +87,10 @@ async function load(): Promise<void> {
 function setDays(value: number): void {
   if (days.value === value) return
   days.value = value
+  nextTick(() => {
+    measureRangeIndicator()
+    pulseRangeIndicator()
+  })
   void load()
 }
 
@@ -89,6 +102,11 @@ function refresh(): void {
 
 onMounted(() => {
   void load()
+  nextTick(() => {
+    measureRangeIndicator()
+    observeRangeCapsule()
+    document.fonts?.ready.then(() => measureRangeIndicator()).catch(() => {})
+  })
 })
 </script>
 
@@ -101,16 +119,28 @@ onMounted(() => {
           <p>按账号与模型查看积分消耗、Token 用量、活跃会话和点踩率，定位成本与质量问题</p>
         </div>
         <div class="ops-head-actions">
-          <div class="ops-range" role="group" aria-label="统计范围">
+          <div ref="rangeCapsuleEl" class="mode-capsule ops-range" role="tablist" aria-label="统计范围">
+            <span
+              class="mode-indicator"
+              :class="{ ready: rangeIndicator.ready, moving: rangePulse }"
+              aria-hidden="true"
+              :style="{
+                width: `${rangeIndicator.width}px`,
+                height: `${rangeIndicator.height}px`,
+                transform: `translate(${rangeIndicator.left}px, ${rangeIndicator.top}px)`,
+              }"
+            ></span>
             <button
               v-for="item in [7, 14, 30]"
               :key="item"
               type="button"
-              class="ops-range-btn"
+              role="tab"
+              class="mode-btn"
               :class="{ active: days === item }"
+              :aria-selected="days === item"
               @click="setDays(item)"
             >
-              近 {{ item }} 天
+              <span class="mode-btn-label">近 {{ item }} 天</span>
             </button>
           </div>
           <el-button :loading="loading" @click="refresh"><el-icon><Refresh /></el-icon>刷新</el-button>
@@ -363,26 +393,7 @@ onMounted(() => {
   gap: 10px;
 }
 .ops-range {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 999px;
-  background: var(--panel, transparent);
-}
-.ops-range-btn {
-  padding: 4px 12px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  font-size: 12px;
-  color: var(--muted, #6b7280);
-  cursor: pointer;
-  transition: background 0.18s ease, color 0.18s ease;
-}
-.ops-range-btn.active {
-  background: var(--el-color-primary-light-9, rgba(64, 158, 255, 0.12));
-  color: var(--el-color-primary, #409eff);
-  font-weight: 500;
+  flex: none;
 }
 .ops-error,
 .ops-warn {
@@ -416,11 +427,19 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 12px 14px;
+  padding: 14px 16px;
   border: 1px solid var(--border, #e5e7eb);
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--panel, transparent);
+  box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
   min-width: 0;
+  transition:
+    transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.ops-metric:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 14px 30px rgba(31, 35, 40, 0.12);
 }
 .ops-metric-label {
   font-size: 12px;
@@ -449,18 +468,26 @@ onMounted(() => {
   text-overflow: ellipsis;
 }
 .ops-card {
-  padding: 14px 16px;
+  padding: 20px 22px;
   border: 1px solid var(--border, #e5e7eb);
   border-radius: 14px;
   background: var(--panel, transparent);
+  box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
   min-width: 0;
+  transition:
+    transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.ops-card:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 14px 30px rgba(31, 35, 40, 0.12);
 }
 .ops-card-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 10px;
+  margin-bottom: 16px;
 }
 .ops-card-head h2 {
   margin: 0;
@@ -468,7 +495,7 @@ onMounted(() => {
   font-weight: 600;
 }
 .ops-card-head p {
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   font-size: 12px;
   color: var(--muted, #6b7280);
 }

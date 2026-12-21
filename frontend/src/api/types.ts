@@ -19,6 +19,7 @@ export interface Anomaly {
   object: string
   value: number
   threshold: number
+  threshold_op?: string
   level: AnomalyLevel
   ratio?: number
   unit?: string
@@ -54,7 +55,60 @@ export interface TraceStep {
   tokens?: TraceTokens
 }
 
-export type AttachmentKind = 'image' | 'document'
+export type AttachmentKind = 'image' | 'video' | 'document'
+
+export interface VideoMeta {
+  duration_sec: number
+  duration_text: string
+  width?: number
+  height?: number
+  has_audio?: boolean
+  frame_count?: number
+  frame_times?: string[]
+  recheck_frame_count?: number
+  recheck_frame_times?: string[]
+  model?: string
+  model_id?: string
+}
+
+/** 本轮视觉重识别结果：用于更新用户气泡上的附件「已重新识别 · 第 N 轮」状态 */
+export interface VisionRecheckUpdate {
+  file_id: string
+  filename: string
+  kind?: string
+  vision_rounds: number
+  vision_updated_at?: string
+  frame_times?: string[]
+}
+
+export interface VisionRecheckInfo {
+  triggered?: number
+  updated?: number
+  failed?: number
+  reused?: number
+  updates?: VisionRecheckUpdate[]
+}
+
+export interface AttachmentVisionNote {
+  question: string
+  text: string
+  updated_at: string
+  round: number
+  frame_times?: string[]
+}
+
+export interface AttachmentDetail {
+  file_id: string
+  filename: string
+  kind: string
+  text: string
+  truncated: boolean
+  visual_cache: string
+  vision_rounds: number
+  vision_updated_at: string
+  visual_notes: AttachmentVisionNote[]
+  video?: VideoMeta | null
+}
 
 export interface AttachmentMeta {
   id: string
@@ -70,6 +124,11 @@ export interface AttachmentMeta {
   table_rows?: number
   /** 图片会话内预览地址（blob URL），仅内存中存在，不落盘 */
   preview_url?: string
+  /** 视频元信息（时长、关键帧数等），来自本地预检与后端解析 */
+  video?: VideoMeta
+  /** 多轮追问触发视觉重识别后的轮次（>1 时气泡显示「已重新识别」标记） */
+  vision_rounds?: number
+  vision_updated_at?: string
   /** 待上传的原始文件，仅内存中存在；刷新后不可恢复 */
   file?: File
 }
@@ -80,6 +139,8 @@ export interface ParsedAttachment {
   filename: string
   kind: string
   row_count: number
+  /** 视频解析返回的时长/关键帧等元信息 */
+  video?: VideoMeta | null
   /** 图片视觉解析产生的扣费明细；非图片 / 单机 / 超管为 null */
   credit?: CreditUsage | null
 }
@@ -160,6 +221,65 @@ export interface KnowledgeConsolidateResult {
   updated: string[]
   unchanged: string[]
   backup: string
+}
+
+/** AI 外部学习额度状态：每 7 天最多 1 次，每个自然月最多 3 次 */
+export interface KnowledgeWebLearnStatus {
+  weekly_limit: number
+  monthly_limit: number
+  weekly_used: number
+  monthly_used: number
+  weekly_remaining: number
+  monthly_remaining: number
+  can_learn: boolean
+  reason: string
+  next_available_at: string
+  next_available_text: string
+  ready?: boolean
+  setup_hint?: string
+  /** true=联网检索获取外部资料；false=AI 凭自身知识推荐 GitHub/文章链接 */
+  online?: boolean
+  web_search_ready?: boolean
+  running?: boolean
+  /** 已发出暂停请求，等待当前步骤结束 */
+  cancelling?: boolean
+  /** 单次学习最长时长（秒，默认 3600=1 小时） */
+  limit_seconds?: number
+  elapsed_seconds?: number
+  remaining_seconds?: number
+  last_click_at?: string
+  last_result?: {
+    at?: string
+    learned?: number
+    pages_read?: number
+    message?: string
+    titles?: string[]
+    status?: 'cancelled' | 'timeout' | string
+  }
+}
+
+/** AI 外部学习执行结果 */
+export interface KnowledgeWebLearnResult {
+  ok: boolean
+  learned: number
+  items: { name: string; title: string; summary: string }[]
+  mode?: 'online' | 'ai' | string
+  queries?: string[]
+  links: string[]
+  sources_found: number
+  pages_read: number
+  message: string
+  /** 被手动暂停或超过 1 小时强制退出 */
+  cancelled?: boolean
+  cancelled_reason?: 'cancelled' | 'timeout' | string
+  quota: KnowledgeWebLearnStatus
+}
+
+/** 手动暂停 AI 学习的接口返回 */
+export interface KnowledgeWebLearnCancelResult {
+  ok: boolean
+  message: string
+  status: KnowledgeWebLearnStatus
 }
 
 export interface ChatRequest {
@@ -274,6 +394,8 @@ export type StreamDeltaEvent =
 
 export interface ChatResponse {
   request_id: string
+  /** 本轮归属的会话 ID（服务端回传，前端持久化与续开依赖它） */
+  session_id?: string
   question: string
   intent: Intent
   intent_reason: string
@@ -302,6 +424,8 @@ export interface ChatResponse {
   action_name?: string
   /** 文件问答模式下后端回传的附件文件名列表 */
   attachments?: string[]
+  /** 本轮用户显式引用的指标/数据表/技能/知识/任务（随回答落库，回看时还原气泡标签） */
+  references?: ChatReference[]
   /** 命中的技能名，未命中为空字符串 */
   skill?: string
   sql: string
@@ -344,8 +468,33 @@ export interface ChatResponse {
   timed_out?: boolean
   /** 单轮超时上限（秒） */
   timeout_sec?: number
+  /** 链接内容分析：ok=true 表示至少成功抓取到一个链接正文 */
+  link_lookup?: {
+    ok?: boolean
+    count?: number
+    success_count?: number
+    urls?: string[]
+    links?: {
+      url?: string
+      final_url?: string
+      ok?: boolean
+      title?: string
+      chars?: number
+      error?: string
+    }[]
+  }
   /** 联网检索结果：ok=true 表示本轮确实检索到外部资料 */
   web_lookup?: { ok?: boolean; provider?: string; count?: number; urls?: string[]; error?: string }
+  /** AI 联网判定：need_web / query / reason / source，说明为什么联网或不联网 */
+  web_decision?: {
+    need_web?: boolean
+    query?: string
+    reason?: string
+    source?: string
+    search_enabled?: boolean
+  }
+  /** 本轮多轮视觉重识别结果（命中原图/缓存关键帧重新识别时返回） */
+  vision_recheck?: VisionRecheckInfo
   /** 本轮回答模式与思考过程；deep/auto 时 answer 卡片展示可折叠的推理摘要 */
   thinking_mode?: ThinkingMode
   /** auto 落地后的实际模式（fast/deep）：用于如实告诉用户自动判断结果 */
@@ -455,6 +604,8 @@ export interface HealthResponse {
   model: string
   /** 视觉模型是否已配置；false 时图片解析不可用 */
   vision?: boolean
+  /** 视频读取模型是否已配置；false 时视频解析不可用 */
+  video?: boolean
 }
 
 export interface ExampleItem {
@@ -477,6 +628,8 @@ export interface SettingsResponse {
   llm_active_model: string
   /** 模型角色：引用 llm_models 中的配置名；留空表示沿用主模型 / 不启用 */
   llm_vision_profile: string
+  /** 视频读取模型角色；留空表示沿用视觉模型 / 主模型 */
+  llm_video_profile?: string
   llm_web_profile: string
   llm_fallback_profile: string
   /** 当前模型的上下文窗口（tokens） */
@@ -495,6 +648,9 @@ export interface SettingsResponse {
   /** 视觉模型名（图片解析用），空表示未配置 */
   vision_model: string
   vision_configured: boolean
+  /** 视频读取当前生效模型名，空表示未配置 */
+  video_model?: string
+  video_configured?: boolean
   sql_timeout_sec: number
   sql_max_rows: number
   mysql_host: string
@@ -524,6 +680,9 @@ export interface SettingsResponse {
   source?: 'backend' | 'browser'
 }
 
+/** 模型支持的能力：text 文本对话 / vision 图片视觉 / video 视频理解 */
+export type ModelCapability = 'text' | 'vision' | 'video'
+
 export interface ModelProfile {
   name: string
   base_url: string
@@ -533,6 +692,8 @@ export interface ModelProfile {
   context_window: number
   /** 计费权重：1 = 按原始 tokens 计费，2 = 同样 tokens 扣 2 倍额度 */
   credit_weight?: number
+  /** 该模型实际支持的能力；缺省按文本对话处理 */
+  capabilities?: ModelCapability[]
   api_key?: string
   api_key_masked?: string
   configured?: boolean
@@ -549,6 +710,8 @@ export interface ModelListResult {
   ok: boolean
   models: string[]
   error: string
+  /** 服务商 /models 返回的能力元数据（模型 ID → 能力列表）；无元数据时为空对象 */
+  capabilities?: Record<string, ModelCapability[]>
 }
 
 export interface SettingsUpdate {
@@ -559,6 +722,7 @@ export interface SettingsUpdate {
   llm_models?: ModelProfile[]
   llm_active_model?: string
   llm_vision_profile?: string
+  llm_video_profile?: string
   llm_web_profile?: string
   llm_fallback_profile?: string
   web_search_enabled?: boolean
@@ -659,6 +823,19 @@ export interface ScheduledTaskPayload {
 
 export interface TaskListResponse {
   items: ScheduledTask[]
+}
+
+/** /tasks/{id}/ai-fix 的返回：AI 诊断 + 后端实际执行的修复记录 */
+export interface TaskFixResult {
+  fixed: boolean
+  action: 'start_mock_service' | 'repair_script' | 'retry_task' | 'manual' | 'none' | string
+  diagnosis: string
+  fix_summary: string
+  suggestion: string
+  actions: string[]
+  retried: boolean
+  ai_used?: boolean
+  task: ScheduledTask
 }
 
 /** 回收站中的定时任务 */
@@ -785,6 +962,9 @@ export interface DashboardAnomaly {
   object: string
   value: number
   threshold: number
+  threshold_op?: string
+  /** consistency 表示口径不一致（计算值与公式不符），区别于阈值异常 */
+  kind?: string
   level: AnomalyLevel
   ratio: number | null
   unit?: string
@@ -801,6 +981,8 @@ export interface DashboardSummary {
   channels: ChannelStat[]
   plans: PlanStat[]
   anomalies: DashboardAnomaly[]
+  /** 启用中的投放目标在当前区间的达成情况（后端未返回时为空数组） */
+  targets?: TargetEvaluation[]
 }
 
 /* ---------- 评估报告 ---------- */
@@ -920,6 +1102,57 @@ export interface ImportedColumn {
   name: string
   type: string
   original: string
+}
+
+/** 导入列映射项：原始列名 → 目标字段名，hit 为识别方式（dict/existing/identifier/fallback/custom） */
+export interface ImportMappingItem {
+  original: string
+  name: string
+  hit: string
+}
+
+/** 导入预览里的数据质量自检明细 */
+export interface ImportPreviewQuality {
+  data_rows: number
+  date_start: string
+  date_end: string
+  missing_date_rows: number
+  invalid_date_rows: number
+  future_date_rows: number
+  missing_days: number
+  duplicate_rows: number
+  invalid_numeric: { field: string; label: string; count: number }[]
+  negative_values: { field: string; label: string; count: number }[]
+}
+
+/** 导入预览里的合并覆盖预估：目标表在这些日期已有多少行旧数据 */
+export interface ImportPreviewOverlap {
+  table_name: string
+  rows: number
+  dates: string[]
+}
+
+/** 导入前预览结果：多 Sheet、表头行建议、列映射建议、合计行检测与样例 */
+export interface ImportFilePreview {
+  filename: string
+  kind: string
+  sheets: { name: string }[]
+  sheet: string
+  header_row: number
+  header_row_guessed: boolean
+  raw_rows: (string | number | boolean | null)[][]
+  columns: string[]
+  mapping: ImportMappingItem[]
+  sample_rows: (string | number | boolean | null)[][]
+  row_count: number
+  data_rows: number
+  total_rows: number
+  date_column: string | null
+  /** 数据质量自检结果（旧后端可能不返回） */
+  quality?: ImportPreviewQuality
+  /** 合并导入覆盖旧数据预估（未指定平台/目标表或表不存在时为 null） */
+  overlap?: ImportPreviewOverlap | null
+  warnings: string[]
 }
 
 export interface ImportResult {
@@ -1309,6 +1542,17 @@ export interface QualityNodeTime {
   p95_ms: number
 }
 
+export interface QualityVisionRecheckMetrics {
+  count: number
+  updated: number
+  triggered: number
+  reused: number
+  failure_count: number
+  failure_rate: number
+  avg_ms: number
+  avg_tokens: number
+}
+
 export interface QualityTraceMetrics {
   enabled: boolean
   turns: number
@@ -1325,6 +1569,7 @@ export interface QualityTraceMetrics {
   shapes: Record<string, number>
   intents: Record<string, number>
   nodes: QualityNodeTime[]
+  vision_recheck?: QualityVisionRecheckMetrics
 }
 
 export interface FollowupQualityStats {
@@ -1457,6 +1702,8 @@ export interface AuthConfig {
   register_invite_required?: boolean
   /** 1 积分对应的 token 数（默认 10,000） */
   tokens_per_credit?: number
+  /** 本轮部署标识：变化即代表重新部署过，前端会重新展示一次新手引导 */
+  deploy_id?: string
 }
 
 /** 单轮 AI 对话的积分扣费明细（随 chat / stream 最终结果回传） */
@@ -1592,4 +1839,290 @@ export interface AuthUserUpdatePayload {
   status?: AuthStatus
   password?: string
   org_id?: string
+}
+
+/* ---------- 投放目标 / 预算与达成率 ---------- */
+
+export interface TargetItem {
+  id: string
+  name: string
+  description: string
+  metric: string
+  op: string
+  target_value: number
+  scope_type: string
+  scope_value: string
+  period_type: string
+  start_date: string | null
+  end_date: string | null
+  note: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface TargetEvaluation {
+  id: string
+  name: string
+  metric: string
+  metric_label: string
+  unit: string
+  op: string
+  target_value: number
+  target_text: string
+  scope_type: string
+  scope_value: string
+  scope_label: string
+  period_type: string
+  period_label: string
+  period_start: string
+  period_end: string
+  note: string
+  actual: number | null
+  actual_text: string
+  achieved: boolean
+  status: 'achieved' | 'behind' | 'no_data' | 'error' | string
+  pct: number | null
+  gap_value: number | null
+  gap_text: string
+  data_end: string | null
+  /** 按当前节奏线性外推的周期末预测；无数据时为 null */
+  projection?: TargetTrendProjection | null
+}
+
+export interface TargetOption {
+  value: string
+  label: string
+  unit?: string
+  default_op?: string
+}
+
+export interface TargetsOverview {
+  targets: TargetItem[]
+  metrics: { value: string; label: string; unit: string; default_op: string }[]
+  ops: TargetOption[]
+  scopes: TargetOption[]
+  periods: TargetOption[]
+  channels: TargetOption[]
+}
+
+export interface TargetPayload {
+  name?: string
+  metric: string
+  op: string
+  target_value: number
+  scope_type: string
+  scope_value?: string
+  period_type: string
+  start_date?: string | null
+  end_date?: string | null
+  note?: string
+  enabled?: boolean
+}
+
+/* ---------- 业务指标主动巡检 ---------- */
+
+export interface MetricAlertRule {
+  id: string
+  name: string
+  description: string
+  metric: string
+  op: string
+  threshold: number
+  scope_type: string
+  scope_value: string
+  consecutive_days: number
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface MetricAlertBreach {
+  rule_id: string
+  rule_name: string
+  metric: string
+  metric_label: string
+  op: string
+  threshold: number
+  threshold_text: string
+  scope_type: string
+  scope_value: string
+  object_name: string
+  data_date: string
+  streak: number
+  value: number | null
+  value_text: string
+  message: string
+  alerted?: boolean
+}
+
+export interface MetricAlertLastResult {
+  checked_at: string
+  today?: string
+  data_date: string
+  breaches: MetricAlertBreach[]
+  notified: number
+  new_count?: number
+  rule_count?: number
+  error?: string
+  skipped?: boolean
+}
+
+export interface MetricAlertHistoryItem {
+  checked_at: string
+  data_date: string
+  breach_count: number
+  notified: number
+  messages: string[]
+  error?: string
+}
+
+export interface MetricAlertsOverview {
+  rules: MetricAlertRule[]
+  last_result: MetricAlertLastResult | null
+  history: MetricAlertHistoryItem[]
+  metrics: { value: string; label: string; unit: string }[]
+  ops: { value: string; label: string }[]
+  scopes: { value: string; label: string }[]
+  channels: { value: string; label: string }[]
+}
+
+export interface MetricAlertPayload {
+  name?: string
+  metric: string
+  op: string
+  threshold: number
+  scope_type: string
+  scope_value?: string
+  consecutive_days: number
+  enabled?: boolean
+}
+
+/* ---------- 定时投放简报（日报 / 周报） ---------- */
+
+export interface DigestSubscription {
+  enabled: boolean
+  frequency: string
+  time: string
+  weekday: number
+}
+
+export interface DigestOption {
+  value: string | number
+  label: string
+}
+
+export interface DigestResult {
+  ok: boolean
+  title: string
+  detail: string
+  frequency?: string
+  frequency_label?: string
+  start_date?: string
+  end_date?: string
+  sent_at?: string
+  notified_count?: number
+  generated_at?: string
+}
+
+export interface DigestHistoryItem {
+  sent_at: string
+  date: string
+  title: string
+  frequency: string
+  notified_count: number
+}
+
+export interface DigestOverview {
+  subscription: DigestSubscription
+  frequencies: DigestOption[]
+  weekdays: DigestOption[]
+  last_result: DigestResult | null
+  last_sent_date: string
+  history: DigestHistoryItem[]
+}
+
+export interface DigestSubscriptionPayload {
+  enabled: boolean
+  frequency: string
+  time: string
+  weekday: number
+}
+
+/* ---------- 目标达成趋势 ---------- */
+
+export interface TargetTrendPoint {
+  date: string
+  actual: number
+  actual_text: string
+  pct: number | null
+  achieved: boolean
+}
+
+export interface TargetTrendProjection {
+  days_total: number
+  days_elapsed: number
+  days_left: number
+  value: number
+  value_text: string
+  pct: number | null
+  will_achieve: boolean
+  finished: boolean
+  text: string
+}
+
+export interface TargetTrend {
+  id: string
+  name: string
+  metric: string
+  metric_label: string
+  unit: string
+  op: string
+  target_value: number
+  target_text: string
+  period_type: string
+  period_label: string
+  period_start: string
+  period_end: string
+  scope_type: string
+  scope_value: string
+  scope_label: string
+  points: TargetTrendPoint[]
+  projection: TargetTrendProjection | null
+}
+
+/* ---------- 导入批次记录与撤销 ---------- */
+
+export interface ImportBatchItem {
+  id: string
+  created_at: string
+  operator: string
+  filename: string
+  sheet_name: string
+  table_name: string
+  display_name: string
+  platform: string
+  mode: string
+  mode_label: string
+  imported_rows: number
+  replaced_rows: number
+  total_rows: number
+  dates: string[]
+  has_backup: boolean
+  can_undo: boolean
+  undo_reason: string
+  undone: boolean
+  undone_at: string
+}
+
+export interface ImportBatchUndoResult {
+  ok: boolean
+  batch_id: string
+  table_name: string
+  mode: string
+  mode_label: string
+  removed_rows: number
+  restored_rows: number
+  dates: string[]
+  undone_at: string
 }

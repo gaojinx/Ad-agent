@@ -1,15 +1,23 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 
-import { ArrowDown } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
+import ExportDropdown from '@/components/common/ExportDropdown.vue'
 import {
   EXPORT_LABELS,
   exportTable,
   type ExportColumn,
   type ExportFormat,
 } from '@/utils/exportFile'
+
+const EXPORT_OPTIONS: { value: ExportFormat; label: string; divided?: boolean }[] = [
+  { value: 'xlsx', label: 'Excel 表格（.xlsx）' },
+  { value: 'csv', label: 'CSV（.csv）' },
+  { value: 'json', label: 'JSON（.json）' },
+  { value: 'docx', label: 'Word 文档（.docx）', divided: true },
+  { value: 'pdf', label: 'PDF（.pdf）' },
+]
 
 const props = withDefaults(
   defineProps<{
@@ -66,20 +74,14 @@ async function onCommand(command: string | number | object): Promise<void> {
   <span v-if="!rows.length && !report" class="export-empty" title="当前没有可导出的数据或报告">
     暂无可导出内容
   </span>
-  <el-dropdown v-else trigger="click" :disabled="exporting" @command="onCommand">
-    <el-button :size="size" :loading="exporting" :disabled="exporting">
-      导出
-      <el-icon class="el-icon--right"><ArrowDown /></el-icon>
-    </el-button>
-    <template #dropdown>
-      <el-dropdown-menu>
-        <el-dropdown-item command="xlsx">Excel 表格（.xlsx）</el-dropdown-item>
-        <el-dropdown-item command="csv">CSV（.csv）</el-dropdown-item>
-        <el-dropdown-item divided command="docx">Word 文档（.docx）</el-dropdown-item>
-        <el-dropdown-item command="pdf">PDF（.pdf）</el-dropdown-item>
-      </el-dropdown-menu>
-    </template>
-  </el-dropdown>
+  <ExportDropdown
+    v-else
+    :options="EXPORT_OPTIONS"
+    :loading="exporting"
+    :disabled="exporting"
+    :size="size"
+    @command="onCommand"
+  />
 </template>
 
 <style scoped>

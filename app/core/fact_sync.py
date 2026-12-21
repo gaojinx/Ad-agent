@@ -337,3 +337,32 @@ def sync_all(*, force: bool = False) -> list[dict[str, Any]]:
             logger.warning("fact sync failed for %s: %s", table, exc)
             results.append({"table": str(table), "rows": 0, "skipped": True, "reason": str(exc)[:120]})
     return results
+
+
+def remove_source(table_name: str, *, dates: list[str] | None = None) -> int:
+    """删除某张导入表写入 ad_stat 的来源行（撤销导入 / 删除导入表时调用）。
+
+    dates 为空表示删除该来源的全部日期；否则只删指定日期。返回受影响行数。
+    """
+    table = (table_name or "").strip().lower()
+    if not table:
+        return 0
+    engine = db.get_rw_engine()
+    with engine.begin() as conn:
+        _ensure_source_column(conn)
+        if dates:
+            params = {f"d{index}": value for index, value in enumerate(dates)}
+            placeholders = ", ".join(f":{key}" for key in params)
+            result = conn.execute(
+                text(
+                    "DELETE FROM ad_stat WHERE source_table = :s "
+                    f"AND stat_date IN ({placeholders})"
+                ),
+                {"s": table, **params},
+            )
+        else:
+            result = conn.execute(
+                text("DELETE FROM ad_stat WHERE source_table = :s"), {"s": table}
+            )
+    invalidate_analysis_caches()
+    return int(getattr(result, "rowcount", 0) or 0)

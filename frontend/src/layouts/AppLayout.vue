@@ -26,7 +26,7 @@ const focusSection = ref<'search' | 'files' | 'summary' | null>(null)
 const route = useRoute()
 const isMobile = useIsMobile()
 const authStore = useAuthStore()
-/** 新手指引：仅账号首次成功登录后展示一次；单机模式（未开启登录）按浏览器展示一次 */
+/** 新手指引：仅账号首次成功登录后展示一次；单机模式按偏好展示一次，重新部署不再重复弹出 */
 const showOnboarding = ref(false)
 
 function dismissOnboarding(): void {
@@ -170,7 +170,8 @@ onMounted(() => {
   if (authStore.authEnabled) {
     const userId = authStore.user?.id || ''
     const seen = Boolean(preferences.prefs.onboarding_seen)
-    if (pendingUserId && userId && pendingUserId === userId && !seen) {
+    const firstLoginPending = Boolean(pendingUserId && userId && pendingUserId === userId && !seen)
+    if (firstLoginPending) {
       showOnboarding.value = true
     }
   } else if (!preferences.prefs.onboarding_seen) {
@@ -180,6 +181,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('ad-agent:start-onboarding', onStartOnboardingEvent)
+  // 拖拽中途卸载（如会话过期切走布局）：清理挂在 window 上的 pointer 监听
+  window.removeEventListener('pointermove', onCapsulePointerMove)
+  window.removeEventListener('pointerup', onCapsulePointerUp)
   clearSkeletonTimer()
   stopBeforeEach()
   stopAfterEach()
@@ -257,6 +261,7 @@ onBeforeUnmount(() => {
               placement="left"
               :show-after="0"
               :hide-after="0"
+              :enterable="false"
             >
               <button class="rail-btn" :aria-label="item.title" @click="expandTo(item.key)">
                 <el-icon :size="16"><component :is="item.icon" /></el-icon>

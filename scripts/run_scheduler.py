@@ -43,8 +43,8 @@ async def _main() -> None:
         logging.getLogger("ad_agent.scheduler_worker").info(
             "独立调度进程启动（Web 侧 SCHEDULER_IN_WEB=false）"
         )
-    scheduler.start()
-    folder_watch.start()
+    if scheduler.start():
+        folder_watch.start()
     try:
         usage.prune_old_traces(settings.log_retention_days)
     except Exception:  # 清理失败不阻断启动

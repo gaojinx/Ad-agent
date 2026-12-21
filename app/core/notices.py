@@ -28,7 +28,7 @@ _ensure_lock = threading.Lock()
 _memory: dict[str, list[dict[str, Any]]] = {}
 _memory_lock = threading.Lock()
 
-_ALLOWED_KINDS = {"anomaly", "error", "skill"}
+_ALLOWED_KINDS = {"anomaly", "error", "skill", "digest"}
 
 
 def _rw_engine():
@@ -159,11 +159,14 @@ def add_notice(
 
     try:
         with _rw_engine().begin() as conn:
+            # 主键是客户端可传的 id：仅当记录归属同一 owner 时才覆盖，避免越过账号改写他人通知
             conn.execute(
                 text(
                     f"INSERT INTO {_TABLE} (id, owner_id, kind, title, detail, read_flag, created_at) "
                     "VALUES (:id, :owner, :kind, :title, :detail, 0, :created_at) "
-                    "ON DUPLICATE KEY UPDATE title = VALUES(title)"
+                    "ON DUPLICATE KEY UPDATE "
+                    "title = IF(owner_id = VALUES(owner_id), VALUES(title), title), "
+                    "detail = IF(owner_id = VALUES(owner_id), VALUES(detail), detail)"
                 ),
                 {
                     "id": notice["id"],

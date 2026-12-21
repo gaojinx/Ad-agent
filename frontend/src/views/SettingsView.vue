@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
@@ -11,6 +11,7 @@ import {
   Picture,
   Plus,
   SwitchButton,
+  VideoCamera,
   VideoPlay,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -25,6 +26,7 @@ import {
 import { ApiError, setSettingsToken } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import type {
+  ModelCapability,
   ModelProfile,
   SettingsResponse,
   SettingsUpdate,
@@ -40,6 +42,7 @@ const models = ref<ModelProfile[]>([])
 const activeModel = ref('')
 /** 模型角色：引用 models 中的配置名；视觉/联网留空沿用主模型，兜底留空不启用 */
 const visionProfile = ref('')
+const videoProfile = ref('')
 const webProfile = ref('')
 const fallbackProfile = ref('')
 
@@ -70,8 +73,31 @@ const editingIndex = ref(-1)
 const addForRole = ref<'' | 'web'>('')
 const presetPick = ref('')
 const modelOptions = ref<string[]>([])
+const modelListFetched = ref(false)
 const fetchingModels = ref(false)
-const draft = reactive<ModelProfile>({
+const modelPopperOptions = { strategy: 'fixed' as const }
+const CAPABILITY_KEYS: ModelCapability[] = ['text', 'vision', 'video']
+const CAPABILITY_META: Record<
+  ModelCapability,
+  { label: string; short: string; description: string }
+> = {
+  text: { label: '文本对话', short: '文本', description: '主模型、联网模型、兜底模型需要' },
+  vision: { label: '图片理解（视觉）', short: '视觉', description: '图片解析视觉模型需要' },
+  video: { label: '视频理解', short: '视频', description: '视频读取模型需要，勾选后自动包含视觉' },
+}
+/** 按常见模型名推断视觉/视频能力，仅作新建/改名时的默认建议，用户可手动调整。 */
+const VISION_MODEL_PATTERN =
+  /(^|[-_/])vl([-_]|$)|vision|omni|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4-turbo|gpt-5|(^|[-_/])o[134](-|$)|gemini|claude|doubao-seed|glm-4(?:\.\d+)?v|step-1[vo]|llava|pixtral|internvl|minicpm-v|kimi-latest|flash/i
+const VIDEO_MODEL_PATTERN = /gemini|omni|video/i
+
+/** 从服务商 /models 元数据拿到的能力提示（模型名 → 能力），优先于模型名规则。 */
+const modelCapabilityHints = ref<Record<string, ModelCapability[]>>({})
+const capabilityNote = ref('')
+
+let autoFetchTimer: number | undefined
+let lastAutoFetchKey = ''
+let modelFetchRequestId = 0
+const draft = reactive<ModelProfile & { capabilities: ModelCapability[] }>({
   name: '',
   base_url: '',
   model: '',
@@ -79,7 +105,87 @@ const draft = reactive<ModelProfile>({
   context_window: 512000,
   credit_weight: 1,
   api_key: '',
+  capabilities: ['text'],
 })
+/** 用户手动改过能力勾选后，切换模型名不再覆盖。 */
+const capabilityManual = ref(false)
+
+function normalizeCapabilities(raw: ModelCapability[] | undefined): ModelCapability[] {
+  const picked = new Set(raw || [])
+  if (!picked.size) picked.add('text')
+  if (picked.has('video')) picked.add('vision')
+  return CAPABILITY_KEYS.filter((key) => picked.has(key))
+}
+
+function capabilitiesOf(model: ModelProfile | undefined): ModelCapability[] {
+  return normalizeCapabilities(model?.capabilities)
+}
+
+function hasCapability(model: ModelProfile | undefined, capability: ModelCapability): boolean {
+  return !!model && capabilitiesOf(model).includes(capability)
+}
+
+/** 识别优先级：拉取到服务商元数据 → 模型名（model 字段）规则 → 默认文本对话；不看配置名称。 */
+function detectCapabilities(modelNameRaw: string): {
+  capabilities: ModelCapability[]
+  source: 'metadata' | 'name' | 'default'
+} {
+  const value = modelNameRaw.trim()
+  const hint = modelCapabilityHints.value[value]
+  if (hint?.length) {
+    return { capabilities: normalizeCapabilities(hint), source: 'metadata' }
+  }
+  if (!value) return { capabilities: ['text'], source: 'default' }
+  const picked = new Set<ModelCapability>(['text'])
+  if (VISION_MODEL_PATTERN.test(value)) picked.add('vision')
+  if (VIDEO_MODEL_PATTERN.test(value)) {
+    picked.add('vision')
+    picked.add('video')
+  }
+  const capabilities = CAPABILITY_KEYS.filter((key) => picked.has(key))
+  return { capabilities, source: capabilities.length > 1 ? 'name' : 'default' }
+}
+
+/** 把识别结果写回表单并记录来源说明；用户仍可手动勾选覆盖。 */
+function applyDetectedCapabilities(modelNameRaw: string, announce = false): void {
+  const result = detectCapabilities(modelNameRaw)
+  draft.capabilities = result.capabilities
+  capabilityManual.value = false
+  const labels = result.capabilities.map((key) => CAPABILITY_META[key].label).join('、')
+  if (result.source === 'metadata') {
+    capabilityNote.value = `已按模型「${modelNameRaw.trim()}」的服务商元数据自动识别：${labels}`
+  } else if (result.source === 'name') {
+    capabilityNote.value = `已按模型名「${modelNameRaw.trim()}」自动识别：${labels}`
+  } else {
+    capabilityNote.value = `模型「${modelNameRaw.trim() || '未填写'}」未识别到视觉/视频特征，默认：${labels}（可手动勾选）`
+  }
+  if (!announce) return
+  if (result.source === 'metadata') {
+    ElMessage.success(`已按服务商元数据识别：${labels}`)
+  } else if (result.source === 'name') {
+    ElMessage.success(`已按模型名识别：${labels}，请确认是否符合实际`)
+  } else {
+    ElMessage.info(`未识别到视觉/视频特征，已默认选择：${labels}，可手动勾选`)
+  }
+}
+
+function redetectCapabilities(): void {
+  if (!draft.model.trim()) {
+    ElMessage.warning('请先在「模型名」中选择或填写模型，自动识别依据的是模型名而不是配置名称')
+    return
+  }
+  applyDetectedCapabilities(draft.model, true)
+}
+
+const textModels = computed(() => models.value.filter((item) => hasCapability(item, 'text')))
+const visionModels = computed(() => models.value.filter((item) => hasCapability(item, 'vision')))
+const videoModels = computed(() => models.value.filter((item) => hasCapability(item, 'video')))
+
+function roleLacksCapability(profileName: string, capability: ModelCapability): boolean {
+  if (!profileName) return false
+  const profile = profileByName(profileName)
+  return !!profile && !hasCapability(profile, capability)
+}
 
 const configuredCount = computed(
   () =>
@@ -436,6 +542,7 @@ function onPresetPick(key: string): void {
     autoFilledName.value = draft.name
   }
   if (preset.models?.length) draft.model = preset.models[0]
+  if (!capabilityManual.value) applyDetectedCapabilities(draft.model)
   maybeAutoFetchModels()
 }
 
@@ -463,12 +570,28 @@ function applyProviderPreset(preset: ProviderPreset): void {
 }
 
 function onModelNameChange(value: unknown): void {
+  const modelName = String(value ?? '')
+  if (!capabilityManual.value) applyDetectedCapabilities(modelName)
   if (editingIndex.value >= 0) return
-  const preset = presetByModelName(String(value ?? ''))
+  const preset = presetByModelName(modelName)
   if (preset) {
     presetPick.value = preset.key
     applyProviderPreset(preset)
   }
+}
+
+/** 手动调整能力勾选：视频理解自动包含视觉；不允许全部取消。 */
+function onCapabilitiesChange(value: Array<string | number | boolean>): void {
+  capabilityManual.value = true
+  const picked = new Set(
+    (value || [])
+      .map((item) => String(item))
+      .filter((item): item is ModelCapability => CAPABILITY_KEYS.includes(item as ModelCapability)),
+  )
+  if (picked.has('video')) picked.add('vision')
+  if (!picked.size) picked.add('text')
+  draft.capabilities = CAPABILITY_KEYS.filter((key) => picked.has(key))
+  capabilityNote.value = '已手动调整，切换模型名前不会被自动识别覆盖'
 }
 
 function onBaseUrlChange(): void {
@@ -503,12 +626,14 @@ function formSnapshot(): string {
       timeout_sec: item.timeout_sec,
       context_window: item.context_window,
       credit_weight: item.credit_weight ?? 1,
+      capabilities: capabilitiesOf(item),
       api_key: item.api_key ?? '',
       api_key_masked: item.api_key_masked ?? '',
       configured: item.configured ?? false,
     })),
     activeModel: activeModel.value,
     visionProfile: visionProfile.value,
+    videoProfile: videoProfile.value,
     webProfile: webProfile.value,
     fallbackProfile: fallbackProfile.value,
     webSearchEnabled: webSearchEnabled.value,
@@ -530,6 +655,7 @@ function applySettings(data: SettingsResponse): void {
     ...item,
     context_window: Number(item.context_window) || data.llm_context_window || 128000,
     credit_weight: Number(item.credit_weight) > 0 ? Number(item.credit_weight) : 1,
+    capabilities: normalizeCapabilities(item.capabilities),
     api_key: '',
   }))
   if (!models.value.length) {
@@ -541,6 +667,7 @@ function applySettings(data: SettingsResponse): void {
         timeout_sec: data.llm_timeout_sec,
         context_window: data.llm_context_window || 128000,
         credit_weight: 1,
+        capabilities: ['text'],
         api_key: '',
         api_key_masked: data.llm_api_key_masked,
       },
@@ -548,13 +675,29 @@ function applySettings(data: SettingsResponse): void {
   }
   activeModel.value = data.llm_active_model || models.value[0]?.name || ''
   const names = new Set(models.value.map((item) => item.name))
-  visionProfile.value = names.has(data.llm_vision_profile) ? data.llm_vision_profile : ''
-  webProfile.value = names.has(data.llm_web_profile) ? data.llm_web_profile : ''
-  const savedFallback = names.has(data.llm_fallback_profile)
-    ? data.llm_fallback_profile
-    : ''
+  // 历史配置可能残留失效角色（例如视觉模型指向已不支持视觉的档位）：加载时自动视为“沿用现有配置”，
+  // 保存时把清空后的值写回后端，避免切换主模型一直被旧角色校验拦住
+  const droppedRoles: string[] = []
+  const pickRole = (saved: string, capability: ModelCapability, label: string): string => {
+    if (!saved || !names.has(saved)) return ''
+    const profile = models.value.find((item) => item.name === saved)
+    if (!hasCapability(profile, capability)) {
+      droppedRoles.push(`${label}「${saved}」`)
+      return ''
+    }
+    return saved
+  }
+  visionProfile.value = pickRole(data.llm_vision_profile, 'vision', '视觉模型')
+  videoProfile.value = pickRole(data.llm_video_profile || '', 'video', '视频读取模型')
+  webProfile.value = pickRole(data.llm_web_profile || '', 'text', '联网模型')
+  const savedFallback = pickRole(data.llm_fallback_profile || '', 'text', '兜底模型')
   fallbackProfile.value =
     savedFallback && savedFallback !== activeModel.value ? savedFallback : ''
+  if (droppedRoles.length) {
+    ElMessage.warning(
+      `${droppedRoles.join('、')}未标识对应能力，已自动改为沿用配置，保存后生效`,
+    )
+  }
   webSearchEnabled.value = data.web_search_enabled !== false
   webSearchProvider.value = data.web_search_provider || 'bocha'
   webSearchKeys.bocha = ''
@@ -629,7 +772,27 @@ function validateModels(): string | null {
     }
   }
   if (!names.has(activeModel.value)) return '请选择一个当前使用的模型'
+  const roleIssues = [
+    roleCapabilityError(activeModel.value, 'text', '当前使用模型'),
+    roleCapabilityError(visionProfile.value, 'vision', '视觉模型'),
+    roleCapabilityError(videoProfile.value, 'video', '视频读取模型'),
+    roleCapabilityError(webProfile.value, 'text', '联网模型'),
+    roleCapabilityError(fallbackProfile.value, 'text', '兜底模型'),
+  ].filter((item): item is string => !!item)
+  if (roleIssues.length) return roleIssues[0]
   return null
+}
+
+/** 角色指向的模型缺少对应能力时返回错误提示；角色留空或模型不存在时不拦截。 */
+function roleCapabilityError(
+  profileName: string,
+  capability: ModelCapability,
+  roleLabel: string,
+): string | null {
+  if (!profileName) return null
+  const profile = profileByName(profileName)
+  if (!profile || hasCapability(profile, capability)) return null
+  return `${roleLabel}「${profileName}」未标识支持「${CAPABILITY_META[capability].label}」，请在对应模型编辑中勾选该能力，或更换模型`
 }
 
 async function runSettingsAction(action: () => Promise<void>): Promise<void> {
@@ -659,12 +822,14 @@ async function save(): Promise<void> {
       timeout_sec: item.timeout_sec,
       context_window: item.context_window,
       credit_weight: Number(item.credit_weight) || 1,
+      capabilities: capabilitiesOf(item),
       api_key: item.api_key?.trim() ? item.api_key.trim() : undefined,
       api_key_masked: item.api_key_masked,
       configured: item.configured,
     })),
     llm_active_model: activeModel.value,
     llm_vision_profile: visionProfile.value,
+    llm_video_profile: videoProfile.value,
     llm_web_profile: webProfile.value,
     llm_fallback_profile: fallbackProfile.value,
     web_search_enabled: webSearchEnabled.value,
@@ -755,7 +920,19 @@ async function testWebSearch(): Promise<void> {
   testingSearch.value = false
 }
 
+/** 每次打开/关闭模型弹窗时清掉上一轮拉取，避免定时器或迟到响应写到新弹窗。 */
+function resetModelFetcher(): void {
+  if (autoFetchTimer !== undefined) {
+    window.clearTimeout(autoFetchTimer)
+    autoFetchTimer = undefined
+  }
+  lastAutoFetchKey = ''
+  modelFetchRequestId += 1
+  fetchingModels.value = false
+}
+
 function openAddModel(forRole: '' | 'web' = ''): void {
+  resetModelFetcher()
   addForRole.value = forRole
   editingIndex.value = -1
   presetPick.value = ''
@@ -766,7 +943,12 @@ function openAddModel(forRole: '' | 'web' = ''): void {
   draft.context_window = 512000
   draft.credit_weight = 1
   draft.api_key = ''
+  draft.capabilities = ['text']
+  capabilityManual.value = false
+  modelCapabilityHints.value = {}
+  capabilityNote.value = ''
   modelOptions.value = []
+  modelListFetched.value = false
   contextWindowManual.value = false
   autoFilledBaseUrl.value = ''
   autoFilledName.value = ''
@@ -776,6 +958,7 @@ function openAddModel(forRole: '' | 'web' = ''): void {
 function openEditModel(index: number): void {
   const target = models.value[index]
   if (!target) return
+  resetModelFetcher()
   addForRole.value = ''
   editingIndex.value = index
   draft.name = target.name
@@ -785,7 +968,12 @@ function openEditModel(index: number): void {
   draft.context_window = target.context_window || settings.value?.llm_context_window || 512000
   draft.credit_weight = Number(target.credit_weight) > 0 ? Number(target.credit_weight) : 1
   draft.api_key = ''
+  draft.capabilities = [...capabilitiesOf(target)]
+  capabilityManual.value = false
+  modelCapabilityHints.value = {}
+  capabilityNote.value = ''
   modelOptions.value = target.model ? [target.model] : []
+  modelListFetched.value = false
   autoFilledBaseUrl.value = ''
   autoFilledName.value = ''
   const detected = presetByModelName(target.model) || presetByBaseUrl(target.base_url)
@@ -793,11 +981,16 @@ function openEditModel(index: number): void {
   editorVisible.value = true
 }
 
-/** 自动拉取只在信息齐备时静默进行，失败不打扰用户手动填写。 */
-let autoFetchTimer: number | undefined
-let lastAutoFetchKey = ''
+/** 点击候选模型列表中的模型，直接写回模型名并联动厂商预设。 */
+function selectModelOption(name: string): void {
+  if (!name || draft.model === name) return
+  draft.model = name
+  onModelNameChange(name)
+}
 
+/** 自动拉取只在信息齐备时静默进行，失败不打扰用户手动填写。 */
 async function fetchModelOptions(options: { silent?: boolean } = {}): Promise<void> {
+  if (fetchingModels.value) return
   const baseUrl = draft.base_url.trim()
   if (!/^https?:\/\//i.test(baseUrl)) {
     if (!options.silent) ElMessage.warning('请先填写 Base URL')
@@ -809,6 +1002,7 @@ async function fetchModelOptions(options: { silent?: boolean } = {}): Promise<vo
     return
   }
 
+  const requestId = ++modelFetchRequestId
   fetchingModels.value = true
   try {
     let result: Awaited<ReturnType<typeof listSettingsModels>> | undefined
@@ -820,20 +1014,31 @@ async function fetchModelOptions(options: { silent?: boolean } = {}): Promise<vo
           editingIndex.value >= 0 ? models.value[editingIndex.value]?.name : undefined,
       })
     })
+    if (requestId !== modelFetchRequestId) return
     if (!result) return
-    if (!result.ok || !result.models.length) {
+    const fetched = Array.from(
+      new Set(result.models.map((item) => String(item).trim()).filter(Boolean)),
+    )
+    if (!result.ok || !fetched.length) {
       if (!options.silent) ElMessage.warning(result.error || '未获取到模型列表，请手动填写模型名')
       return
     }
     const current = draft.model.trim()
-    modelOptions.value =
-      current && !result.models.includes(current) ? [current, ...result.models] : result.models
-    if (!current) draft.model = result.models[0]
+    modelOptions.value = current && !fetched.includes(current) ? [current, ...fetched] : fetched
+    modelCapabilityHints.value = result.capabilities || {}
+    modelListFetched.value = true
+    if (!current) {
+      draft.model = fetched[0]
+      if (!capabilityManual.value) applyDetectedCapabilities(draft.model)
+    } else if (!capabilityManual.value) {
+      // 列表拉回后拿到了服务商元数据，用更可靠的元数据刷新一次当前模型能力
+      applyDetectedCapabilities(current)
+    }
     if (!options.silent) {
-      ElMessage.success(`已获取 ${result.models.length} 个模型，可从下拉列表选择`)
+      ElMessage.success(`已获取 ${fetched.length} 个模型，可从下方列表或下拉框选择`)
     }
   } finally {
-    fetchingModels.value = false
+    if (requestId === modelFetchRequestId) fetchingModels.value = false
   }
 }
 
@@ -848,8 +1053,10 @@ function maybeAutoFetchModels(): void {
   const key = `${baseUrl}|${apiKey || 'saved'}|${editingIndex.value}`
   if (key === lastAutoFetchKey) return
   lastAutoFetchKey = key
-  window.clearTimeout(autoFetchTimer)
+  if (autoFetchTimer !== undefined) window.clearTimeout(autoFetchTimer)
   autoFetchTimer = window.setTimeout(() => {
+    autoFetchTimer = undefined
+    if (!editorVisible.value || fetchingModels.value || modelOptions.value.length) return
     void fetchModelOptions({ silent: true })
   }, 600)
 }
@@ -870,6 +1077,9 @@ function validateDraft(): string | null {
   if (!(Number(draft.credit_weight) >= 0.1) || Number(draft.credit_weight) > 20) {
     return '计费权重需在 0.1~20 之间'
   }
+  if (!normalizeCapabilities(draft.capabilities).length) {
+    return '至少选择一种模型支持能力'
+  }
   return null
 }
 
@@ -889,13 +1099,16 @@ function saveModel(): void {
     target.timeout_sec = draft.timeout_sec
     target.context_window = draft.context_window
     target.credit_weight = Number(draft.credit_weight) || 1
+    target.capabilities = normalizeCapabilities(draft.capabilities)
     if (draft.api_key?.trim()) target.api_key = draft.api_key.trim()
     if (activeModel.value === oldName) activeModel.value = target.name
     if (visionProfile.value === oldName) visionProfile.value = target.name
+    if (videoProfile.value === oldName) videoProfile.value = target.name
     if (webProfile.value === oldName) webProfile.value = target.name
     if (fallbackProfile.value === oldName) fallbackProfile.value = target.name
   } else {
     const addedName = draft.name.trim()
+    const addedCapabilities = normalizeCapabilities(draft.capabilities)
     models.value.push({
       name: addedName,
       base_url: draft.base_url.trim(),
@@ -903,13 +1116,18 @@ function saveModel(): void {
       timeout_sec: draft.timeout_sec,
       context_window: draft.context_window,
       credit_weight: Number(draft.credit_weight) || 1,
+      capabilities: addedCapabilities,
       api_key: draft.api_key?.trim() || '',
       api_key_masked: '',
       configured: false,
     })
     if (addForRole.value === 'web') {
-      webProfile.value = addedName
-      ElMessage.success(`已添加「${addedName}」并设为联网模型，点击右上角「保存设置」生效`)
+      if (addedCapabilities.includes('text')) {
+        webProfile.value = addedName
+        ElMessage.success(`已添加「${addedName}」并设为联网模型，点击右上角「保存设置」生效`)
+      } else {
+        ElMessage.warning(`已添加「${addedName}」，但未勾选「文本对话」能力，未设为联网模型`)
+      }
     }
   }
   addForRole.value = ''
@@ -936,6 +1154,7 @@ async function removeModel(index: number): Promise<void> {
     fallbackProfile.value = ''
   }
   if (visionProfile.value === removed?.name) visionProfile.value = ''
+  if (videoProfile.value === removed?.name) videoProfile.value = ''
   if (webProfile.value === removed?.name) webProfile.value = ''
   if (fallbackProfile.value === removed?.name) fallbackProfile.value = ''
 }
@@ -948,6 +1167,13 @@ useUnsavedGuard({
 
 onMounted(() => {
   void load()
+})
+
+onBeforeUnmount(() => {
+  if (autoFetchTimer !== undefined) {
+    window.clearTimeout(autoFetchTimer)
+    autoFetchTimer = undefined
+  }
 })
 </script>
 
@@ -997,10 +1223,23 @@ onMounted(() => {
             <div class="model-card-content">
               <div class="model-card-heading">
                 <span class="model-card-name" :title="model.name">{{ model.name }}</span>
+                <span class="model-cap-tags" aria-label="模型支持能力">
+                  <span
+                    v-for="capability in capabilitiesOf(model)"
+                    :key="capability"
+                    class="model-cap-tag"
+                    :class="`cap-${capability}`"
+                    :title="CAPABILITY_META[capability].description"
+                  >{{ CAPABILITY_META[capability].short }}</span>
+                </span>
                 <span v-if="activeModel === model.name" class="model-state-badge">
                   <el-icon><Check /></el-icon>
                   当前使用
                 </span>
+                <span
+                  v-if="activeModel === model.name && !hasCapability(model, 'text')"
+                  class="model-state-badge warn"
+                >未标识文本对话能力</span>
               </div>
               <div class="model-card-url" :title="model.base_url">{{ model.base_url }}</div>
               <div class="model-meta">
@@ -1044,6 +1283,8 @@ onMounted(() => {
               type="primary"
               plain
               class="model-switch-btn"
+              :disabled="!hasCapability(model, 'text')"
+              :title="!hasCapability(model, 'text') ? '该模型未标识支持文本对话，不能设为当前使用' : ''"
               @click="activeModel = model.name"
             >
               <el-icon><VideoPlay /></el-icon>
@@ -1063,7 +1304,8 @@ onMounted(() => {
               size="small"
               plain
               class="model-switch-btn model-fallback-btn"
-              title="主模型连续失败后自动切换到该配置"
+              :disabled="!hasCapability(model, 'text')"
+              :title="!hasCapability(model, 'text') ? '该模型未标识支持文本对话，不能设为兜底' : '主模型连续失败后自动切换到该配置'"
               @click="fallbackProfile = model.name"
             >
               设为兜底
@@ -1102,8 +1344,12 @@ onMounted(() => {
                   已指定
                 </span>
                 <span v-else class="model-state-badge neutral">沿用现有配置</span>
+                <span
+                  v-if="roleLacksCapability(visionProfile, 'vision')"
+                  class="model-state-badge warn"
+                >当前模型未标识支持视觉</span>
               </div>
-              <div class="model-card-url">需模型支持图片输入</div>
+              <div class="model-card-url">仅筛选已标识「视觉」能力的模型，用于图片解析</div>
               <div v-if="visionProfile" class="model-meta">
                 <span class="model-meta-item">
                   <span class="model-meta-label">模型</span>{{ profileByName(visionProfile)?.model || '—' }}
@@ -1118,12 +1364,12 @@ onMounted(() => {
             <el-select
               v-model="visionProfile"
               class="model-role-select"
-              placeholder="选择模型配置"
+              placeholder="选择支持视觉的模型"
               clearable
               filterable
             >
               <el-option
-                v-for="model in models"
+                v-for="model in visionModels"
                 :key="`vision-${model.name}`"
                 :label="model.name"
                 :value="model.name"
@@ -1133,6 +1379,70 @@ onMounted(() => {
                   <span class="model-role-option-model">{{ model.model }}</span>
                 </div>
               </el-option>
+              <template #empty>
+                <div class="model-role-empty">
+                  暂无已标识支持视觉的模型<br />
+                  请点击模型卡片的编辑按钮勾选「图片理解（视觉）」
+                </div>
+              </template>
+            </el-select>
+          </div>
+        </article>
+
+        <article class="model-card model-role-card" :class="{ active: !!videoProfile }">
+          <div class="model-card-main">
+            <div class="model-avatar model-role-avatar" aria-hidden="true">
+              <el-icon><VideoCamera /></el-icon>
+            </div>
+            <div class="model-card-content">
+              <div class="model-card-heading">
+                <span class="model-card-name">视频读取模型</span>
+                <span v-if="videoProfile" class="model-state-badge">
+                  <el-icon><Check /></el-icon>
+                  已指定
+                </span>
+                <span v-else class="model-state-badge neutral">沿用视觉模型 / 主模型</span>
+                <span
+                  v-if="roleLacksCapability(videoProfile, 'video')"
+                  class="model-state-badge warn"
+                >当前模型未标识支持视频</span>
+              </div>
+              <div class="model-card-url">仅筛选已标识「视频」能力的模型，用于短视频关键帧与画面文字识别</div>
+              <div v-if="videoProfile" class="model-meta">
+                <span class="model-meta-item">
+                  <span class="model-meta-label">模型</span>{{ profileByName(videoProfile)?.model || '—' }}
+                </span>
+                <span class="model-meta-item model-meta-key" :title="profileByName(videoProfile)?.base_url">
+                  <span class="model-meta-label">地址</span>{{ profileByName(videoProfile)?.base_url || '—' }}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div class="model-card-actions">
+            <el-select
+              v-model="videoProfile"
+              class="model-role-select"
+              placeholder="选择支持视频的模型"
+              clearable
+              filterable
+            >
+              <el-option
+                v-for="model in videoModels"
+                :key="`video-${model.name}`"
+                :label="model.name"
+                :value="model.name"
+              >
+                <div class="model-role-option">
+                  <span>{{ model.name }}</span>
+                  <span class="model-role-option-model">{{ model.model }}</span>
+                </div>
+              </el-option>
+              <template #empty>
+                <div class="model-role-empty">
+                  暂无已标识支持视频的模型<br />
+                  请点击模型卡片的编辑按钮勾选「视频理解」（会自动包含视觉）
+                </div>
+              </template>
             </el-select>
           </div>
         </article>
@@ -1153,8 +1463,12 @@ onMounted(() => {
                   已指定
                 </span>
                 <span v-else class="model-state-badge neutral">沿用主模型</span>
+                <span
+                  v-if="roleLacksCapability(webProfile, 'text')"
+                  class="model-state-badge warn"
+                >当前模型未标识支持文本对话</span>
               </div>
-              <div class="model-card-url">实时问题优先使用该配置，支持任意已接入模型</div>
+              <div class="model-card-url">实时问题优先使用该配置，仅筛选已标识「文本对话」能力的模型</div>
               <div v-if="webProfile" class="model-meta">
                 <span class="model-meta-item">
                   <span class="model-meta-label">模型</span>{{ profileByName(webProfile)?.model || '—' }}
@@ -1169,12 +1483,12 @@ onMounted(() => {
             <el-select
               v-model="webProfile"
               class="model-role-select"
-              placeholder="选择模型配置"
+              placeholder="选择支持文本对话的模型"
               clearable
               filterable
             >
               <el-option
-                v-for="model in models"
+                v-for="model in textModels"
                 :key="`web-${model.name}`"
                 :label="model.name"
                 :value="model.name"
@@ -1184,6 +1498,12 @@ onMounted(() => {
                   <span class="model-role-option-model">{{ model.model }}</span>
                 </div>
               </el-option>
+              <template #empty>
+                <div class="model-role-empty">
+                  暂无已标识支持文本对话的模型<br />
+                  请点击模型卡片的编辑按钮勾选「文本对话」
+                </div>
+              </template>
             </el-select>
             <el-button
               class="model-role-add"
@@ -1354,6 +1674,7 @@ onMounted(() => {
               default-first-option
               clearable
               :loading="fetchingModels"
+              :popper-options="modelPopperOptions"
               placeholder="输入或选择模型名"
               @change="onModelNameChange"
             >
@@ -1379,6 +1700,26 @@ onMounted(() => {
                 @click="fetchModelOptions()"
               >
                 {{ fetchingModels ? '获取中…' : '获取模型列表' }}
+              </button>
+            </div>
+            <div
+              v-if="modelListFetched && modelOptions.length"
+              class="model-option-list"
+              role="listbox"
+              aria-label="已获取的模型列表"
+            >
+              <button
+                v-for="item in modelOptions"
+                :key="item"
+                type="button"
+                role="option"
+                class="model-option-item"
+                :class="{ active: item === draft.model }"
+                :aria-selected="item === draft.model"
+                @click="selectModelOption(item)"
+              >
+                <span class="model-option-name">{{ item }}</span>
+                <Check v-if="item === draft.model" class="model-option-check" />
               </button>
             </div>
           </el-form-item>
@@ -1423,6 +1764,28 @@ onMounted(() => {
               />
             </el-form-item>
           </div>
+          <el-form-item label="支持能力">
+            <div class="model-cap-row">
+              <el-checkbox-group
+                v-model="draft.capabilities"
+                class="model-cap-checkboxes"
+                @change="onCapabilitiesChange"
+              >
+                <el-checkbox-button
+                  v-for="capability in CAPABILITY_KEYS"
+                  :key="capability"
+                  :value="capability"
+                >
+                  {{ CAPABILITY_META[capability].label }}
+                </el-checkbox-button>
+              </el-checkbox-group>
+              <el-button size="small" @click="redetectCapabilities">自动识别</el-button>
+            </div>
+            <div v-if="capabilityNote" class="model-cap-note">{{ capabilityNote }}</div>
+            <div class="field-hint">
+              <span>自动识别依据的是「模型名」字段（如 qwen-vl-max），不是上方配置名称；文本用于主模型/联网/兜底，视觉用于图片解析，视频用于短视频读取（勾选视频自动包含视觉）</span>
+            </div>
+          </el-form-item>
           <div class="field-hint">
             <span>可选 128K / 512K / 1M，也可直接输入数值或带单位（如 300000、1.5M）</span>
           </div>
@@ -1558,6 +1921,67 @@ onMounted(() => {
   font-weight: 600;
   line-height: 1.5;
   white-space: nowrap;
+}
+
+.model-state-badge.warn {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.model-cap-tags {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-cap-tag {
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.model-cap-tag.cap-text {
+  border-color: var(--border);
+  background: var(--app-bg);
+  color: var(--muted);
+}
+
+.model-cap-tag.cap-vision {
+  border-color: color-mix(in srgb, var(--brand) 26%, transparent);
+  background: color-mix(in srgb, var(--brand) 10%, transparent);
+  color: var(--brand);
+}
+
+.model-cap-tag.cap-video {
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
+}
+
+.model-cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.model-cap-checkboxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.model-cap-note {
+  width: 100%;
+  margin-top: 6px;
+  color: var(--brand);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .model-card-url {
@@ -1958,5 +2382,73 @@ onMounted(() => {
 :global(.model-fetch-btn:disabled) {
   opacity: 0.55;
   cursor: wait;
+}
+
+:global(.model-option-list) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  max-height: 156px;
+  margin-top: 8px;
+  padding: 8px;
+  overflow-y: auto;
+  border: 1px solid var(--border-muted);
+  border-radius: 10px;
+  background: var(--app-bg);
+  overscroll-behavior: contain;
+}
+
+:global(.model-option-item) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+}
+
+:global(.model-option-item:hover) {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+:global(.model-option-item.active) {
+  border-color: color-mix(in srgb, var(--brand) 38%, transparent);
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+:global(.model-option-name) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:global(.model-option-check) {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+@media (max-width: 560px) {
+  :global(.model-option-list) {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

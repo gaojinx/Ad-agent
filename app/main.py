@@ -6,11 +6,13 @@ import hashlib
 import json
 import logging
 import secrets
+import tempfile
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -23,12 +25,17 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from app import __version__
 from app.config import (
+    ROLE_CAPABILITY_RULES,
     active_context_window,
     active_model_profile,
     get_settings,
+    model_has_capability,
     model_profile_by_name,
     model_profiles,
+    normalize_model_capabilities,
+    role_capability_error,
     update_runtime_settings,
+    video_model_profile,
     vision_model_profile,
 )
 from app.core import auth as auth_store
@@ -39,6 +46,7 @@ from app.core import (
     data_alerts,
     data_import,
     db,
+    deploy,
     eval_report,
     exporter,
     feedback,
@@ -48,12 +56,17 @@ from app.core import (
     llm_budget,
     mcp_hub,
     meta_store,
+    metric_alerts,
+    report_digest,
     scheduler,
     security,
     shares,
     stream_bus,
+    targets,
+    task_repair,
     web_search,
 )
+from app.core import live_chat as live_chat_store
 from app.core import memory as memory_store
 from app.core import notices as notice_store
 from app.core import notifier as notify_channel
@@ -62,7 +75,9 @@ from app.core.attachments import (
     IMAGE_EXTENSIONS,
     MAX_FILE_BYTES,
     AttachmentError,
+    describe_attachment,
     parse_upload,
+    parse_video_file,
     promote_to_table,
 )
 from app.core.credits import CreditStorageError, InsufficientCreditsError
@@ -74,10 +89,11 @@ from app.core.graph import (
     stream_agent,
     timeout_result,
 )
-from app.core.llm import ModelListError, list_available_models, llm_client
+from app.core.llm import ModelListError, list_available_models_catalog, llm_client
 from app.core.llm_budget import TurnBudgetExceeded
 from app.core.ratelimit import rate_limiter
 from app.core.stream_sessions import stream_registry
+from app.core.video_reader import MAX_VIDEO_FILE_BYTES, VIDEO_EXTENSIONS
 from app.skills import (
     empty_skill_trash,
     list_skill_versions,
@@ -168,11 +184,13 @@ async def lifespan(_: FastAPI):
     if getattr(get_settings(), "scheduler_in_web", True):
         # 默认随 Web 进程启动调度；分离部署时设 SCHEDULER_IN_WEB=false，
         # 由独立调度进程 scripts/run_scheduler.py 负责（两者用 MySQL GET_LOCK 互斥）
-        scheduler.start()
+        started_scheduler = scheduler.start()
         # 文件夹半自动通道：CSV 丢 config/import_drop/ 自动入库（可 FOLDER_WATCH_ENABLED 关）
-        from app.core import folder_watch
+        # 只在取得调度实例锁的进程里启动，避免多 worker/多副本同时扫描同一目录重复导入
+        if started_scheduler:
+            from app.core import folder_watch
 
-        folder_watch.start()
+            folder_watch.start()
     # trace 日志按保留天数清理，避免 logs 卷无限增长
     try:
         from app.core import usage as usage_stats
@@ -606,6 +624,44 @@ class NoticeCreate(BaseModel):
     ts: int | None = Field(default=None, ge=0)
 
 
+class MetricAlertRuleRequest(BaseModel):
+    """指标巡检规则（新增/更新共用；更新时未传字段沿用旧值）。"""
+
+    name: str | None = Field(default=None, max_length=80)
+    metric: str = Field(..., max_length=16)
+    op: str = Field(default="gt", max_length=8)
+    threshold: float
+    scope_type: str = Field(default="all", max_length=16)
+    scope_value: str = Field(default="", max_length=128)
+    consecutive_days: int = Field(default=1, ge=1, le=14)
+    enabled: bool = True
+
+
+class TargetRequest(BaseModel):
+    """投放目标/预算设定（新增/更新共用；更新时未传字段沿用旧值）。"""
+
+    name: str | None = Field(default=None, max_length=80)
+    metric: str = Field(..., max_length=16)
+    op: str = Field(default="lte", max_length=8)
+    target_value: float
+    scope_type: str = Field(default="all", max_length=16)
+    scope_value: str = Field(default="", max_length=128)
+    period_type: str = Field(default="monthly", max_length=16)
+    start_date: str | None = Field(default=None, max_length=10)
+    end_date: str | None = Field(default=None, max_length=10)
+    note: str = Field(default="", max_length=120)
+    enabled: bool = True
+
+
+class DigestSubscriptionRequest(BaseModel):
+    """投放简报（日报 / 周报）订阅配置。"""
+
+    enabled: bool = False
+    frequency: str = Field(default="daily", max_length=16)
+    time: str = Field(default="09:00", max_length=5)
+    weekday: int = Field(default=0, ge=0, le=6)
+
+
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500, description="自然语言投放问题")
     request_id: str | None = Field(default=None, max_length=64)
@@ -735,6 +791,12 @@ class UserPreferencesPatch(BaseModel):
     notified_task_failures: list[str] | None = None
 
 
+class ChatLiveStatePayload(BaseModel):
+    """当前账号正在回复/排队的对话状态快照（结构由 live_chat 模块清洗校验）。"""
+
+    state: dict[str, Any] = Field(default_factory=dict)
+
+
 class FeedbackRequest(BaseModel):
     request_id: str = Field(default="", max_length=64)
     question: str = Field(default="", max_length=2000)
@@ -773,6 +835,8 @@ class ModelProfileUpdate(BaseModel):
     context_window: int = Field(default=128000, ge=2048, le=2000000)
     # 计费权重：1.0 = 按原始 tokens 计费，2.0 = 同样 tokens 扣 2 倍额度
     credit_weight: float = Field(default=1.0, ge=0.1, le=20.0)
+    # 支持能力：text 文本对话 / vision 图片视觉 / video 视频理解；不传沿用已保存值或默认 text
+    capabilities: list[str] | None = Field(default=None, max_length=3)
 
 
 class ModelListRequest(BaseModel):
@@ -801,6 +865,7 @@ class SettingsUpdate(BaseModel):
     llm_models: list[ModelProfileUpdate] | None = Field(default=None, max_length=20)
     llm_active_model: str | None = Field(default=None, max_length=64)
     llm_vision_profile: str | None = Field(default=None, max_length=64)
+    llm_video_profile: str | None = Field(default=None, max_length=64)
     llm_web_profile: str | None = Field(default=None, max_length=64)
     llm_fallback_profile: str | None = Field(default=None, max_length=64)
     web_search_enabled: bool | None = None
@@ -871,7 +936,9 @@ class McpServerPayload(BaseModel):
 class ScheduledTaskPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     question: str = Field(default="生成昨日投放日报", min_length=1, max_length=500)
-    frequency: str = Field(default="daily", pattern="^(daily|weekdays)$")
+    frequency: str = Field(default="daily", pattern="^(daily|weekdays|weekly)$")
+    # 每周任务的执行星期（0=周一 … 6=周日），与 scheduler.FREQUENCIES 的 weekly 对齐
+    weekday: int = Field(default=0, ge=0, le=6)
     time: str = Field(default="09:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     enabled: bool = True
     # 数据同步任务（execution_mode=sync）：数据源/目标表/展示名/回看天数
@@ -897,6 +964,7 @@ LLM_KEYS = (
     "llm_models",
     "llm_active_model",
     "llm_vision_profile",
+    "llm_video_profile",
     "llm_web_profile",
     "llm_fallback_profile",
 )
@@ -1004,9 +1072,14 @@ def memory_user(request: Request) -> str:
 
 
 def current_user(request: Request) -> auth_store.User:
-    """需要登录的接口依赖：返回当前用户，未启用登录时给本机管理员身份。"""
+    """需要登录的接口依赖：返回当前用户，未启用登录时给本机管理员身份。
+
+    单机模式的 id 与 memory_user 保持同一主体（浏览器设备 ID 或 local），
+    否则会话列表/历史按 id="local" 过滤，匹配不到按设备 ID 落库的会话。
+    """
     if not get_settings().auth_enabled:
-        return auth_store.User(id="local", username="local", role="admin", status="active")
+        owner_id = memory_store.normalize_user_id(request.headers.get("X-User-Id")) or "local"
+        return auth_store.User(id=owner_id, username="local", role="admin", status="active")
     user = _request_user(request)
     if user is None:
         raise HTTPException(status_code=401, detail="请先登录")
@@ -1086,6 +1159,7 @@ def _settings_payload() -> dict[str, Any]:
                 profile.get("context_window") or settings.llm_context_window or 128000
             ),
             "credit_weight": float(profile.get("credit_weight") or 1.0),
+            "capabilities": normalize_model_capabilities(profile.get("capabilities")),
             "api_key_masked": _mask_secret(str(profile.get("api_key") or "")),
             "configured": bool(profile.get("api_key")),
         }
@@ -1100,6 +1174,7 @@ def _settings_payload() -> dict[str, Any]:
         "llm_models": models,
         "llm_active_model": str(active.get("name", "")),
         "llm_vision_profile": settings.llm_vision_profile,
+        "llm_video_profile": settings.llm_video_profile,
         "llm_web_profile": settings.llm_web_profile,
         "llm_fallback_profile": settings.llm_fallback_profile,
         "llm_context_window": active_context_window(settings),
@@ -1128,6 +1203,13 @@ def _settings_payload() -> dict[str, Any]:
             and vision.get("model")
             and vision.get("base_url")
             and vision.get("api_key")
+        ),
+        "video_model": str((video_model_profile(settings) or {}).get("model") or ""),
+        "video_configured": bool(
+            (video := video_model_profile(settings))
+            and video.get("model")
+            and video.get("base_url")
+            and video.get("api_key")
         ),
         "sql_timeout_sec": settings.sql_timeout_sec,
         "sql_max_rows": settings.sql_max_rows,
@@ -1191,6 +1273,7 @@ def root() -> dict[str, Any]:
             "GET/POST /tasks",
             "PUT/DELETE /tasks/{id}",
             "POST /tasks/{id}/run",
+            "POST /tasks/{id}/ai-fix",
             "GET /tasks/trash",
             "POST /tasks/trash/{id}/restore",
             "DELETE /tasks/trash/{id}",
@@ -1323,15 +1406,29 @@ def audit_export(
     path_prefix: str = Query(default="", max_length=128),
     action: str = Query(default="", max_length=32),
     keyword: str = Query(default="", max_length=64),
+    format: str = Query(default="csv", max_length=8),
 ) -> Response:
-    """按当前筛选条件导出审计记录 CSV（最多 5000 条，UTF-8 带 BOM，防公式注入）。"""
+    """按当前筛选条件导出审计记录，支持 CSV / Excel / JSON（最多 5000 条）。"""
     from app.core import audit as audit_store
 
+    fmt = str(format if isinstance(format, str) else "csv").strip().lower() or "csv"
+    if fmt not in audit_store.EXPORT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail="不支持的导出格式：仅支持 csv / xlsx / json",
+        )
     rows = audit_store.query_logs(limit, user_id, path_prefix, action, keyword)
-    filename = f"audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    media_type, ext = audit_store.EXPORT_FORMATS[fmt]
+    if fmt == "csv":
+        content = audit_store.export_csv(rows).encode("utf-8")
+    elif fmt == "xlsx":
+        content = audit_store.export_xlsx(rows)
+    else:
+        content = audit_store.export_json(rows).encode("utf-8")
+    filename = f"audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{ext}"
     return Response(
-        content=audit_store.export_csv(rows).encode("utf-8"),
-        media_type="text/csv; charset=utf-8",
+        content=content,
+        media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
@@ -1342,12 +1439,32 @@ def audit_export(
 
 
 @app.get("/prometheus/metrics")
-def prometheus_metrics() -> Response:
+def prometheus_metrics(request: Request) -> Response:
     """Prometheus 抓取端点（业务 /metrics 已被指标口径占用，故用此路径）。
 
-    auth_guard 会拦截——部署时把 /prometheus/metrics 加入 _PUBLIC_PATHS
-    或在 Prometheus scraper 配 Authorization 头。
+    登录体系开启时由 auth_guard 校验登录；单机模式（登录关闭）下若未开启
+    METRICS_PUBLIC，则必须携带 API_TOKEN / SETTINGS_TOKEN（或仅本机访问），
+    避免配置了访问令牌仍被同网段匿名抓取。
     """
+    settings = get_settings()
+    if not bool(getattr(settings, "metrics_public", False)) and not settings.auth_enabled:
+        expected_tokens = [
+            token for token in (settings.api_token, settings.settings_token) if token
+        ]
+        if expected_tokens:
+            provided = (
+                _bearer_token(request.headers.get("Authorization"))
+                or request.headers.get("X-Metrics-Token", "").strip()
+                or request.headers.get("X-Settings-Token", "").strip()
+            )
+            if not provided or not any(
+                secrets.compare_digest(provided, item) for item in expected_tokens
+            ):
+                raise HTTPException(status_code=401, detail="监控指标访问令牌缺失或不正确")
+        else:
+            _require_local_without_token(
+                request, token_name="API_TOKEN", scope="监控指标接口"
+            )
     from app.core.metrics import get_metrics
 
     return Response(
@@ -1387,6 +1504,13 @@ def health(request: Request) -> dict[str, Any]:
         and vision.get("model")
         and vision.get("base_url")
         and vision.get("api_key")
+    )
+    video = video_model_profile(settings)
+    video_ready = bool(
+        video
+        and video.get("model")
+        and video.get("base_url")
+        and video.get("api_key")
     )
     security_warnings: list[str] = []
     if not settings.api_token:
@@ -1433,7 +1557,8 @@ def health(request: Request) -> dict[str, Any]:
         "version": __version__,
         "database": {"ok": db_ok, "message": _redact_secrets(db_message)},
         "llm": {"configured": settings.llm_configured, "model": settings.llm_model},
-        "vision": {"configured": vision_ready, "model": settings.vision_model},
+        "vision": {"configured": vision_ready, "model": str((vision or {}).get("model") or "")},
+        "video": {"configured": video_ready, "model": str((video or {}).get("model") or "")},
         "embedding": {"enabled": settings.embedding_enabled, "status": meta_store.embedder.status},
         "data": data_health,
         "security": {"warnings": security_warnings},
@@ -1454,6 +1579,144 @@ def data_quality() -> dict[str, Any]:
 def data_quality_check() -> dict[str, Any]:
     """立即执行一次数据质量检查并发送未提醒过的告警（管理员及以上）。"""
     return data_alerts.run_check(force=True, notify=True)
+
+
+# ---------------------------------------------------------------- 指标主动巡检
+
+
+@app.get("/alerts/rules", dependencies=[Depends(require_settings_token)])
+def alerts_rules_overview() -> dict[str, Any]:
+    """指标巡检规则列表 + 最近一次巡检结果 + 历史记录。"""
+    return metric_alerts.overview()
+
+
+@app.post("/alerts/rules", dependencies=[Depends(require_settings_token)])
+def alerts_rule_create(payload: MetricAlertRuleRequest) -> dict[str, Any]:
+    """新增一条指标巡检规则。"""
+    try:
+        rule = metric_alerts.create_rule(payload.model_dump())
+    except metric_alerts.MetricAlertError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**rule, "description": metric_alerts.describe_rule(rule)}
+
+
+@app.put("/alerts/rules/{rule_id}", dependencies=[Depends(require_settings_token)])
+def alerts_rule_update(rule_id: str, payload: MetricAlertRuleRequest) -> dict[str, Any]:
+    """更新一条指标巡检规则（支持只改启用状态）。"""
+    try:
+        rule = metric_alerts.update_rule(rule_id, payload.model_dump())
+    except metric_alerts.MetricAlertError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {**rule, "description": metric_alerts.describe_rule(rule)}
+
+
+@app.delete("/alerts/rules/{rule_id}", dependencies=[Depends(require_settings_token)])
+def alerts_rule_delete(rule_id: str) -> dict[str, Any]:
+    """删除一条指标巡检规则。"""
+    try:
+        removed = metric_alerts.delete_rule(rule_id)
+    except metric_alerts.MetricAlertError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="规则不存在或已被删除")
+    return {"ok": True, "deleted": rule_id}
+
+
+@app.post("/alerts/run", dependencies=[Depends(require_settings_token)])
+def alerts_run_now() -> dict[str, Any]:
+    """立即按当前规则巡检一次（忽略当日已检查标记；已提醒过的同日不重复推送）。"""
+    return metric_alerts.run_check(force=True, notify=True)
+
+
+# ---------------------------------------------------------------- 投放目标 / 预算
+
+
+@app.get("/targets", dependencies=[Depends(require_api_token)])
+def targets_overview() -> dict[str, Any]:
+    """目标列表与可选项（数据看板与目标管理共用）。"""
+    return targets.overview()
+
+
+@app.get("/targets/{target_id}/trend", dependencies=[Depends(require_api_token)])
+def target_trend(target_id: str, ref_date: str = Query(default="")) -> dict[str, Any]:
+    """单个目标在当前周期内按日累计的实际值与达成率（趋势折线图数据）。"""
+    parsed: date | None = None
+    if ref_date.strip():
+        try:
+            parsed = date.fromisoformat(ref_date.strip()[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="ref_date 格式应为 YYYY-MM-DD") from exc
+    try:
+        return targets.target_trend(target_id, ref_date=parsed)
+    except targets.TargetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/targets", dependencies=[Depends(require_settings_token)])
+def target_create(payload: TargetRequest) -> dict[str, Any]:
+    """新增一个投放目标/预算（管理员及以上）。"""
+    try:
+        target = targets.create_target(payload.model_dump())
+    except targets.TargetError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**target, "description": targets.describe_target(target)}
+
+
+@app.put("/targets/{target_id}", dependencies=[Depends(require_settings_token)])
+def target_update(target_id: str, payload: TargetRequest) -> dict[str, Any]:
+    """更新一个投放目标（支持只改启用状态）。"""
+    try:
+        target = targets.update_target(target_id, payload.model_dump())
+    except targets.TargetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {**target, "description": targets.describe_target(target)}
+
+
+@app.delete("/targets/{target_id}", dependencies=[Depends(require_settings_token)])
+def target_delete(target_id: str) -> dict[str, Any]:
+    """删除一个投放目标。"""
+    try:
+        removed = targets.delete_target(target_id)
+    except targets.TargetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="目标不存在或已被删除")
+    return {"ok": True, "deleted": target_id}
+
+
+# ---------------------------------------------------------------- 投放简报订阅（日报 / 周报）
+
+
+@app.get("/reports/digest/subscription", dependencies=[Depends(require_api_token)])
+def digest_subscription() -> dict[str, Any]:
+    """当前投放简报订阅配置、上次发送结果与历史。"""
+    return report_digest.overview()
+
+
+@app.put("/reports/digest/subscription", dependencies=[Depends(require_settings_token)])
+def digest_subscription_save(payload: DigestSubscriptionRequest) -> dict[str, Any]:
+    """保存投放简报订阅（管理员及以上）：日报/周报、推送时间、周几、启停。"""
+    try:
+        report_digest.save_subscription(payload.model_dump())
+    except report_digest.DigestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return report_digest.overview()
+
+
+@app.post("/reports/digest/preview", dependencies=[Depends(require_settings_token)])
+def digest_preview(frequency: str = Query(default="")) -> dict[str, Any]:
+    """按最新数据日生成简报预览（不发送）。"""
+    freq = frequency or str(report_digest.get_subscription().get("frequency") or "daily")
+    return report_digest.build_digest(freq)
+
+
+@app.post("/reports/digest/send", dependencies=[Depends(require_settings_token)])
+def digest_send(frequency: str = Query(default="")) -> dict[str, Any]:
+    """立即发送一次简报：写管理员站内通知，并按通知外发配置推送 webhook。"""
+    try:
+        return report_digest.run_digest(frequency or None)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"简报发送失败：{exc}") from exc
 
 
 @app.get("/metrics", dependencies=[Depends(require_api_token)])
@@ -1482,7 +1745,7 @@ def dashboard_summary(
         raise HTTPException(status_code=503, detail=f"看板数据查询失败：{exc}") from exc
 
 
-@app.get("/eval/summary", dependencies=[Depends(require_api_token)])
+@app.get("/eval/summary", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def eval_summary() -> dict[str, Any]:
     """评估报告：Markdown 报告 + 结构化指标 + 最新运行记录。"""
     try:
@@ -1645,6 +1908,13 @@ def read_pending_knowledge() -> dict[str, Any]:
 @app.post("/knowledge/pending/{name}/approve", dependencies=[Depends(require_settings_token)])
 def approve_pending_knowledge(name: str) -> dict[str, Any]:
     """审核通过：移入正式知识库，之后才会被 select_knowledge 选中。"""
+    from app.core import knowledge_consolidate
+
+    if knowledge_consolidate.is_running():
+        raise HTTPException(
+            status_code=409,
+            detail="AI 整合进行中，暂不能通过待审核知识，请等待整合完成后再试",
+        )
     try:
         doc = knowledge.approve_pending(name)
     except FileNotFoundError as exc:
@@ -1678,6 +1948,50 @@ def delete_auto_knowledge(name: str) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
+
+
+@app.get("/knowledge/web-learn/status", dependencies=[Depends(require_settings_token)])
+def read_knowledge_web_learn_status() -> dict[str, Any]:
+    """AI 外部学习额度与方式：每 7 天 1 次、每月最多 3 次；online=true 用联网检索，false 用 AI 推荐链接。"""
+    from app.core import knowledge_web_learn
+
+    return knowledge_web_learn.status()
+
+
+class KnowledgeWebLearnMode(BaseModel):
+    online: bool = False
+
+
+@app.post("/knowledge/web-learn/mode", dependencies=[Depends(require_settings_token)])
+def set_knowledge_web_learn_mode(payload: KnowledgeWebLearnMode) -> dict[str, Any]:
+    """切换 AI 学习获取外部数据的方式：联网检索 / AI 自身推荐链接（不消耗学习次数）。"""
+    from app.core import knowledge_web_learn
+
+    return knowledge_web_learn.set_online(payload.online)
+
+
+@app.post("/knowledge/web-learn/run", dependencies=[Depends(require_settings_token)])
+def run_knowledge_web_learn(request: Request) -> dict[str, Any]:
+    """触发一次 AI 外部学习：AI 自动检索网站、筛选较新的新媒体电商知识并写入待审核区。"""
+    from app.core import knowledge_web_learn
+
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    try:
+        return knowledge_web_learn.learn(owner=owner)
+    except knowledge_web_learn.WebLearnError as exc:
+        status_code = {"rate_limited": 429, "busy": 409}.get(exc.code, 400)
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+
+@app.post("/knowledge/web-learn/cancel", dependencies=[Depends(require_settings_token)])
+def cancel_knowledge_web_learn() -> dict[str, Any]:
+    """手动暂停正在执行的 AI 学习；已消耗的点击额度不退回。"""
+    from app.core import knowledge_web_learn
+
+    return knowledge_web_learn.request_cancel()
 
 
 class KnowledgeConsolidateItem(BaseModel):
@@ -1792,7 +2106,7 @@ def refresh_skills() -> dict[str, Any]:
     return {"items": list_skills()}
 
 
-@app.get("/skills/trash")
+@app.get("/skills/trash", dependencies=[Depends(require_settings_token)])
 def read_skill_trash() -> dict[str, Any]:
     """技能回收站：删除的技能目录保留 30 天。"""
     return {"items": list_trashed_skills()}
@@ -1853,23 +2167,36 @@ def read_settings_models(payload: ModelListRequest) -> dict[str, Any]:
             api_key = str(profile.get("api_key") or "")
 
     if not api_key:
-        return {"ok": False, "models": [], "error": "请先填写 API Key"}
+        return {"ok": False, "models": [], "error": "请先填写 API Key", "capabilities": {}}
 
     try:
-        models = list_available_models(base_url, api_key, timeout=20.0)
+        models, capability_hints = list_available_models_catalog(
+            base_url, api_key, timeout=20.0
+        )
     except ModelListError as exc:
-        return {"ok": False, "models": [], "error": str(exc)}
+        return {"ok": False, "models": [], "error": str(exc), "capabilities": {}}
     except Exception:
         logger.exception("读取模型列表失败")
-        return {"ok": False, "models": [], "error": "获取模型列表失败，请稍后重试"}
+        return {
+            "ok": False,
+            "models": [],
+            "error": "获取模型列表失败，请稍后重试",
+            "capabilities": {},
+        }
 
     if not models:
         return {
             "ok": False,
             "models": [],
             "error": "服务返回的模型列表为空，请手动填写模型名",
+            "capabilities": {},
         }
-    return {"ok": True, "models": models, "error": ""}
+    return {
+        "ok": True,
+        "models": models,
+        "error": "",
+        "capabilities": capability_hints,
+    }
 
 
 @app.put("/settings", dependencies=[Depends(require_settings_super_admin)])
@@ -1894,6 +2221,19 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
     api_key = values.get("llm_api_key")
     if isinstance(api_key, str) and not api_key.strip():
         values.pop("llm_api_key", None)
+    # 模型地址同样做外发地址校验，与 /settings/models、/settings/test 的口径保持一致
+    llm_base = values.get("llm_base_url")
+    if isinstance(llm_base, str):
+        clean_llm_base = llm_base.strip().rstrip("/")
+        if not clean_llm_base:
+            values.pop("llm_base_url", None)
+        else:
+            try:
+                values["llm_base_url"] = security.validate_outbound_url(
+                    clean_llm_base, field="模型 Base URL"
+                ).rstrip("/")
+            except security.UnsafeUrlError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 巨量引擎 API 配置：令牌留空保留已保存值，"-" 清除；Base URL 做外发地址校验
     oe_token = values.get("oceanengine_access_token")
     if isinstance(oe_token, str):
@@ -1991,15 +2331,26 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
             except (TypeError, ValueError):
                 credit_weight = 1.0
             credit_weight = max(0.1, min(credit_weight, 20.0))
+            raw_capabilities = item.get("capabilities")
+            if raw_capabilities is None:
+                raw_capabilities = existing.get(name, {}).get("capabilities")
+            profile_base = str(item.get("base_url") or "").strip().rstrip("/")
+            try:
+                profile_base = security.validate_outbound_url(
+                    profile_base, field=f"模型「{name}」Base URL"
+                ).rstrip("/")
+            except security.UnsafeUrlError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             merged.append(
                 {
                     "name": name,
-                    "base_url": str(item.get("base_url") or "").strip(),
+                    "base_url": profile_base,
                     "model": str(item.get("model") or "").strip(),
                     "api_key": key,
                     "timeout_sec": int(item.get("timeout_sec") or 60),
                     "context_window": max(2048, min(context_window, 2000000)),
                     "credit_weight": round(credit_weight, 2),
+                    "capabilities": normalize_model_capabilities(raw_capabilities),
                 }
             )
         if not merged:
@@ -2009,7 +2360,12 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
         values["llm_active_model"] = active if active in names else merged[0]["name"]
         # 外部调用只改模型列表、未显式传角色时，清掉指向已删除配置的旧角色
         current_settings = get_settings()
-        for role_key in ("llm_vision_profile", "llm_web_profile", "llm_fallback_profile"):
+        for role_key in (
+            "llm_vision_profile",
+            "llm_video_profile",
+            "llm_web_profile",
+            "llm_fallback_profile",
+        ):
             current_role = str(getattr(current_settings, role_key, "") or "").strip()
             if role_key not in values and current_role and current_role not in names:
                 values[role_key] = ""
@@ -2020,7 +2376,12 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
         str(item.get("name"))
         for item in (values.get("llm_models") or model_profiles(get_settings()))
     }
-    for role_key in ("llm_vision_profile", "llm_web_profile", "llm_fallback_profile"):
+    for role_key in (
+        "llm_vision_profile",
+        "llm_video_profile",
+        "llm_web_profile",
+        "llm_fallback_profile",
+    ):
         if role_key not in values:
             continue
         role_name = str(values.get(role_key) or "").strip()
@@ -2039,6 +2400,46 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
     # 兜底模型必须是另一条配置；切主模型后原兜底撞车时自动清空
     if active_name and fallback_name == active_name:
         values["llm_fallback_profile"] = ""
+
+    # 角色能力校验：视觉/视频/文本角色必须指向已标识对应能力的模型，避免把文本模型选成视觉模型。
+    # 历史配置里已经失效的角色（例如视觉模型指向的档位不再具备视觉能力）自动清空并随本次保存落盘，
+    # 不阻塞切换主模型等无关修改；只有本次显式改成的无效角色、或本次改动模型能力才导致角色失效时才报错。
+    role_keys = ("llm_vision_profile", "llm_video_profile", "llm_web_profile", "llm_fallback_profile")
+    if "llm_models" in values or "llm_active_model" in values or any(key in values for key in role_keys):
+        final_profiles = values.get("llm_models") or model_profiles(current_settings)
+        final_by_name = {
+            str(item.get("name") or ""): item for item in final_profiles if isinstance(item, dict)
+        }
+        existing_profiles = model_profiles(current_settings)
+        for role_key, capability, _label in ROLE_CAPABILITY_RULES:
+            role_name = str(
+                values.get(role_key)
+                if role_key in values
+                else getattr(current_settings, role_key, "") or ""
+            ).strip()
+            if not role_name:
+                continue
+            profile = final_by_name.get(role_name)
+            if not profile or model_has_capability(profile, capability):
+                continue
+            existing_role = str(getattr(current_settings, role_key, "") or "").strip()
+            existing_profile = next(
+                (
+                    item
+                    for item in existing_profiles
+                    if str(item.get("name") or "") == existing_role
+                ),
+                None,
+            )
+            already_stale = bool(existing_role) and not model_has_capability(
+                existing_profile, capability
+            )
+            explicitly_changed = role_key in values and role_name != existing_role
+            if explicitly_changed or not already_stale:
+                error = role_capability_error(final_profiles, {role_key: role_name})
+                if error:
+                    raise HTTPException(status_code=400, detail=error)
+            values[role_key] = ""
 
     if values:
         update_runtime_settings(values)
@@ -2337,6 +2738,8 @@ def auth_config() -> dict[str, Any]:
             str(getattr(settings, "auth_register_invite_code", "") or "").strip()
         ),
         "tokens_per_credit": credit_store.TOKENS_PER_CREDIT,
+        # 本轮部署标识：前端据此在新部署后的首次进入重新展示一次新手引导
+        "deploy_id": deploy.current(),
     }
 
 
@@ -2802,7 +3205,8 @@ def chat(request: ChatRequest, user_id: str = Depends(memory_user)) -> dict[str,
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # pragma: no cover - 兜底
-        raise HTTPException(status_code=500, detail=f"Agent 执行失败：{exc}") from exc
+        logger.exception("chat failed request_id=%s", request.request_id or "-")
+        raise HTTPException(status_code=500, detail="Agent 执行失败，请稍后重试") from exc
 
     return public_response(result)
 
@@ -2896,6 +3300,7 @@ def chat_stream(
             producer,
             timeout_sec=timeout_sec,
             on_timeout=on_timeout,
+            owner_id=user_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2931,9 +3336,54 @@ def chat_stream(
 
 
 @app.post("/chat/stream/{stream_id}/cancel", dependencies=[Depends(require_api_token)])
-def cancel_chat_stream(stream_id: str) -> dict[str, bool]:
-    """停止后台生成；会话会保留“已停止生成”事件供重连方读取。"""
-    return {"cancelled": stream_registry.cancel(stream_id)}
+def cancel_chat_stream(
+    stream_id: str, user_id: str = Depends(memory_user)
+) -> dict[str, bool]:
+    """停止后台生成；会话会保留“已停止生成”事件供重连方读取。只能取消自己的会话。"""
+    return {"cancelled": stream_registry.cancel(stream_id, owner_id=user_id)}
+
+
+@app.get("/chat/stream/{stream_id}/status", dependencies=[Depends(require_api_token)])
+def chat_stream_status(
+    stream_id: str, user_id: str = Depends(memory_user)
+) -> dict[str, bool]:
+    """查询流式会话是否仍在后端：页面刷新后据此判断原回答能否续传（仅本人会话）。"""
+    session = stream_registry.get(stream_id)
+    session_owner = str(getattr(session, "owner_id", "") or "") if session is not None else ""
+    if session is None or (session_owner and session_owner != user_id):
+        return {"exists": False, "done": False, "cancelled": False, "timed_out": False}
+    return {
+        "exists": True,
+        "done": bool(session.done),
+        "cancelled": bool(session.cancelled),
+        "timed_out": bool(getattr(session, "timed_out", False)),
+    }
+
+
+@app.get("/chat/live-state", dependencies=[Depends(require_api_token)])
+def read_chat_live_state(user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    """当前账号进行中的回答与排队追问（按账号落库，刷新/换标签后可恢复）。"""
+    return {"state": live_chat_store.get_state(user_id)}
+
+
+@app.put("/chat/live-state", dependencies=[Depends(require_api_token)])
+def save_chat_live_state(
+    payload: ChatLiveStatePayload,
+    user_id: str = Depends(memory_user),
+) -> dict[str, Any]:
+    """覆盖保存当前账号的对话实时状态；空状态等价于清空。"""
+    try:
+        state = live_chat_store.save_state(user_id, payload.state)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"state": state}
+
+
+@app.delete("/chat/live-state", dependencies=[Depends(require_api_token)])
+def clear_chat_live_state(user_id: str = Depends(memory_user)) -> dict[str, bool]:
+    """清空当前账号的对话实时状态（退出登录 / 主动放弃恢复时调用）。"""
+    live_chat_store.clear_state(user_id)
+    return {"cleared": True}
 
 
 @app.post("/report", dependencies=[Depends(require_api_token)])
@@ -3018,13 +3468,13 @@ def submit_feedback(
     return {"ok": ok, "recorded_suggestions": len(suggestions)}
 
 
-@app.get("/feedback/stats", dependencies=[Depends(require_api_token)])
+@app.get("/feedback/stats", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_stats() -> dict[str, Any]:
-    """反馈规模统计（好/差评条数与回流状态）。"""
+    """反馈规模统计（好/差评条数与回流状态），仅管理员可用。"""
     return feedback.stats()
 
 
-@app.get("/feedback/records", dependencies=[Depends(require_api_token)])
+@app.get("/feedback/records", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_records(
     rating: str = Query(default="", max_length=8, description="good / bad / 留空=全部"),
     q: str = Query(default="", max_length=120, description="追踪码或问题片段"),
@@ -3035,7 +3485,7 @@ def feedback_records(
     return feedback.list_records(rating=rating, limit=limit, offset=offset, keyword=q)
 
 
-@app.get("/feedback/quality", dependencies=[Depends(require_api_token)])
+@app.get("/feedback/quality", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_quality(
     days: int = Query(default=7, ge=1, le=31, description="统计最近 N 天"),
 ) -> dict[str, Any]:
@@ -3045,7 +3495,7 @@ def feedback_quality(
     return quality.quality_report(days)
 
 
-@app.get("/feedback/trace/{request_id}", dependencies=[Depends(require_api_token)])
+@app.get("/feedback/trace/{request_id}", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_trace(request_id: str) -> dict[str, Any]:
     """按追踪码查看该轮回答的各节点耗时与降级/缓存命中情况。"""
     from app.core import quality
@@ -3069,7 +3519,7 @@ def followup_click(payload: FollowupClickRequest, user_id: str = Depends(memory_
     return {"ok": bool(recorded)}
 
 
-@app.patch("/feedback/records/{record_id}", dependencies=[Depends(require_api_token)])
+@app.patch("/feedback/records/{record_id}", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_update(record_id: int, payload: FeedbackPatchRequest) -> dict[str, Any]:
     """回填建议评价 / 是否照做 / 实际效果，供反馈页逐条标注（空串=清除）。"""
     try:
@@ -3086,7 +3536,7 @@ def feedback_update(record_id: int, payload: FeedbackPatchRequest) -> dict[str, 
     return {"ok": True, "id": record_id, **feedback.stats()}
 
 
-@app.delete("/feedback/records", dependencies=[Depends(require_api_token)])
+@app.delete("/feedback/records", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_clear(rating: str = Query(..., max_length=8, description="good / bad")) -> dict[str, Any]:
     """按评分清空反馈（如清空历史点踩负例）。"""
     if rating not in {"good", "bad"}:
@@ -3095,7 +3545,7 @@ def feedback_clear(rating: str = Query(..., max_length=8, description="good / ba
     return {"ok": True, "deleted": deleted}
 
 
-@app.delete("/feedback/records/{record_id}", dependencies=[Depends(require_api_token)])
+@app.delete("/feedback/records/{record_id}", dependencies=[Depends(require_api_token), Depends(require_admin)])
 def feedback_delete(record_id: int) -> dict[str, Any]:
     """删除单条反馈，同时解除它的回流作用（好评正例 / 点踩负例）。"""
     if not feedback.delete_record(record_id):
@@ -3112,49 +3562,114 @@ def feedback_cancel(request_id: str, user_id: str = Depends(memory_user)) -> dic
 @app.post("/files/parse", dependencies=[Depends(require_api_token)])
 def parse_file(
     file: UploadFile = File(...),
+    question: str = Form(default=""),
+    conversation_context: str = Form(default=""),
     x_request_id: str = Header(default="", alias="X-Request-Id"),
     user_id: str = Depends(memory_user),
 ) -> dict[str, Any]:
-    """解析前端上传的文件或图片，返回文本/表格预览并缓存（附件绑定上传者）。
+    """解析前端上传的文件、图片或短视频，返回文本/表格预览并缓存（附件绑定上传者）。
 
-    图片会调用视觉模型，属于用户可见的 AI 调用：先按视觉模型权重预扣单轮预算，
+    图片与短视频会调用视觉模型，属于用户可见的 AI 调用：先按对应模型权重预扣单轮预算，
     激活 llm_budget 截断 max_tokens，解析完成后按实际 usage 结算/入待结算队列；
-    其他类型附件纯本地解析，不占用积分。
+    其他类型附件纯本地解析，不占用积分。视频流式落临时文件、解析完立即删除，不保留原视频。
     """
     filename = file.filename or "unnamed"
-    content = file.file.read(MAX_FILE_BYTES + 1)
+    question = str(question or "").strip()[:1000]
+    conversation_context = str(conversation_context or "").strip()[:3000]
+    suffix = Path(filename).suffix.lower()
+    is_video = suffix in VIDEO_EXTENSIONS
+    is_image = suffix in IMAGE_EXTENSIONS
+    max_bytes = MAX_VIDEO_FILE_BYTES if is_video else MAX_FILE_BYTES
+    content = b""
+    size = 0
+    temp_path: Path | None = None
+    try:
+        if is_video:
+            try:
+                with tempfile.NamedTemporaryFile(
+                    prefix="adagent_upload_", suffix=suffix, delete=False
+                ) as handle:
+                    temp_path = Path(handle.name)
+                    while True:
+                        chunk = file.file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise AttachmentError(
+                                f"视频超过 {max_bytes // (1024 * 1024)}MB 限制"
+                            )
+                        handle.write(chunk)
+                if size <= 0:
+                    raise AttachmentError("文件内容为空")
+            except AttachmentError as exc:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except OSError as exc:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
+                logger.exception(
+                    "video upload save failed request_id=%s filename=%s",
+                    x_request_id or "-",
+                    filename,
+                )
+                raise HTTPException(status_code=500, detail="视频上传暂存失败，请稍后重试") from exc
+        else:
+            content = file.file.read(MAX_FILE_BYTES + 1)
+            size = len(content)
+    except HTTPException:
+        raise
+
     logger.info(
-        "file parse start request_id=%s filename=%s bytes=%s",
+        "file parse start request_id=%s filename=%s bytes=%s kind=%s",
         x_request_id or "-",
         filename,
-        len(content),
+        size,
+        "video" if is_video else "image" if is_image else "file",
     )
-    is_image = any(filename.lower().endswith(ext) for ext in IMAGE_EXTENSIONS)
-    profile = vision_model_profile(get_settings()) if is_image else None
-    vision_ready = bool(
+    needs_model = is_image or is_video
+    profile = (
+        (video_model_profile(get_settings()) if is_video else vision_model_profile(get_settings()))
+        if needs_model
+        else None
+    )
+    model_ready = bool(
         profile
         and str(profile.get("base_url") or "").strip()
         and str(profile.get("api_key") or "").strip()
         and str(profile.get("model") or "").strip()
     )
+    if is_video and not model_ready and temp_path is not None:
+        temp_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="未配置视频读取模型：请在「设置 → AI 模型配置 → 模型角色」中选择视频读取模型，或先配置可用的视觉模型",
+        )
 
     usage_sink: dict[str, Any] = {}
     reserve: dict[str, Any] | None = None
     rid = ""
-    if is_image and vision_ready:
+    if needs_model and model_ready:
         weight = credit_store.clamp_credit_weight((profile or {}).get("credit_weight"))
         budget = max(
             credit_store.MIN_TURN_BUDGET_TOKENS,
             int(round(credit_store.turn_reserve_tokens() * weight)),
         )
         # 不可复用前端传来的 streamId：同一 id 还会用于随后的 /chat 请求，必须独立记账
-        rid = f"vision_{uuid.uuid4().hex[:12]}"
+        rid = f"{'video' if is_video else 'vision'}_{uuid.uuid4().hex[:12]}"
         try:
             reserve = credit_store.reserve_turn(user_id, request_id=rid, tokens=budget)
         except InsufficientCreditsError as exc:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
             raise HTTPException(status_code=402, detail=str(exc)) from exc
         except CreditStorageError as exc:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    media_label = "视频" if is_video else "图片"
 
     def _release_reserve() -> None:
         if reserve is None or not rid:
@@ -3163,18 +3678,31 @@ def parse_file(
             credit_store.release_turn(user_id, request_id=rid)
         except Exception as exc:  # noqa: BLE001 - 释放失败只记日志，不覆盖原始错误
             logger.warning(
-                "图片解析释放预扣失败 user=%s req=%s：%s", user_id, rid, exc
+                "%s解析释放预扣失败 user=%s req=%s：%s", media_label, user_id, rid, exc
             )
 
     try:
         with llm_budget.turn_budget(int((reserve or {}).get("budget_tokens") or 0)):
-            record = parse_upload(
-                filename,
-                content,
-                file.content_type or "",
-                owner_id=user_id,
-                usage_sink=usage_sink,
-            )
+            if is_video and temp_path is not None:
+                record = parse_video_file(
+                    filename,
+                    temp_path,
+                    size,
+                    owner_id=user_id,
+                    usage_sink=usage_sink,
+                    question=question,
+                    conversation_context=conversation_context,
+                )
+            else:
+                record = parse_upload(
+                    filename,
+                    content,
+                    file.content_type or "",
+                    owner_id=user_id,
+                    usage_sink=usage_sink,
+                    question=question,
+                    conversation_context=conversation_context,
+                )
     except AttachmentError as exc:
         _release_reserve()
         logger.warning(
@@ -3201,6 +3729,9 @@ def parse_file(
             filename,
         )
         raise HTTPException(status_code=500, detail="附件解析失败，请稍后重试") from exc
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
     charge: dict[str, Any] | None = None
     if reserve is not None:
@@ -3208,7 +3739,7 @@ def parse_file(
         weight = credit_store.clamp_credit_weight(usage_sink.get("weight"))
         billed_tokens = int(round(raw_tokens * weight)) if raw_tokens > 0 else 0
         if billed_tokens > 0:
-            note = f"图片解析消耗 {billed_tokens:,} tokens"
+            note = f"{media_label}解析消耗 {billed_tokens:,} tokens"
             if billed_tokens != raw_tokens:
                 note += f"（原始 {raw_tokens:,} tokens，按模型计费权重折算）"
             # 记账失败会进入待结算队列并保留预扣，不打断已完成的解析
@@ -3231,6 +3762,17 @@ def parse_file(
     return response
 
 
+@app.get("/files/{file_id}", dependencies=[Depends(require_api_token)])
+def get_file_detail(file_id: str, user_id: str = Depends(memory_user)) -> dict[str, Any]:
+    """查看附件当前识别文本与多轮补充笔记（用于前端「已重新识别」摘要弹窗）。"""
+    try:
+        return describe_attachment(file_id, owner_id=user_id)
+    except AttachmentError as exc:
+        detail = str(exc)
+        status = 403 if "无权" in detail else 404 if "不存在" in detail else 400
+        raise HTTPException(status_code=status, detail=detail) from exc
+
+
 @app.post("/files/{file_id}/promote", dependencies=[Depends(require_api_token)])
 def promote_file(file_id: str, user_id: str = Depends(memory_user)) -> dict[str, Any]:
     """把表格附件导入为可 SQL 查询的临时数据表（全量数据，可继续自然语言提问）。"""
@@ -3245,6 +3787,29 @@ def promote_file(file_id: str, user_id: str = Depends(memory_user)) -> dict[str,
         raise HTTPException(status_code=400, detail=f"导入为数据表失败：{exc}") from exc
 
 
+@app.post("/data/import/preview", dependencies=[Depends(require_settings_super_admin)])
+def preview_import_data(
+    file: UploadFile = File(...),
+    sheet_name: str = Form(default=""),
+    header_row: int | None = Form(default=None),
+    platform: str = Form(default=""),
+    table_name: str = Form(default=""),
+) -> dict[str, Any]:
+    """导入前预览：工作表列表 / 表头行建议 / 列映射建议 / 合计行检测 / 样例数据。"""
+    content = file.file.read(MAX_FILE_BYTES + 1)
+    try:
+        return data_import.preview_import_file(
+            file.filename or "data.csv",
+            content,
+            sheet_name=sheet_name.strip() or None,
+            header_row=header_row,
+            platform=platform.strip(),
+            table_name=table_name.strip(),
+        )
+    except DataImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/data/import", dependencies=[Depends(require_settings_super_admin)])
 def import_data(
     file: UploadFile = File(...),
@@ -3253,13 +3818,28 @@ def import_data(
     platform: str = Form(default=""),
     merge: bool = Form(default=False),
     replace: bool = Form(default=False),
+    sheet_name: str = Form(default=""),
+    header_row: int | None = Form(default=None),
+    column_map: str = Form(default=""),
+    skip_total_rows: bool = Form(default=True),
+    operator: str = Depends(memory_user),
 ) -> dict[str, Any]:
     """导入真实数据：Excel/CSV → 建表（imp_ 前缀）→ 登记动态白名单并注入元信息。
 
     platform 非空或 merge=true 时按“平台 + 日期”增量合并：同一天覆盖、不同日期追加。
     replace=true 时同名旧表连同数据、登记与元信息一并替换（仅非合并模式）。
+    sheet_name / header_row / column_map / skip_total_rows 来自导入预览确认界面。
     """
     content = file.file.read(MAX_FILE_BYTES + 1)
+    parsed_map: dict[str, str] | None = None
+    if column_map.strip():
+        try:
+            loaded_map = json.loads(column_map)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="列映射格式不正确") from exc
+        if not isinstance(loaded_map, dict):
+            raise HTTPException(status_code=400, detail="列映射格式不正确")
+        parsed_map = {str(key): str(value) for key, value in loaded_map.items()}
     try:
         record = data_import.import_table(
             file.filename or "data.csv",
@@ -3269,17 +3849,23 @@ def import_data(
             platform=platform.strip(),
             merge=merge,
             replace=replace,
+            sheet_name=sheet_name.strip() or None,
+            header_row=header_row,
+            column_map=parsed_map,
+            skip_total_rows=skip_total_rows,
+            operator=operator or "",
         )
     except DataImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     logger.info(
-        "data import ok table=%s rows=%s file=%s platform=%s merge=%s replace=%s",
+        "data import ok table=%s rows=%s file=%s platform=%s merge=%s replace=%s sheet=%s",
         record["table_name"],
         record["row_count"],
         file.filename,
         platform,
         merge,
         replace,
+        sheet_name or "-",
     )
     return record
 
@@ -3288,6 +3874,23 @@ def import_data(
 def data_tables() -> dict[str, Any]:
     """已导入表列表（动态白名单来源；加载时顺带清理到期表与过期附件临时表）。"""
     return {"items": data_import.list_imported()}
+
+
+@app.get("/data/import/history", dependencies=[Depends(require_settings_token)])
+def import_history(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+    """最近的导入批次记录（含能否一键撤销与原因）。"""
+    return {"items": data_import.list_import_batches(limit)}
+
+
+@app.post("/data/import/history/{batch_id}/undo", dependencies=[Depends(require_settings_super_admin)])
+def import_history_undo(batch_id: str, operator: str = Depends(memory_user)) -> dict[str, Any]:
+    """撤销一个导入批次：新建表批次删表，增量追加批次删本次日期行，并清理分析主表来源行。"""
+    try:
+        return data_import.undo_import_batch(batch_id, operator=operator or "")
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DataImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post(
@@ -3522,9 +4125,9 @@ def session_turns(
             raise HTTPException(status_code=403, detail="该操作仅管理员可用")
         org_scope = _org_scope_ids(user)
         if org_scope is not None:
-            # 普通管理员仅可查看本组织成员的会话
+            # 普通管理员仅可查看本组织成员的会话（未归属会话也不放行）
             ctx = context_store._db_load(session_id)
-            if ctx is not None and ctx.owner_id and ctx.owner_id not in org_scope:
+            if ctx is None or str(ctx.owner_id or "") not in org_scope:
                 raise HTTPException(status_code=404, detail="会话不存在")
         owner = None
     try:
@@ -3603,16 +4206,17 @@ def create_session_share(
     body = payload or ShareRequest()
     auth_on = get_settings().auth_enabled
     global_admin = (not auth_on) or auth_store.is_super_admin(user.role)
-    owner: str | None = None if global_admin else user.id
+    # 读取会话快照时的归属过滤：普通用户只能读自己的；超管/单机不限
+    turn_owner: str | None = None if global_admin else user.id
     org_scope = _org_scope_ids(user) if auth_on and auth_store.is_admin_role(user.role) else None
     if org_scope is not None:
         # 普通管理员只能分享本组织成员的会话，不能越权分享其他组织的数据
         ctx = context_store._db_load(session_id)
-        if ctx is None or (ctx.owner_id and ctx.owner_id not in org_scope):
+        if ctx is None or str(ctx.owner_id or "") not in org_scope:
             raise HTTPException(status_code=404, detail="会话不存在")
-        owner = None
+        turn_owner = None
     try:
-        turns = context_store.load_turns(session_id, 100, owner_id=owner)
+        turns = context_store.load_turns(session_id, 100, owner_id=turn_owner)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"会话记录读取失败：{exc}") from exc
     if turns is None:
@@ -3620,7 +4224,7 @@ def create_session_share(
     title = (body.title or "").strip()
     if not title:
         try:
-            sessions = context_store.list_sessions(200, owner_id=owner)
+            sessions = context_store.list_sessions(200, owner_id=turn_owner)
             meta = next((item for item in sessions if item.get("session_id") == session_id), None)
             title = str((meta or {}).get("title") or "投放分析报告")
         except Exception:
@@ -3628,6 +4232,7 @@ def create_session_share(
     owner_name = _user_names().get(user.id, user.username)
     try:
         meta = shares.create_share(
+            # 分享记录的归属始终是创建者本人，保证“我的分享”能看到且可撤销
             owner_id=user.id,
             owner_name=owner_name,
             session_id=session_id,
@@ -3646,19 +4251,38 @@ def read_shares(
     scope: Literal["mine", "all"] = Query(default="mine"),
     user: auth_store.User = Depends(current_user),
 ) -> dict[str, Any]:
-    """分享链接列表；管理员传 scope=all 可查看全部账号创建的分享。"""
-    if scope == "all" and get_settings().auth_enabled and not auth_store.is_admin_role(user.role):
+    """分享链接列表；管理员传 scope=all 可查看全部账号创建的分享（普通管理员仅限本组织）。"""
+    auth_on = get_settings().auth_enabled
+    if scope == "all" and auth_on and not auth_store.is_admin_role(user.role):
         raise HTTPException(status_code=403, detail="该操作仅管理员可用")
-    is_admin = scope == "all" or not get_settings().auth_enabled
-    return {"items": shares.list_shares(user.id, is_admin=is_admin)}
+    if not auth_on:
+        items = shares.list_shares(user.id, is_admin=True)
+    elif scope == "all":
+        org_scope = _org_scope_ids(user)
+        if org_scope is None:
+            items = shares.list_shares(user.id, is_admin=True)
+        else:
+            items = shares.list_shares(user.id, owner_ids=org_scope)
+    else:
+        items = shares.list_shares(user.id)
+    return {"items": items}
 
 
 @app.delete("/shares/{token}", dependencies=[Depends(require_api_token)])
 def revoke_share_link(token: str, user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
-    """撤销分享链接；创建人或管理员可操作。"""
-    is_admin = not get_settings().auth_enabled or auth_store.is_admin_role(user.role)
+    """撤销分享链接；创建人或管理员可操作（普通管理员仅限本组织成员创建的分享）。"""
+    auth_on = get_settings().auth_enabled
+    global_admin = (not auth_on) or auth_store.is_super_admin(user.role)
+    allowed_owner_ids: set[str] | None = None
+    if auth_on and not global_admin and auth_store.is_admin_role(user.role):
+        allowed_owner_ids = _org_scope_ids(user)
     try:
-        ok = shares.revoke_share(token, owner_id=user.id, is_admin=is_admin)
+        ok = shares.revoke_share(
+            token,
+            owner_id=user.id,
+            is_admin=global_admin,
+            allowed_owner_ids=allowed_owner_ids,
+        )
     except shares.ShareError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not ok:
@@ -3814,14 +4438,22 @@ def _sees_all_tasks(user: auth_store.User) -> bool:
     return not get_settings().auth_enabled or auth_store.is_admin_role(user.role)
 
 
+def _task_visible(task: dict[str, Any], user: auth_store.User) -> bool:
+    """任务归属校验（含回收站）：超管/单机全部；普通管理员仅本组织；普通用户仅本人。"""
+    if not get_settings().auth_enabled or auth_store.is_super_admin(user.role):
+        return True
+    owner = scheduler.task_owner(task)
+    if auth_store.is_admin_role(user.role):
+        org_scope = _org_scope_ids(user)
+        return org_scope is None or owner in org_scope
+    return owner == user.id
+
+
 def _task_for_user(task_id: str, user: auth_store.User) -> dict[str, Any]:
     """取任务并校验归属：普通用户只能看自己，管理员仅限本组织，超管全部；越权一律 404。"""
     owner = None if _sees_all_tasks(user) else user.id
     task = scheduler.get_task(task_id, owner_id=owner)
-    if task is None:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    org_scope = _org_scope_ids(user)
-    if org_scope is not None and str(task.get("owner_id") or "") not in org_scope:
+    if task is None or not _task_visible(task, user):
         raise HTTPException(status_code=404, detail="任务不存在")
     return task
 
@@ -3864,7 +4496,8 @@ def update_task(
 ) -> dict[str, Any]:
     _task_for_user(task_id, user)
     try:
-        updated = scheduler.upsert_task(payload.model_dump(), task_id=task_id)
+        # exclude_unset：只覆盖前端显式传入的字段，避免省略 sync / weekday 时被默认值清空
+        updated = scheduler.upsert_task(payload.model_dump(exclude_unset=True), task_id=task_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _task_payload(updated)
@@ -3876,9 +4509,10 @@ def create_task_script(
 ) -> dict[str, Any]:
     """把任务最近一次成功 SQL 固化成脚本草稿；不会自动切换执行通道。
 
-    脚本通道会在服务端执行 Python 代码，仅超级管理员可用（降低多用户场景的滥用面）。
+    script 通道会在服务端执行 Python 代码，仅超级管理员可用（降低多用户场景的滥用面）；
+    未启用账号体系的单机模式视为本机管理员，与 ai-fix 的豁免口径保持一致。
     """
-    if not auth_store.is_super_admin(user.role):
+    if get_settings().auth_enabled and not auth_store.is_super_admin(user.role):
         raise HTTPException(status_code=403, detail="任务脚本通道仅超级管理员可用")
     _task_for_user(task_id, user)
     try:
@@ -3893,9 +4527,15 @@ def update_task_mode(
     payload: TaskModePayload,
     user: auth_store.User = Depends(current_user),
 ) -> dict[str, Any]:
-    """人工确认后切换智能 / 脚本通道（脚本通道仅超级管理员可用）。"""
-    if payload.mode == "script" and not auth_store.is_super_admin(user.role):
-        raise HTTPException(status_code=403, detail="任务脚本通道仅超级管理员可用")
+    """人工确认后切换智能 / 脚本通道（脚本通道仅超级管理员可用；单机模式豁免）。
+
+    demo 模式会重建 ad_* 演示数据（清空现有数据），与数据管理同属管理员操作，仅超管可用。
+    """
+    if get_settings().auth_enabled:
+        if payload.mode == "script" and not auth_store.is_super_admin(user.role):
+            raise HTTPException(status_code=403, detail="任务脚本通道仅超级管理员可用")
+        if payload.mode == "demo" and not auth_store.is_super_admin(user.role):
+            raise HTTPException(status_code=403, detail="演示数据重建仅超级管理员可用")
     _task_for_user(task_id, user)
     try:
         return _task_payload(scheduler.set_task_mode(task_id, payload.mode))
@@ -3917,26 +4557,38 @@ def read_task_trash(user: auth_store.User = Depends(current_user)) -> dict[str, 
 def restore_task(
     task_id: str, user: auth_store.User = Depends(current_user)
 ) -> dict[str, Any]:
-    owner = None if _sees_all_tasks(user) else user.id
+    """从回收站恢复任务：先校验归属再恢复，避免越权状态变更。"""
+    candidate = scheduler.get_trashed_task(task_id)
+    if candidate is None or not _task_visible(candidate, user):
+        raise HTTPException(status_code=404, detail="回收站中没有该任务")
     task = scheduler.restore_task(task_id)
     if task is None:
-        raise HTTPException(status_code=404, detail="回收站中没有该任务")
-    if not _sees_all_tasks(user) and scheduler.task_owner(task) not in ("", owner):
         raise HTTPException(status_code=404, detail="回收站中没有该任务")
     return _task_payload(task)
 
 
 @app.delete("/tasks/trash", dependencies=[Depends(require_api_token)])
 def empty_task_trash(user: auth_store.User = Depends(current_user)) -> dict[str, Any]:
-    owner = None if _sees_all_tasks(user) else user.id
-    return {"ok": True, "removed": scheduler.empty_trash(owner)}
+    """清空任务回收站：超管/单机清全部，普通管理员只清本组织，普通用户只清自己。"""
+    auth_on = get_settings().auth_enabled
+    if not auth_on or auth_store.is_super_admin(user.role):
+        removed = scheduler.empty_trash()
+    elif auth_store.is_admin_role(user.role):
+        org_scope = _org_scope_ids(user)
+        removed = scheduler.empty_trash() if org_scope is None else scheduler.empty_trash(owner_ids=org_scope)
+    else:
+        removed = scheduler.empty_trash(owner_ids={user.id})
+    return {"ok": True, "removed": removed}
 
 
 @app.delete("/tasks/trash/{task_id}", dependencies=[Depends(require_api_token)])
 def purge_task(
     task_id: str, user: auth_store.User = Depends(current_user)
 ) -> dict[str, Any]:
-    _task_for_user(task_id, user)
+    """彻底删除回收站里的任务；get_task 不包含回收站任务，这里必须按回收站记录校验。"""
+    candidate = scheduler.get_trashed_task(task_id)
+    if candidate is None or not _task_visible(candidate, user):
+        raise HTTPException(status_code=404, detail="回收站中没有该任务")
     if not scheduler.purge_task(task_id):
         raise HTTPException(status_code=404, detail="回收站中没有该任务")
     return {"ok": True}
@@ -3985,6 +4637,27 @@ def run_task_now(
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     return _task_payload(task)
+
+
+@app.post("/tasks/{task_id}/ai-fix", dependencies=[Depends(require_api_token)])
+def ai_fix_task(
+    task_id: str, user: auth_store.User = Depends(current_user)
+) -> dict[str, Any]:
+    """AI 读取任务报错并尝试安全修复；脚本修复仅超级管理员/单机模式可用。"""
+    _task_for_user(task_id, user)
+    allow_script_fix = not get_settings().auth_enabled or auth_store.is_super_admin(user.role)
+    try:
+        result = task_repair.repair_task(
+            task_id, user_id=user.id, allow_script_fix=allow_script_fix
+        )
+    except task_repair.TaskRepairError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    task = result.get("task")
+    if not isinstance(task, dict):
+        task = scheduler.get_task(task_id) or {}
+    return {**{key: value for key, value in result.items() if key != "task"}, "task": _task_payload(task)}
 
 
 @app.get("/tasks/{task_id}/runs", dependencies=[Depends(require_api_token)])

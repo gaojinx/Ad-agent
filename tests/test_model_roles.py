@@ -4,7 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.config import fallback_model_profile, vision_model_profile, web_model_profile
+from app.config import (
+    fallback_model_profile,
+    video_model_profile,
+    vision_model_profile,
+    web_model_profile,
+)
 from app.core import nodes
 from app.core.llm import LLMClient
 
@@ -64,6 +69,20 @@ def test_vision_profile_falls_back_to_legacy_env_then_active():
 
     active = _settings()
     assert vision_model_profile(active)["name"] == "主模型"
+
+
+def test_video_profile_prefers_role_then_vision_model():
+    explicit = _settings(llm_video_profile="备用模型", llm_vision_profile="主模型")
+    assert video_model_profile(explicit)["model"] == "backup"
+
+    # 未指定视频模型时沿用视觉模型角色
+    inherited = _settings(llm_video_profile="", llm_vision_profile="主模型")
+    assert video_model_profile(inherited)["model"] == "main"
+
+    # 视频角色指向不存在的配置时回退到视觉模型（再回退主模型）
+    missing = _settings(llm_video_profile="已删除模型", vision_model="legacy-vision")
+    assert video_model_profile(missing)["name"] == "vision-env"
+    assert video_model_profile(_settings())["name"] == "主模型"
 
 
 def test_chat_uses_fallback_profile_after_primary_failure(monkeypatch):

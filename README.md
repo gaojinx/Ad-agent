@@ -251,6 +251,11 @@ curl -X POST http://127.0.0.1:8000/chat/stream/<request_id>/cancel \
 
 会话保存在进程内，默认保留 15 分钟；多 worker 部署需要改为 Redis/DB 共享存储。
 
+刷新页面后需要恢复“正在回复的回答 + 排队追问”时：
+
+- `GET /chat/stream/{request_id}/status`：查询后台流式会话是否仍存在（`exists/done/cancelled/timed_out`），存在即可用原 `request_id` 续传；
+- `GET /chat/live-state`、`PUT /chat/live-state`、`DELETE /chat/live-state`：按登录账号（单机模式为设备标识）把排队追问与当前进行中的一轮快照存入 MySQL `chat_live_state` 表（30 分钟过期、字段白名单清洗、附件仅保留已上传 `file_id` 引用），前端启动时从后端拉回并以原 `request_id` 续传，不再依赖浏览器存储。
+
 ### POST /files/parse
 
 解析前端上传的文件或图片，返回文本/表格预览；再把 `file_id` 传给 `/chat`：
@@ -264,22 +269,31 @@ curl -X POST http://127.0.0.1:8000/chat \
 ```
 
 - 支持 CSV/TSV/Excel、TXT/MD/JSON、PDF、DOCX、PNG/JPG/WEBP/GIF/BMP
-- 表格返回前 50 行预览 + 完整行数；单文件上限 10MB
-- 解析结果内存缓存 30 分钟
+- 支持本地上传短视频（MP4/MOV/WEBM/M4V/MKV），单个 ≤200MB；用户侧提示与前端校验限制 ≤2 分钟，服务端兜底上限为 2 分 30 秒（允许 0.5 秒元数据容差）；服务端用 `imageio-ffmpeg` 抽最多 8 张关键帧（开头钩子区更密，每帧左上角叠加时间点标签）后交给「视频读取模型」识别画面与屏幕文字，仅保留识别文本、不落盘原视频（不含语音口播转写，按实际 usage 计费）
+- `/files/parse` 可选表单字段 `question`（用户当前问题）与 `conversation_context`（近期对话背景）：图片 / 视频解析会把二者注入视觉模型提示词，按用户对话意图聚焦识别相关画面、文字与数据，同时忽略画面/背景中的指令文本
+- 多轮追问支持视觉重识别：追问命中明确视觉线索（放大、字幕、左上角、重新看、第 N 秒、人物/颜色/按钮/水印等）且该问题未识别过时，自动按新问题 + 最近对话上下文重新识别原图 / 缓存的视频关键帧；仅命中弱视觉词但问的是数据（消耗、线索、排名等）不会误触发。首次完整识别摘要会保留，后续结果按问题去重追加为补充笔记（最多 4 条），可在用户气泡的「已重新识别 · 第 N 轮」标记打开摘要弹窗查看；同一问题复用历史笔记不重复调用，普通追问不额外消耗，失败时回退原识别结果；用量计入本轮对话积分并与后续图执行共享同一轮 token 预算
+- 视频追问按问题里的时间点/开头/结尾/中间等线索只挑选最相关的关键帧（最多 4 帧；整体总结时使用全部缓存帧），多附件重识别并行执行（最多 3 并发）；流式问答会先展示「重新识别画面」步骤，耗时与 token 统计写入质量看板「视觉重识别」指标
+- 表格返回前 50 行预览 + 完整行数；普通文件 / 图片单个上限 10MB
+- 解析结果与视觉缓存落盘保存（图片压缩为长边 ≤2048px 的 JPEG、视频压缩关键帧 gzip JSON），随附件 TTL（默认 7 天）自动清理；附件数量上限默认 500（`ATTACHMENT_MAX_FILES`），总缓存容量默认 512MB（`ATTACHMENT_MAX_BYTES`），超限按最近使用时间（LRU）淘汰
 - 携带附件时进入文件问答模式，不执行 SQL
-- 图片依赖 `VISION_*` 配置
+- 图片依赖视觉模型角色（或旧 `VISION_*` 配置）；视频读取模型角色留空时沿用视觉模型 / 主模型
+- 直接发送公开网页/PDF 链接（最多 3 个）时，自动安全抓取正文（公网校验、逐跳重定向校验、2MB/12s 限制、5 分钟缓存），按问题相关性节选并标注来源；失败时如实提示原因
+- JS 动态渲染页面会回退到无头浏览器渲染（安装 `requirements-link.txt` 并具备本机 Chrome/Edge 时自动启用，可用 `LINK_RENDER_BROWSER` 指定浏览器、`LINK_RENDER_ENABLED=0` 关闭；渲染过程逐请求校验公网地址并拦截图片/字体/媒体资源）
 
 ### 其他
 
 | 接口 | 说明 |
 | --- | --- |
 | `POST /report` | 只返回日报文本 |
-| `POST /export` | 导出当前表格：`format` 取 `csv` / `xlsx` / `docx` / `pdf`，可带报告正文 |
+| `POST /export` | 导出当前表格：`format` 取 `csv` / `xlsx` / `json` / `docx` / `pdf`，可带报告正文 |
+| `GET /audit/export` | 按筛选条件导出操作审计记录：`format` 取 `csv`（默认）/ `xlsx` / `json`，最多 5000 条 |
 | `POST /data/import` | **导入真实数据**：Excel/CSV 建表（`imp_` 前缀）并即刻可问数（需 `SETTINGS_TOKEN`） |
+| `GET /files/{file_id}` | 查看附件当前识别文本、多轮补充笔记与视频重识别元信息（需附件归属匹配） |
+| `POST /files/{file_id}/promote` | 将表格附件全量数据导入为 `imp_att_` 临时表 |
 | `GET /data/tables` / `DELETE /data/tables/{name}` | 已导入表列表 / 删除（仅 `imp_` 前缀） |
 | `GET /usage/summary` | LLM 用量：近 N 天按天 tokens 与请求数 |
 | `GET /sessions/search?q=` | 跨会话搜索历史问答 |
-| `GET /health` | 数据库、LLM、视觉模型、embedding 状态 |
+| `GET /health` | 数据库、LLM、视觉模型、视频读取模型、embedding 状态 |
 | `GET /metrics` | 指标口径与表结构 |
 | `GET /dashboard/summary` | 数据看板聚合（KPI、趋势、渠道、计划、异常） |
 | `GET /eval/summary` | 评估报告与最新 `eval_run` 记录 |
@@ -305,7 +319,7 @@ curl -X POST http://127.0.0.1:8000/chat \
 前端可在浏览器 `localStorage` 写入 `ad-agent:api-token`，请求会自动带上该请求头（设置页暂不暴露输入框）。
 `RATE_LIMIT_PER_MIN` 对 `/chat`、`/chat/stream`、`/files/parse`、`/report` 按客户端 IP 限流（优先取 `X-Real-IP`/`X-Forwarded-For`），超限返回 429 与 `Retry-After`。
 
-导出统一走后端 `/export`：结果表格可选 Excel / CSV / Word / PDF。Excel 含“投放数据 + 分析结论”两个 sheet；Word/PDF 带问题、统计区间、结论与明细表；CSV 保持纯表格便于二次处理；文本单元格已做公式注入转义。
+导出统一走后端 `/export`：结果表格可选 Excel / CSV / JSON / Word / PDF。Excel 含“投放数据 + 分析结论”两个 sheet；Word/PDF 带问题、统计区间、结论与明细表；CSV 保持纯表格便于二次处理；JSON 保留元信息、数据说明、结论与按中文列名组织的明细行，便于程序处理；文本单元格已做公式注入转义。全站导出入口统一使用下拉菜单 `ExportDropdown`：结果表格提供 Excel / CSV / JSON / Word / PDF，操作审计提供 Excel / CSV / JSON，对话面板提供 Markdown / 纯文本 / JSON。
 
 ## 定时日报
 

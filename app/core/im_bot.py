@@ -80,7 +80,8 @@ def _clean_question(raw: str) -> str:
 def _verify_token(platform: str, payload: dict[str, Any], presented: str = "") -> None:
     expected = str(_setting("im_bot_verify_token", "") or "").strip()
     if not expected:
-        return
+        # 公开回调必须 fail-closed：未配置校验令牌时任何人都能触发内部超管调用 Agent
+        raise ImBotError("IM 机器人校验令牌未配置，请先在设置页填写后再启用回调")
     candidates = [
         presented,
         str(payload.get("token") or ""),

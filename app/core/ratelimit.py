@@ -54,7 +54,11 @@ class RateLimiter:
                 return False, retry_after
             bucket.append(now)
             if len(self._events) > 5000:  # 防止随机 key 撑爆内存
-                for stale_key in [k for k, v in self._events.items() if not v][:1000]:
+                # 清理陈旧 key：deque 最后一条也早于窗口起点的不会再被命中，必须一起清掉
+                stale_keys = [
+                    k for k, v in self._events.items() if not v or v[-1] < cutoff
+                ]
+                for stale_key in stale_keys[:1000]:
                     self._events.pop(stale_key, None)
             return True, 0
 

@@ -153,6 +153,47 @@ def is_project_config_question(question: str) -> bool:
     return score >= 3
 
 
+_MODEL_API_OBJECTS = (
+    "api", "apikey", "api key", "api_key", "base url", "base_url",
+    "模型", "大模型", "llm", "档位", "换模型", "切换模型", "接入模型", "添加模型",
+)
+_MODEL_API_EXCLUDES = (
+    "embedding", "rerank", "视觉", "联网模型", "数据源", "数据库", "mysql", "mcp",
+    "webhook", "通知", "部署", "docker", "端口", "长期记忆", "回收站", "知识库",
+    "定时任务", "评估报告", "数据看板", "settings_token", "api_token", "环境变量",
+)
+
+
+def is_model_api_guide_question(question: str) -> bool:
+    """是否在问「对话模型 / OpenAI 兼容 API」怎么添加或切换，可直接走确定性指引。"""
+    text = re.sub(r"\s+", " ", str(question or "")).strip().lower()
+    if not text or any(word in text for word in _MODEL_API_EXCLUDES):
+        return False
+    return any(word in text for word in _MODEL_API_OBJECTS)
+
+
+def model_api_guide(settings: Any | None = None) -> str:
+    """对话模型 API 配置的确定性指引：不调模型，路径、按钮与保存顺序按当前界面。"""
+    s = settings or get_settings()
+    profiles = model_profiles(s)
+    active = active_model_profile(s)
+    active_name = str(active.get("name") or s.llm_active_model or "未命名")
+    current = (
+        f"当前已配置 {len(profiles)} 个档位，主模型为「{active_name}」。" if profiles else ""
+    )
+    return (
+        "**路径**：设置 → AI 模型 → 添加模型\n\n"
+        "在「AI 模型」页添加一条 OpenAI 兼容的模型 API，点「保存设置」后立即生效，**不用重启**。\n\n"
+        "1. 左侧栏点「设置 → AI 模型」。\n"
+        "2. 在「模型服务」右侧点「添加模型」，填写配置名称、Base URL（通常写到 `/v1`）、"
+        "API Key、模型名；模型名不确定可点「获取模型列表」，超时和上下文窗口保持默认即可。"
+        "API Key 只填在弹窗里，不要发到对话中。\n"
+        "3. 点弹窗「确定」生成模型卡，点卡片「测试」确认连通；要作为主模型就点「设为当前」。\n"
+        "4. 点页面右上角「保存设置」落盘，未保存不会生效。\n\n"
+        f"**验证**：刷新页面能看到新模型卡且当前模型已切换，对话能正常返回即接通。{current}"
+    )
+
+
 def _mask_secret(value: Any) -> str:
     """只回显是否配置与末四位，绝不把密钥原文送进提示词或答案。"""
     key = str(value or "").strip()

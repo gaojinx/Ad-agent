@@ -192,6 +192,8 @@ export function installPopperOrigin(): void {
           node.querySelectorAll('.el-popper').forEach(trackPopper)
         }
       }
+      // 注：被移除的 popper 无需显式取消属性监听——MutationObserver 的注册记录
+      // 挂在目标节点上，节点脱离文档后随节点一起被回收，不存在长期持有问题
     }
   })
   addObserver.observe(document.body, { childList: true, subtree: true })

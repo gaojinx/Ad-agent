@@ -1,4 +1,5 @@
 import io
+import json
 
 from docx import Document
 from openpyxl import load_workbook
@@ -108,6 +109,26 @@ def test_xlsx_has_data_and_report_sheets():
     assert values[1][0] == "抖音-品牌A"
     assert sheet["B7"].number_format == "#,##0.00"
     assert sheet["D7"].number_format == "0.00%"
+
+
+def test_json_has_meta_report_and_rows():
+    content, media, ext = _build("json")
+    assert ext == "json" and media.startswith("application/json")
+    payload = json.loads(content.decode("utf-8"))
+    assert payload["title"] == "渠道消耗与线索成本"
+    assert payload["question"] == "上周各渠道消耗和线索成本"
+    assert payload["date_start"] == "2026-12-01"
+    assert payload["date_end"] == "2026-12-07"
+    assert payload["report"] == "结论\n· 抖音消耗最高"
+    assert payload["columns"] == ["计划名称", "消耗", "线索成本", "点击率"]
+    assert payload["rows"][0] == {
+        "计划名称": "抖音-品牌A",
+        "消耗": 12345.67,
+        "线索成本": 102.88,
+        "点击率": 0.0321,
+    }
+    assert payload["rows"][1]["消耗"] == 100
+    assert payload["rows"][1]["线索成本"] is None
 
 
 def test_docx_has_table_and_report():

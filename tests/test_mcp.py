@@ -151,6 +151,54 @@ def test_mcp_no_match_falls_back_to_general(monkeypatch):
     assert result.get("general_answer") is True
 
 
+def test_vague_question_does_not_hit_mcp_tool(monkeypatch):
+    """追踪码 67f82892：「有哪些」没有对象，不能被外部工具路由硬套成会议室列表。"""
+    _enable_demo_server(monkeypatch)
+    called: list[tuple] = []
+    monkeypatch.setattr(
+        mcp_hub,
+        "call_tool",
+        lambda server, tool, args=None: called.append((server, tool, args)) or "[]",
+    )
+    fake = SequentialLLM([OUT_OF_SCOPE_JSON, ROUTE_JSON])
+    monkeypatch.setattr(nodes, "llm_client", fake)
+
+    result = run_agent("有哪些")
+    assert called == []  # 未调用任何外部工具
+    assert not result.get("mcp_tool")
+    assert result.get("clarify_question") is True
+    assert "你想问「有哪些」什么" in result["report"]
+    assert fake.calls == []  # 更不会先走去生成 SQL / 选工具的模型调用
+    executed = [item["node"] for item in result["trace"]]
+    assert executed[:2] == ["intent", "reject"]
+    assert "execute_sql" not in executed
+
+
+def test_mcp_answer_guards_vague_question_directly(monkeypatch):
+    """兜底：即使直接落到 mcp_answer 节点，「有哪些」也不会调用外部工具。"""
+    _enable_demo_server(monkeypatch)
+    called: list[tuple] = []
+    monkeypatch.setattr(
+        mcp_hub, "call_tool", lambda server, tool, args=None: called.append((server, tool)) or "[]"
+    )
+    fake = SequentialLLM(
+        [
+            json.dumps({"need_web": False, "query": "", "reason": "投放问题无需联网"}),
+            "请问你想查哪方面的投放数据？",
+        ]
+    )
+    monkeypatch.setattr(nodes, "llm_client", fake)
+
+    result = nodes.mcp_answer_node(
+        {"question": "有哪些", "original_question": "有哪些", "intent": "out_of_scope", "trace": []}
+    )
+    assert called == []
+    assert not result.get("mcp_tool")
+    assert result.get("general_answer") is True
+    summaries = [item["summary"] for item in result["trace"]]
+    assert any("问题缺少对象" in text for text in summaries)
+
+
 def test_mcp_tool_error_degrades(monkeypatch):
     _enable_demo_server(monkeypatch)
 

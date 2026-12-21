@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from app.core import db
+from app.core import db, targets
 from app.core.anomalies import detect_anomalies
 
 CHANNEL_LABELS = {
@@ -150,6 +150,8 @@ def _anomalies(plans: list[dict[str, Any]], limit: int = 12) -> list[dict[str, A
             "object": item.get("object", "整体"),
             "value": item.get("value", 0),
             "threshold": item.get("threshold", 0),
+            "threshold_op": item.get("threshold_op", "gt"),
+            "kind": item.get("kind", ""),
             "level": item.get("level", "high"),
             "ratio": item.get("deviation"),
             "unit": item.get("unit", ""),
@@ -233,6 +235,7 @@ def _empty(days: int, start: dt.date | None = None, end: dt.date | None = None) 
         "channels": [],
         "plans": [],
         "anomalies": [],
+        "targets": [],
     }
 
 
@@ -286,6 +289,11 @@ def build_summary(
     current = _totals(start, end)
     previous = _totals(previous_start, previous_end)
     plans = _plans(start, end)
+    try:
+        # 目标按自身周期（月/周/自定义）评估，参照日取看板区间结束日
+        target_rows = targets.evaluate_targets(ref_date=end)
+    except Exception:  # noqa: BLE001 - 目标表未初始化/取数失败不影响看板主体
+        target_rows = []
 
     return {
         "ok": True,
@@ -298,4 +306,5 @@ def build_summary(
         "channels": _channels(start, end),
         "plans": plans,
         "anomalies": _anomalies(plans),
+        "targets": target_rows,
     }

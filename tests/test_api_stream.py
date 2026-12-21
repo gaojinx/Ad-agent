@@ -141,11 +141,13 @@ def test_settings_models_lists_available_models(monkeypatch):
     """/settings/models 用请求中的 Base URL 与 API Key 读取模型列表。"""
     seen: dict[str, str] = {}
 
-    def fake_list(base_url: str, api_key: str, *, timeout: float = 15.0) -> list[str]:
+    def fake_catalog(
+        base_url: str, api_key: str, *, timeout: float = 15.0
+    ) -> tuple[list[str], dict[str, list[str]]]:
         seen.update(base_url=base_url, api_key=api_key)
-        return ["LongCat-2.5", "LongCat-2.5-Thinking"]
+        return ["LongCat-2.5", "LongCat-2.5-Thinking"], {}
 
-    monkeypatch.setattr("app.main.list_available_models", fake_list)
+    monkeypatch.setattr("app.main.list_available_models_catalog", fake_catalog)
     with TestClient(app) as client:
         response = client.post(
             "/settings/models",
@@ -157,6 +159,7 @@ def test_settings_models_lists_available_models(monkeypatch):
         "ok": True,
         "models": ["LongCat-2.5", "LongCat-2.5-Thinking"],
         "error": "",
+        "capabilities": {},
     }
     assert seen == {"base_url": "https://api.example.com/v1", "api_key": "sk-test"}
 
@@ -165,9 +168,11 @@ def test_settings_models_reuses_saved_key(monkeypatch):
     """编辑已有配置时密钥留空，后端复用该配置已保存的 Key。"""
     seen: dict[str, str] = {}
 
-    def fake_list(base_url: str, api_key: str, *, timeout: float = 15.0) -> list[str]:
+    def fake_catalog(
+        base_url: str, api_key: str, *, timeout: float = 15.0
+    ) -> tuple[list[str], dict[str, list[str]]]:
         seen.update(base_url=base_url, api_key=api_key)
-        return ["deepseek-chat"]
+        return ["deepseek-chat"], {}
 
     monkeypatch.setattr(
         "app.main.model_profiles",
@@ -179,7 +184,7 @@ def test_settings_models_reuses_saved_key(monkeypatch):
             }
         ],
     )
-    monkeypatch.setattr("app.main.list_available_models", fake_list)
+    monkeypatch.setattr("app.main.list_available_models_catalog", fake_catalog)
     with TestClient(app) as client:
         response = client.post(
             "/settings/models",

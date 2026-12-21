@@ -67,3 +67,9 @@ reports/
 
 # 知识库自动学习待审核队列
 config/knowledge/_pending/
+
+# 运行时状态（告警检查/知识联网学习/目标风险，缺失时自动重建）
+config/metric_alert_state.json
+config/metric_alert_defaults_seeded.flag
+config/knowledge_web_learn.json
+config/target_risk_state.json

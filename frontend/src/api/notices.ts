@@ -4,7 +4,7 @@ import { http } from './http'
 export interface NoticeRecord {
   id: string
   ts: number
-  type: 'anomaly' | 'error' | 'skill'
+  type: 'anomaly' | 'error' | 'skill' | 'digest'
   title: string
   detail: string
   read: boolean
@@ -19,7 +19,10 @@ export interface NoticeCreatePayload {
 }
 
 function normalize(raw: Record<string, unknown>): NoticeRecord {
-  const type = raw.type === 'anomaly' || raw.type === 'skill' ? raw.type : 'error'
+  const type =
+    raw.type === 'anomaly' || raw.type === 'skill' || raw.type === 'digest'
+      ? raw.type
+      : 'error'
   return {
     id: String(raw.id ?? ''),
     ts: Number(raw.ts ?? 0),

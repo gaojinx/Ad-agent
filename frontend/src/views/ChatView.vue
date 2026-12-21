@@ -11,15 +11,18 @@ import {
   Picture,
   Promotion,
   UserFilled,
+  VideoCamera,
+  View,
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
+import { getAttachmentDetail } from '@/api/chat'
 import AnswerCard from '@/components/chat/AnswerCard.vue'
 import ContextCarryCard from '@/components/chat/ContextCarryCard.vue'
 import QuestionComposer from '@/components/chat/QuestionComposer.vue'
 import BrandMark from '@/components/common/BrandMark.vue'
 import { WELCOME_GROUPS } from '@/constants/examples'
-import type { AttachmentMeta, ChatReference, QuoteRef, ThinkingMode } from '@/api/types'
+import type { AttachmentDetail, AttachmentMeta, ChatReference, QuoteRef, ThinkingMode } from '@/api/types'
 import type { ChatMessage, QueuedItem } from '@/stores/chat'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
@@ -31,6 +34,18 @@ const authStore = useAuthStore()
 const tasksStore = useTasksStore()
 const router = useRouter()
 const healthStore = useHealthStore()
+
+const REFERENCE_KIND_LABEL: Record<ChatReference['type'], string> = {
+  skill: '技能',
+  metric: '指标',
+  table: '数据表',
+  knowledge: '知识',
+  task: '任务',
+}
+
+function referenceKindLabel(type: ChatReference['type']): string {
+  return REFERENCE_KIND_LABEL[type] || '引用'
+}
 
 /** 积分用完（超级管理员 / 单机模式不受限）：输入框上方给出明确提示，并阻止发送 */
 const creditsBlocked = computed(
@@ -101,6 +116,39 @@ async function startCarryConversation(): Promise<void> {
 const prefill = ref<{ text: string; ts: number } | null>(null)
 const composerRef = ref<{ focus: () => void } | null>(null)
 const quoted = ref<QuoteRef | null>(null)
+
+/* 附件「已重新识别」摘要弹窗 */
+const visionDialogVisible = ref(false)
+const visionDialogLoading = ref(false)
+const visionDialogError = ref('')
+const visionDialogTitle = ref('')
+const visionDialogData = ref<AttachmentDetail | null>(null)
+let visionDialogSeq = 0
+
+async function openVisionSummary(item: AttachmentMeta): Promise<void> {
+  const seq = ++visionDialogSeq
+  visionDialogVisible.value = true
+  visionDialogTitle.value = item.name
+  visionDialogData.value = null
+  visionDialogError.value = ''
+  visionDialogLoading.value = false
+  const fileId = item.file_id || (/^f_/.test(item.id) ? item.id : '')
+  if (!fileId) {
+    visionDialogError.value = '该附件没有可查看的识别摘要，请重新上传后再试'
+    return
+  }
+  visionDialogLoading.value = true
+  try {
+    const data = await getAttachmentDetail(fileId)
+    if (seq !== visionDialogSeq) return
+    visionDialogData.value = data
+  } catch (error) {
+    if (seq !== visionDialogSeq) return
+    visionDialogError.value = error instanceof Error ? error.message : '读取识别摘要失败，请稍后重试'
+  } finally {
+    if (seq === visionDialogSeq) visionDialogLoading.value = false
+  }
+}
 
 function fillComposer(question: string): void {
   prefill.value = { text: question, ts: Date.now() }
@@ -190,6 +238,121 @@ function saveEdit(): void {
 function cancelEdit(): void {
   editingId.value = null
 }
+
+/* 排队问题：拖动把手或在把手上按 ↑ / ↓ 键调整执行顺序 */
+const dragQueueId = ref<string | null>(null)
+const dragPointerId = ref<number | null>(null)
+const dragQueueSlot = ref<number | null>(null)
+let dragQueueListEl: HTMLElement | null = null
+
+const dragQueueFrom = computed(() =>
+  dragQueueId.value ? store.queue.findIndex((item) => item.id === dragQueueId.value) : -1,
+)
+
+const dragQueueNoop = computed(() => {
+  const from = dragQueueFrom.value
+  const slot = dragQueueSlot.value
+  if (from < 0 || slot === null) return true
+  // 落在原来的位置（前 / 后相邻槽位）不算移动，不显示插入线
+  return slot === from || slot === from + 1
+})
+
+function queueDropClass(index: number): Record<string, boolean> {
+  if (!dragQueueId.value || dragQueueNoop.value || dragQueueSlot.value === null) return {}
+  const last = store.queue.length - 1
+  return {
+    'drop-before': dragQueueSlot.value === index,
+    'drop-after': index === last && dragQueueSlot.value === store.queue.length,
+  }
+}
+
+function resetQueueDrag(): void {
+  dragQueueId.value = null
+  dragPointerId.value = null
+  dragQueueSlot.value = null
+  dragQueueListEl = null
+  document.body.classList.remove('queue-dragging')
+}
+
+function startQueueDrag(event: PointerEvent, item: QueuedItem, index: number): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  // 少于两条时把手已禁用，这里再做一次防御，避免异常事件启动拖拽
+  if (store.queue.length < 2) return
+  event.preventDefault()
+  const handle = event.currentTarget as HTMLElement
+  const list = handle.closest('.queue-list') as HTMLElement | null
+  if (!list) return
+  dragQueueListEl = list
+  dragQueueId.value = item.id
+  dragPointerId.value = event.pointerId
+  dragQueueSlot.value = index
+  document.body.classList.add('queue-dragging')
+  try {
+    handle.setPointerCapture(event.pointerId)
+  } catch {
+    /* 个别浏览器不支持 pointer capture 时仍可继续拖动 */
+  }
+  handle.focus({ preventScroll: true })
+}
+
+function onQueueDragMove(event: PointerEvent): void {
+  if (!dragQueueId.value || dragPointerId.value !== event.pointerId) return
+  const list = dragQueueListEl
+  if (!list) return
+  const cards = Array.from(list.querySelectorAll<HTMLElement>('.queue-card'))
+  let slot = cards.length
+  for (let i = 0; i < cards.length; i += 1) {
+    const rect = cards[i].getBoundingClientRect()
+    // 指针越过卡片中线后才算移动到下一槽位
+    if (event.clientY < rect.top + rect.height / 2) {
+      slot = i
+      break
+    }
+  }
+  dragQueueSlot.value = slot
+}
+
+function finishQueueDrag(apply: boolean): void {
+  const id = dragQueueId.value
+  const slot = dragQueueSlot.value
+  if (apply && id && slot !== null) {
+    const from = store.queue.findIndex((item) => item.id === id)
+    if (from >= 0) {
+      // slot 是移动前列表里的插入槽位；从后往前移时下标要减一
+      const to = from < slot ? slot - 1 : slot
+      if (to !== from) store.moveQueued(from, to)
+    }
+  }
+  resetQueueDrag()
+}
+
+function onQueueDragEnd(event: PointerEvent): void {
+  if (dragPointerId.value !== null && event.pointerId !== dragPointerId.value) return
+  // 以松手位置再算一次：避免最后一帧 pointermove 被合并导致落点滞后
+  onQueueDragMove(event)
+  finishQueueDrag(true)
+}
+
+function onQueueDragCancel(event: PointerEvent): void {
+  if (dragPointerId.value !== null && event.pointerId !== dragPointerId.value) return
+  finishQueueDrag(false)
+}
+
+function moveQueuedItem(id: string, delta: number): void {
+  const from = store.queue.findIndex((item) => item.id === id)
+  if (from < 0) return
+  const to = from + delta
+  if (to < 0 || to >= store.queue.length) return
+  store.moveQueued(from, to)
+}
+
+watch(
+  () => store.queue.map((item) => item.id),
+  (ids) => {
+    if (editingId.value && !ids.includes(editingId.value)) editingId.value = null
+    if (dragQueueId.value && !ids.includes(dragQueueId.value)) resetQueueDrag()
+  },
+)
 
 /* 用户消息悬浮操作 */
 async function copyQuestion(message: ChatMessage): Promise<void> {
@@ -351,6 +514,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  resetQueueDrag()
   composerObserver?.disconnect()
   composerObserver = null
   if (bottomFrame) {
@@ -411,7 +575,7 @@ watch(
     <div ref="scroller" class="chat-scroll" @scroll="onScroll">
       <div class="chat-inner">
         <div v-if="store.activeTask" class="chat-task-context">
-          <el-tooltip content="复制任务标识" placement="top" :show-after="0">
+          <el-tooltip content="复制任务标识" placement="top" :show-after="0" :enterable="false" :hide-after="0">
             <button type="button" class="chat-task-code" @click="copyTaskCode">
               {{ store.activeTask.code }}
             </button>
@@ -422,7 +586,7 @@ watch(
           <span class="chat-task-hint" :class="{ warn: contextPressure && contextPressure.ratio >= 0.75 }">
             {{ taskContextHint }}
           </span>
-          <el-tooltip v-if="contextWindowLabel" :content="contextWindowTip" placement="top">
+          <el-tooltip v-if="contextWindowLabel" :content="contextWindowTip" placement="top" :enterable="false" :show-after="0" :hide-after="0">
             <span class="chat-task-window">{{ contextWindowLabel }}</span>
           </el-tooltip>
           <button type="button" class="chat-task-exit" @click="startNewTaskConversation">
@@ -463,7 +627,8 @@ watch(
 
         <section
           v-if="!store.hasMessages && !store.activeContextCarry && !store.activeHydrating"
-          class="welcome"
+          :key="store.activeConversationId"
+          class="welcome chat-message-stream"
         >
           <div class="welcome-card">
             <div class="welcome-badge">NL2SQL · 安全执行</div>
@@ -500,13 +665,19 @@ watch(
 
         <section
           v-else-if="store.activeHydrating && !store.hasMessages"
-          class="history-loading"
+          :key="`loading-${store.activeConversationId}`"
+          class="history-loading chat-message-stream"
           aria-live="polite"
         >
           <span class="history-loading-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span>正在加载历史消息…</span>
         </section>
 
+        <div
+          v-if="store.hasMessages"
+          :key="store.activeConversationId"
+          class="chat-message-stream"
+        >
         <div
           v-for="message in store.messages"
           :key="message.id"
@@ -526,6 +697,17 @@ watch(
                 <span class="bubble-quote-label">引用</span>
                 <span class="bubble-quote-text">{{ message.quote.label }}</span>
               </div>
+              <div v-if="message.references?.length" class="bubble-refs">
+                <span
+                  v-for="item in message.references"
+                  :key="`${item.type}:${item.value}`"
+                  class="bubble-ref"
+                  :title="`${referenceKindLabel(item.type)}：${item.label}`"
+                >
+                  <span class="bubble-ref-kind">{{ referenceKindLabel(item.type) }}</span>
+                  <span class="bubble-ref-name">{{ item.label }}</span>
+                </span>
+              </div>
               <span v-if="message.text" class="bubble-text">{{ message.text }}</span>
               <div v-if="message.attachments?.length" class="bubble-attach">
                 <span
@@ -536,30 +718,44 @@ watch(
                 >
                   <img v-if="item.preview_url" :src="item.preview_url" class="bubble-thumb" alt="" />
                   <el-icon v-else :size="14">
-                    <Picture v-if="item.kind === 'image'" />
+                    <VideoCamera v-if="item.kind === 'video'" />
+                    <Picture v-else-if="item.kind === 'image'" />
                     <Document v-else />
                   </el-icon>
                   <span class="bubble-file-name">{{ item.name }}</span>
+                  <span v-if="item.kind === 'video' && item.video?.duration_text" class="bubble-file-duration">
+                    {{ item.video.duration_text }}
+                  </span>
+                  <button
+                    v-if="(item.vision_rounds ?? 1) > 1"
+                    type="button"
+                    class="bubble-file-vision"
+                    :title="`已按追问重新识别，点击查看当前识别摘要（第 ${item.vision_rounds} 轮）`"
+                    @click.stop="openVisionSummary(item)"
+                  >
+                    <el-icon :size="11"><View /></el-icon>
+                    已重新识别 · 第 {{ item.vision_rounds }} 轮
+                  </button>
                 </span>
               </div>
             </div>
             <div v-if="!message.taskPrompt" class="bubble-actions">
-              <el-tooltip content="复制问题" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="复制问题" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button type="button" aria-label="复制问题" @click="copyQuestion(message)">
                   <el-icon :size="13"><CopyDocument /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="编辑后重发" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="编辑后重发" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button type="button" aria-label="编辑后重发" @click="editQuestion(message)">
                   <el-icon :size="13"><EditPen /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="设为定时任务" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="设为定时任务" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button type="button" aria-label="设为定时任务" @click="scheduleFromQuestion(message)">
                   <el-icon :size="13"><AlarmClock /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="删除这组问答" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="删除这组问答" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button type="button" class="danger" aria-label="删除这组问答" @click="removeQuestion(message)">
                   <el-icon :size="13"><Delete /></el-icon>
                 </button>
@@ -583,6 +779,7 @@ watch(
             />
           </template>
         </div>
+        </div>
       </div>
     </div>
 
@@ -594,9 +791,19 @@ watch(
         </el-button>
       </Transition>
 
-      <!-- 排队中的问题：停留在输入框上方，可编辑 / 直接发送 / 删除 -->
-      <TransitionGroup name="queue" tag="div" class="queue-list">
-        <div v-for="item in store.queue" :key="item.id" class="queue-card">
+      <!-- 排队中的问题：停留在输入框上方，可拖动把手排序 / 编辑 / 直接发送 / 删除 -->
+      <TransitionGroup
+        name="queue"
+        tag="div"
+        class="queue-list"
+        :class="{ 'is-dragging': dragQueueId }"
+      >
+        <div
+          v-for="(item, index) in store.queue"
+          :key="item.id"
+          class="queue-card"
+          :class="[{ 'is-dragging': dragQueueId === item.id }, queueDropClass(index)]"
+        >
           <template v-if="editingId === item.id">
             <el-input
               v-model="editingText"
@@ -610,20 +817,41 @@ watch(
             <div class="queue-edit-hint">Enter 保存 · Esc 取消</div>
           </template>
           <template v-else>
+            <el-tooltip
+              content="拖动调整顺序，或用 ↑ / ↓ 键"
+              placement="top"
+              :show-after="0"
+              :hide-after="0"
+              :enterable="false"
+              :disabled="store.queue.length < 2 || dragQueueId !== null"
+            >
+              <button
+                type="button"
+                class="queue-drag"
+                :disabled="store.queue.length < 2"
+                :aria-label="`调整第 ${index + 1} 条排队消息的顺序`"
+                @pointerdown="startQueueDrag($event, item, index)"
+                @pointermove="onQueueDragMove"
+                @pointerup="onQueueDragEnd"
+                @pointercancel="onQueueDragCancel"
+                @keydown.up.prevent="moveQueuedItem(item.id, -1)"
+                @keydown.down.prevent="moveQueuedItem(item.id, 1)"
+              />
+            </el-tooltip>
             <span class="queue-tag">排队中</span>
             <span class="queue-text" title="点击编辑" @click="startEdit(item)">{{ item.text }}</span>
             <div class="queue-actions">
-              <el-tooltip content="编辑" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="编辑" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button class="queue-btn" aria-label="编辑" @click="startEdit(item)">
                   <el-icon :size="14"><EditPen /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="直接发送" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="直接发送" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button class="queue-btn primary" aria-label="直接发送" @click="store.sendQueuedNow(item.id)">
                   <el-icon :size="14"><Promotion /></el-icon>
                 </button>
               </el-tooltip>
-              <el-tooltip content="删除" placement="top" :show-after="0" :hide-after="0">
+              <el-tooltip content="删除" placement="top" :show-after="0" :hide-after="0" :enterable="false">
                 <button class="queue-btn danger" aria-label="删除" @click="store.removeQueued(item.id)">
                   <el-icon :size="14"><Delete /></el-icon>
                 </button>
@@ -649,7 +877,39 @@ watch(
         :quote="quoted"
         @remove-quote="quoted = null"
         @submit="onSubmit"
+        @stop="store.stopActive()"
       />
     </div>
   </div>
+
+  <el-dialog
+    v-model="visionDialogVisible"
+    :title="`识别摘要 · ${visionDialogTitle}`"
+    width="660px"
+    append-to-body
+    class="vision-dialog"
+  >
+    <div v-if="visionDialogLoading" class="vision-dialog-state">正在读取识别摘要…</div>
+    <div v-else-if="visionDialogError" class="vision-dialog-state danger">{{ visionDialogError }}</div>
+    <div v-else-if="visionDialogData" class="vision-dialog-body">
+      <div class="vision-dialog-meta">
+        <span>已识别 {{ visionDialogData.vision_rounds || 1 }} 轮</span>
+        <span v-if="visionDialogData.vision_updated_at">最近更新 {{ visionDialogData.vision_updated_at }}</span>
+      </div>
+      <div v-if="visionDialogData.visual_notes?.length" class="vision-notes">
+        <div v-for="(note, idx) in visionDialogData.visual_notes" :key="idx" class="vision-note">
+          <div class="vision-note-head">
+            <span class="vision-note-round">补充 {{ note.round || idx + 1 }}</span>
+            <span class="vision-note-q" :title="note.question">{{ note.question }}</span>
+            <span v-if="note.frame_times?.length" class="vision-note-frames">
+              重点帧 {{ note.frame_times.join('、') }}
+            </span>
+          </div>
+          <div class="vision-note-text">{{ note.text }}</div>
+        </div>
+      </div>
+      <div class="vision-full-label">当前完整识别内容</div>
+      <pre class="vision-full-text">{{ visionDialogData.text }}</pre>
+    </div>
+  </el-dialog>
 </template>

@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import threading
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -232,3 +233,101 @@ def export_csv(rows: list[dict[str, Any]]) -> str:
             ]
         )
     return "\ufeff" + buffer.getvalue()
+
+
+# 审计导出统一列定义：CSV / Excel / JSON 保持同一套字段与中文表头
+EXPORT_COLUMNS: list[dict[str, Any]] = [
+    {"key": "created_at", "label": "时间", "type": "string"},
+    {"key": "username", "label": "用户", "type": "string"},
+    {"key": "user_id", "label": "账号ID", "type": "string"},
+    {"key": "action", "label": "动作", "type": "string"},
+    {"key": "method", "label": "方法", "type": "string"},
+    {"key": "path", "label": "路径", "type": "string"},
+    {"key": "status_code", "label": "状态码", "type": "number", "precision": 0},
+    {"key": "request_id", "label": "追踪码", "type": "string"},
+    {"key": "detail", "label": "详情", "type": "string"},
+]
+
+# 审计导出支持的格式：media_type 与文件扩展名
+EXPORT_FORMATS: dict[str, tuple[str, str]] = {
+    "csv": ("text/csv; charset=utf-8", "csv"),
+    "xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xlsx",
+    ),
+    "json": ("application/json; charset=utf-8", "json"),
+}
+
+
+def _detail_text(detail: Any) -> str:
+    if detail is None:
+        return ""
+    if isinstance(detail, str):
+        return detail
+    return json.dumps(detail, ensure_ascii=False, default=str)
+
+
+def export_xlsx(rows: list[dict[str, Any]]) -> bytes:
+    """把审计记录导出为 Excel（复用 exporter 样式：标题、导出时间、表头冻结与筛选）。"""
+    from app.core import exporter
+
+    data = [
+        {
+            "created_at": str(row.get("created_at") or ""),
+            "username": str(row.get("username") or ""),
+            "user_id": str(row.get("user_id") or ""),
+            "action": str(row.get("action") or ""),
+            "method": str(row.get("method") or ""),
+            "path": str(row.get("path") or ""),
+            "status_code": row.get("status_code") or 0,
+            "request_id": str(row.get("request_id") or ""),
+            "detail": _detail_text(row.get("detail")),
+        }
+        for row in rows
+    ]
+    return exporter.build_xlsx(
+        title="操作审计记录",
+        question="",
+        report="",
+        date_start="",
+        date_end="",
+        columns=EXPORT_COLUMNS,
+        rows=data,
+        source_note="按导出时的筛选条件生成",
+        sheet_title="审计记录",
+    )
+
+
+def export_json(rows: list[dict[str, Any]]) -> str:
+    """把审计记录导出为 JSON：便于程序处理，detail 尽量还原为结构化对象。"""
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        detail = row.get("detail")
+        if isinstance(detail, str):
+            try:
+                detail = json.loads(detail)
+            except (TypeError, ValueError):
+                pass
+        try:
+            status_code = int(row.get("status_code") or 0)
+        except (TypeError, ValueError):
+            status_code = 0
+        items.append(
+            {
+                "created_at": str(row.get("created_at") or ""),
+                "username": str(row.get("username") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "action": str(row.get("action") or ""),
+                "method": str(row.get("method") or ""),
+                "path": str(row.get("path") or ""),
+                "status_code": status_code,
+                "request_id": str(row.get("request_id") or ""),
+                "detail": detail,
+            }
+        )
+    payload = {
+        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(items),
+        "items": items,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)

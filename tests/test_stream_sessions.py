@@ -106,3 +106,24 @@ def test_http_stream_rejects_request_id_reuse_with_different_payload(monkeypatch
     assert client.post("/chat/stream", json={"question": "问题 A", "request_id": request_id}).status_code == 200
     conflict = client.post("/chat/stream", json={"question": "问题 B", "request_id": request_id})
     assert conflict.status_code == 409
+
+
+def test_http_stream_status_reports_resumable_session(monkeypatch):
+    def fake_stream_agent(question, **kwargs):
+        yield {"type": "done", "response": {"report": "ok"}}
+
+    monkeypatch.setattr(main, "stream_agent", fake_stream_agent)
+    client = TestClient(main.app)
+    request_id = "http-stream-status-1"
+    assert client.post(
+        "/chat/stream", json={"question": "状态测试", "request_id": request_id}
+    ).status_code == 200
+    res = client.get(f"/chat/stream/{request_id}/status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["exists"] is True
+    assert data["done"] is True
+
+    missing = client.get("/chat/stream/no-such-stream/status")
+    assert missing.status_code == 200
+    assert missing.json()["exists"] is False

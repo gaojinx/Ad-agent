@@ -108,6 +108,9 @@ def test_quality_report_aggregates_trace_logs(tmp_path, monkeypatch):
             "answer_shape": "lookup",
             "trace": [
                 {"node": "gen_sql", "elapsed_ms": 100, "status": "success"},
+                {"node": "vision_recheck", "elapsed_ms": 200, "status": "success",
+                 "triggered": 1, "updated": 1, "reused": 0,
+                 "tokens": {"prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180}},
                 {"node": "gen_report", "elapsed_ms": 700, "status": "success", "source": "llm"},
             ],
         },
@@ -119,6 +122,9 @@ def test_quality_report_aggregates_trace_logs(tmp_path, monkeypatch):
             "trace": [
                 {"node": "gen_report", "elapsed_ms": 100, "status": "skipped", "source": "template",
                  "note": "LLM 日报生成失败，模板降级"},
+                {"node": "vision_recheck", "elapsed_ms": 100, "status": "failed",
+                 "triggered": 1, "updated": 0, "failed": 1, "reused": 0,
+                 "tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}},
             ],
         },
         {
@@ -157,6 +163,14 @@ def test_quality_report_aggregates_trace_logs(tmp_path, monkeypatch):
     assert trace["shapes"]["lookup"] == 3
     node_map = {item["node"]: item for item in trace["nodes"]}
     assert node_map["gen_report"]["count"] == 4
+    vision = trace["vision_recheck"]
+    assert vision["count"] == 2
+    assert vision["triggered"] == 2
+    assert vision["updated"] == 1
+    assert vision["failure_count"] == 1
+    assert vision["failure_rate"] == 0.5
+    assert vision["avg_ms"] == 150.0
+    assert vision["avg_tokens"] == 90.0
 
     detail = quality.trace_detail("req-2")
     assert detail["found"] is True

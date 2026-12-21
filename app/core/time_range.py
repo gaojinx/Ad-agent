@@ -16,6 +16,8 @@ _CN_DIGITS = {
 }
 _NUM_PATTERN = r"(\d+|[一二两三四五六七八九十]+)"
 _MONTH_NUM = r"(\d{1,2}|[一二三四五六七八九十]{1,3})"
+_COMPARE_CUES = ("对比", "相比", "比较", "vs", "VS", "环比", "同比")
+_COMPARE_SPLIT_RE = re.compile(r"(?:对比|相比|比较|vs|VS|环比|同比|和|与|跟|同|、)")
 
 # 问“今天几号 / 现在几点”这类日历问题，不是投放取数，也不能被多轮追问改写。
 _CALENDAR_QUESTION = re.compile(
@@ -165,6 +167,63 @@ def resolve_date_range_detail(
             return start, end, True
 
     return base - timedelta(days=DEFAULT_DAYS - 1), base, False
+
+
+def resolve_compare_periods(
+    question: str, base_date: date | None = None
+) -> list[dict[str, object]]:
+    """识别「本周和上周对比」这类多时段对比问句，返回按问句顺序排列的时段。
+
+    仅在有明确对比语义（对比/相比/比较/vs/环比/同比）且至少解析出两个时段时返回；
+    普通单时段问句返回空列表，调用方继续沿用 ``resolve_date_range_detail``。
+    """
+    text = question or ""
+    if not any(cue in text for cue in _COMPARE_CUES):
+        return []
+    base = base_date or date.today()
+    parts = _COMPARE_SPLIT_RE.split(text)
+    periods: list[dict[str, object]] = []
+    pending_previous: list[tuple[str, int]] = []
+    for raw in parts:
+        segment = raw.strip()
+        if not segment:
+            continue
+        expr = find_time_expression(segment)
+        if expr:
+            if expr in ("昨天", "昨日") and "今天" in text:
+                target = base - timedelta(days=1)
+                periods.append({"label": expr, "start": target, "end": target})
+                continue
+            start, end, matched = resolve_date_range_detail(segment, base)
+            if matched:
+                periods.append({"label": expr, "start": start, "end": end})
+                continue
+        previous_days = re.search(
+            rf"(?:前|之前|上一个|上个)\s*{_NUM_PATTERN}\s*天", segment
+        )
+        if previous_days:
+            days = _to_int(previous_days.group(1)) or 0
+            if days > 0:
+                pending_previous.append((previous_days.group(0).replace(" ", ""), days))
+    for label, days in pending_previous:
+        if not periods:
+            break
+        anchor = periods[-1]["start"]
+        if not isinstance(anchor, date):
+            continue
+        end = anchor - timedelta(days=1)
+        periods.append({"label": label, "start": end - timedelta(days=days - 1), "end": end})
+    deduped: list[dict[str, object]] = []
+    seen: set[tuple[date, date]] = set()
+    for item in periods:
+        key = (item["start"], item["end"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    if len(deduped) < 2:
+        return []
+    return deduped[:3]
 
 
 def find_time_expression(text: str) -> str | None:

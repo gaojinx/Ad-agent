@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
 
 import type {
   ColDef,
@@ -15,6 +15,7 @@ import type { EChartsCoreOption } from 'echarts/core'
 
 import type { ColumnMeta } from '@/api/types'
 import ExportMenu from '@/components/common/ExportMenu.vue'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 import { AG_GRID_LOCALE_CN } from '@/constants/agGridLocale'
 import { cellLabel, displayLabel } from '@/constants/fieldLabels'
 import { columnsFromMeta } from '@/utils/exportFile'
@@ -301,6 +302,42 @@ const chartable = computed(
     props.rows.length <= 30,
 )
 
+/* 表格 / 图表切换：与全站胶囊横条切换同款滑块设计 */
+const viewCapsuleEl = ref<HTMLElement | null>(null)
+const {
+  indicator: viewIndicator,
+  pulse: viewPulse,
+  measure: measureViewIndicator,
+  pulseIndicator: pulseViewIndicator,
+  observe: observeViewCapsule,
+} = useCapsuleIndicator(viewCapsuleEl, '.grid-view-btn.active')
+
+function setViewMode(mode: ViewMode): void {
+  if (viewMode.value === mode) return
+  viewMode.value = mode
+  nextTick(() => {
+    measureViewIndicator()
+    pulseViewIndicator()
+  })
+}
+
+watch(chartable, (canChart) => {
+  nextTick(() => {
+    if (canChart) {
+      measureViewIndicator()
+      observeViewCapsule()
+    }
+  })
+})
+
+onMounted(() => {
+  nextTick(() => {
+    measureViewIndicator()
+    observeViewCapsule()
+    document.fonts?.ready.then(() => measureViewIndicator()).catch(() => {})
+  })
+})
+
 const chartMetric = ref(numericColumns.value[0] ?? '')
 const activeChartMetric = computed(() => {
   if (chartMetric.value && numericColumns.value.includes(chartMetric.value)) {
@@ -435,10 +472,45 @@ defineExpose({ focusRow })
             :source-note="sourceNote"
           />
         </span>
-        <el-radio-group v-if="chartable" v-model="viewMode" size="small" @mouseenter="prefetchChart">
-          <el-radio-button value="table">表格</el-radio-button>
-          <el-radio-button value="chart">图表</el-radio-button>
-        </el-radio-group>
+        <div
+          v-if="chartable"
+          ref="viewCapsuleEl"
+          class="grid-view-capsule"
+          role="tablist"
+          aria-label="结果视图"
+          @mouseenter="prefetchChart"
+        >
+          <span
+            class="grid-view-indicator"
+            :class="{ ready: viewIndicator.ready, moving: viewPulse }"
+            aria-hidden="true"
+            :style="{
+              width: `${viewIndicator.width}px`,
+              height: `${viewIndicator.height}px`,
+              transform: `translate(${viewIndicator.left}px, ${viewIndicator.top}px)`,
+            }"
+          ></span>
+          <button
+            type="button"
+            role="tab"
+            class="grid-view-btn"
+            :class="{ active: viewMode === 'table' }"
+            :aria-selected="viewMode === 'table'"
+            @click="setViewMode('table')"
+          >
+            <span class="grid-view-label">表格</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="grid-view-btn"
+            :class="{ active: viewMode === 'chart' }"
+            :aria-selected="viewMode === 'chart'"
+            @click="setViewMode('chart')"
+          >
+            <span class="grid-view-label">图表</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -497,6 +569,126 @@ defineExpose({ focusRow })
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 表格 / 图表切换：与全站胶囊横条切换同款滑块设计 */
+.grid-view-capsule {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+
+.grid-view-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  box-shadow:
+    0 1px 5px color-mix(in srgb, var(--brand) 20%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--brand) 16%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width;
+  transform-origin: center;
+  transition: none;
+}
+
+.grid-view-indicator.ready {
+  opacity: 1;
+  transition:
+    transform 0.42s cubic-bezier(0.3, 1.45, 0.45, 1),
+    width 0.36s cubic-bezier(0.3, 1.45, 0.45, 1),
+    opacity 0.16s ease;
+}
+
+.grid-view-indicator.ready.moving {
+  animation: grid-view-indicator-stretch 0.42s cubic-bezier(0.3, 1.2, 0.4, 1);
+}
+
+@keyframes grid-view-indicator-stretch {
+  0% {
+    scale: 0.94 1;
+  }
+  38% {
+    scale: 1.08 1.06;
+  }
+  72% {
+    scale: 1.02 1;
+  }
+  100% {
+    scale: 1 1;
+  }
+}
+
+.grid-view-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 11px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.22s ease;
+}
+
+.grid-view-btn:hover {
+  color: var(--text);
+}
+
+.grid-view-btn.active {
+  color: var(--brand);
+}
+
+.grid-view-label {
+  display: inline-block;
+  transform-origin: center;
+}
+
+.grid-view-btn.active .grid-view-label {
+  animation: grid-view-label-pop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@keyframes grid-view-label-pop {
+  0% {
+    transform: scale(0.86);
+    opacity: 0.45;
+  }
+  58% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grid-view-indicator.ready {
+    transition: opacity 0.12s ease;
+  }
+
+  .grid-view-indicator.ready.moving,
+  .grid-view-btn.active .grid-view-label {
+    animation: none;
+  }
 }
 
 /* 表格 / 图表共用同一高度容器：切换时区块不上下弹，只做淡入位移动画 */

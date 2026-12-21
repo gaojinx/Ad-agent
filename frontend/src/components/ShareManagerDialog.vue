@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import { CopyDocument, Link, Refresh, Share, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { createSessionShare, getShares, revokeShare } from '@/api/chat'
 import type { SessionScope, ShareLinkItem } from '@/api/types'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 
 const props = withDefaults(
   defineProps<{
@@ -26,7 +27,43 @@ const visible = computed({
 })
 
 const scope = ref<SessionScope>('mine')
+const shareScopeEl = ref<HTMLElement | null>(null)
+const {
+  indicator: scopeIndicator,
+  pulse: scopePulse,
+  measure: measureScopeIndicator,
+  pulseIndicator: pulseScopeIndicator,
+  observe: observeScopeTabs,
+} = useCapsuleIndicator(shareScopeEl, '.share-scope-btn.active')
+watch(scope, () => nextTick(() => measureScopeIndicator()))
 const shares = ref<ShareLinkItem[]>([])
+const statusFilter = ref<'all' | 'active' | 'inactive'>('all')
+const shareFilterEl = ref<HTMLElement | null>(null)
+const {
+  indicator: filterIndicator,
+  pulse: filterPulse,
+  measure: measureFilterIndicator,
+  pulseIndicator: pulseFilterIndicator,
+  observe: observeFilterTabs,
+} = useCapsuleIndicator(shareFilterEl, '.share-filter-btn.active')
+watch(
+  [shares, statusFilter],
+  () =>
+    nextTick(() => {
+      if (shares.value.length) observeFilterTabs()
+      measureFilterIndicator()
+    }),
+  { flush: 'post' },
+)
+
+function setStatusFilter(next: 'all' | 'active' | 'inactive'): void {
+  if (statusFilter.value === next) return
+  statusFilter.value = next
+  nextTick(() => {
+    measureFilterIndicator()
+    pulseFilterIndicator()
+  })
+}
 const loading = ref(false)
 const errorText = ref('')
 const creating = ref(false)
@@ -37,7 +74,6 @@ const expandedToken = ref('')
 const createdShare = ref<ShareLinkItem | null>(null)
 const copiedToken = ref('')
 const revokingToken = ref('')
-const statusFilter = ref<'all' | 'active' | 'inactive'>('all')
 let loadSeq = 0
 let copyTimer: number | undefined
 
@@ -109,6 +145,10 @@ function resetCopyHint(): void {
   if (copyTimer) window.clearTimeout(copyTimer)
 }
 
+onBeforeUnmount(() => {
+  if (copyTimer) window.clearTimeout(copyTimer)
+})
+
 /** 优先用 Clipboard API；HTTP 内网/朋友访问等非安全上下文退回到 execCommand 复制 */
 async function writeClipboard(text: string): Promise<boolean> {
   try {
@@ -160,6 +200,10 @@ function setScope(next: SessionScope): void {
   if (scope.value === next) return
   scope.value = next
   statusFilter.value = 'all'
+  nextTick(() => {
+    measureScopeIndicator()
+    pulseScopeIndicator()
+  })
   void load()
 }
 
@@ -260,6 +304,16 @@ watch(
     errorText.value = ''
     resetCopyHint()
     void load()
+    nextTick(() => {
+      measureScopeIndicator()
+      observeScopeTabs()
+      measureFilterIndicator()
+      observeFilterTabs()
+      document.fonts?.ready.then(() => {
+        measureScopeIndicator()
+        measureFilterIndicator()
+      }).catch(() => {})
+    })
   },
 )
 </script>
@@ -344,7 +398,18 @@ watch(
       </div>
 
       <div class="share-list-head">
-        <div class="share-list-tabs" role="tablist" aria-label="分享范围">
+        <div ref="shareScopeEl" class="share-list-tabs" role="tablist" aria-label="分享范围">
+          <span
+            v-if="allowAll"
+            class="share-scope-indicator"
+            :class="{ ready: scopeIndicator.ready, moving: scopePulse }"
+            aria-hidden="true"
+            :style="{
+              width: `${scopeIndicator.width}px`,
+              height: `${scopeIndicator.height}px`,
+              transform: `translate(${scopeIndicator.left}px, ${scopeIndicator.top}px)`,
+            }"
+          ></span>
           <button
             v-if="allowAll"
             type="button"
@@ -354,7 +419,7 @@ watch(
             :aria-selected="scope === 'mine'"
             @click="setScope('mine')"
           >
-            我的分享
+            <span class="share-scope-label">我的分享</span>
           </button>
           <button
             v-if="allowAll"
@@ -365,38 +430,63 @@ watch(
             :aria-selected="scope === 'all'"
             @click="setScope('all')"
           >
-            全部账号
+            <span class="share-scope-label">全部账号</span>
           </button>
           <span v-if="!allowAll" class="share-list-title">我的分享</span>
         </div>
         <el-button size="small" :loading="loading" @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
       </div>
 
-      <div v-if="shares.length" class="share-filter-row" role="group" aria-label="按状态筛选分享">
+      <div
+        v-if="shares.length"
+        ref="shareFilterEl"
+        class="share-filter-row"
+        role="tablist"
+        aria-label="按状态筛选分享"
+      >
+        <span
+          class="share-filter-indicator"
+          :class="{ ready: filterIndicator.ready, moving: filterPulse }"
+          aria-hidden="true"
+          :style="{
+            width: `${filterIndicator.width}px`,
+            height: `${filterIndicator.height}px`,
+            transform: `translate(${filterIndicator.left}px, ${filterIndicator.top}px)`,
+          }"
+        ></span>
         <button
           type="button"
+          role="tab"
           class="share-filter-btn"
           :class="{ active: statusFilter === 'all' }"
-          @click="statusFilter = 'all'"
+          :aria-selected="statusFilter === 'all'"
+          @click="setStatusFilter('all')"
         >
-          全部 {{ shares.length }}
+          <span class="share-filter-label">全部</span>
+          <span class="share-filter-count">{{ shares.length }}</span>
         </button>
         <button
           type="button"
+          role="tab"
           class="share-filter-btn"
           :class="{ active: statusFilter === 'active' }"
-          @click="statusFilter = 'active'"
+          :aria-selected="statusFilter === 'active'"
+          @click="setStatusFilter('active')"
         >
-          有效 {{ activeCount }}
+          <span class="share-filter-label">有效</span>
+          <span class="share-filter-count">{{ activeCount }}</span>
         </button>
         <button
           type="button"
+          role="tab"
           class="share-filter-btn"
           :class="{ active: statusFilter === 'inactive' }"
+          :aria-selected="statusFilter === 'inactive'"
           :disabled="!inactiveCount"
-          @click="statusFilter = 'inactive'"
+          @click="setStatusFilter('inactive')"
         >
-          已失效 {{ inactiveCount }}
+          <span class="share-filter-label">已失效</span>
+          <span class="share-filter-count">{{ inactiveCount }}</span>
         </button>
       </div>
 
@@ -625,34 +715,107 @@ watch(
   justify-content: space-between;
   gap: 10px;
 }
+/* 分享范围切换：与全站胶囊横条切换同款滑块设计 */
 .share-list-tabs {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2px;
   border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--app-bg);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+.share-scope-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  box-shadow:
+    0 1px 5px color-mix(in srgb, var(--brand) 20%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--brand) 16%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width;
+  transform-origin: center;
+  transition: none;
+}
+.share-scope-indicator.ready {
+  opacity: 1;
+  transition:
+    transform 0.42s cubic-bezier(0.3, 1.45, 0.45, 1),
+    width 0.36s cubic-bezier(0.3, 1.45, 0.45, 1),
+    opacity 0.16s ease;
+}
+.share-scope-indicator.ready.moving {
+  animation: share-scope-indicator-stretch 0.42s cubic-bezier(0.3, 1.2, 0.4, 1);
+}
+@keyframes share-scope-indicator-stretch {
+  0% {
+    scale: 0.94 1;
+  }
+  38% {
+    scale: 1.08 1.06;
+  }
+  72% {
+    scale: 1.02 1;
+  }
+  100% {
+    scale: 1 1;
+  }
 }
 .share-scope-btn {
-  padding: 5px 10px;
+  position: relative;
+  z-index: 1;
+  padding: 5px 12px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 999px;
   background: transparent;
   color: var(--muted);
   font-size: 12px;
+  font-weight: 500;
   line-height: 1.3;
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease;
+  transition: color 0.22s ease;
 }
 .share-scope-btn:hover {
   color: var(--text);
 }
 .share-scope-btn.active {
-  background: var(--panel);
   color: var(--brand);
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08);
+  font-weight: 500;
+}
+.share-scope-label {
+  display: inline-block;
+  transform-origin: center;
+}
+.share-scope-btn.active .share-scope-label {
+  animation: share-scope-label-pop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+@keyframes share-scope-label-pop {
+  0% {
+    transform: scale(0.86);
+    opacity: 0.45;
+  }
+  58% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .share-scope-indicator.ready {
+    transition: opacity 0.12s ease;
+  }
+  .share-scope-indicator.ready.moving,
+  .share-scope-btn.active .share-scope-label {
+    animation: none;
+  }
 }
 .share-list-title {
   padding: 4px 8px;
@@ -685,37 +848,135 @@ watch(
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+/* 分享状态筛选：与全站胶囊横条切换同款滑块设计 */
 .share-filter-row {
-  display: flex;
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 2px;
   margin-top: -4px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+.share-filter-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  box-shadow:
+    0 1px 5px color-mix(in srgb, var(--brand) 20%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--brand) 16%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width;
+  transform-origin: center;
+  transition: none;
+}
+.share-filter-indicator.ready {
+  opacity: 1;
+  transition:
+    transform 0.42s cubic-bezier(0.3, 1.45, 0.45, 1),
+    width 0.36s cubic-bezier(0.3, 1.45, 0.45, 1),
+    opacity 0.16s ease;
+}
+.share-filter-indicator.ready.moving {
+  animation: share-filter-indicator-stretch 0.42s cubic-bezier(0.3, 1.2, 0.4, 1);
+}
+@keyframes share-filter-indicator-stretch {
+  0% {
+    scale: 0.94 1;
+  }
+  38% {
+    scale: 1.08 1.06;
+  }
+  72% {
+    scale: 1.02 1;
+  }
+  100% {
+    scale: 1 1;
+  }
 }
 .share-filter-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 4px 10px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--muted);
   font-size: 11.5px;
+  font-weight: 500;
   line-height: 1.4;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+  transition: color 0.22s ease;
 }
 .share-filter-btn:hover:not(:disabled) {
   color: var(--text);
-  border-color: color-mix(in srgb, var(--brand) 36%, var(--border));
 }
 .share-filter-btn.active {
   color: var(--brand);
-  border-color: color-mix(in srgb, var(--brand) 40%, var(--border));
-  background: var(--brand-soft);
-  font-weight: 600;
+  font-weight: 500;
 }
 .share-filter-btn:disabled {
   opacity: 0.45;
   cursor: default;
+}
+.share-filter-label {
+  display: inline-block;
+  transform-origin: center;
+}
+.share-filter-btn.active .share-filter-label {
+  animation: share-filter-label-pop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.share-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.22s ease, color 0.22s ease;
+}
+.share-filter-btn.active .share-filter-count {
+  background: color-mix(in srgb, var(--brand) 15%, transparent);
+  color: var(--brand);
+}
+@keyframes share-filter-label-pop {
+  0% {
+    transform: scale(0.86);
+    opacity: 0.45;
+  }
+  58% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .share-filter-indicator.ready {
+    transition: opacity 0.12s ease;
+  }
+  .share-filter-indicator.ready.moving,
+  .share-filter-btn.active .share-filter-label {
+    animation: none;
+  }
 }
 .share-list {
   display: flex;

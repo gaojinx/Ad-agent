@@ -1,12 +1,24 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-import { CopyDocument, Download, Refresh, Search } from '@element-plus/icons-vue'
+import { CopyDocument, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
-import { exportAuditLogs, getAuditLogs } from '@/api'
+import { exportAuditLogs, getAuditLogs, type AuditExportFormat } from '@/api'
 import type { AuditLogItem } from '@/api/types'
 import AsyncState from '@/components/common/AsyncState.vue'
+import ExportDropdown from '@/components/common/ExportDropdown.vue'
+
+const AUDIT_EXPORT_OPTIONS = [
+  { value: 'xlsx', label: 'Excel 表格（.xlsx）' },
+  { value: 'csv', label: 'CSV（.csv）' },
+  { value: 'json', label: 'JSON（.json）', divided: true },
+]
+const AUDIT_EXPORT_LABELS: Record<AuditExportFormat, string> = {
+  xlsx: 'Excel 表格',
+  csv: 'CSV',
+  json: 'JSON',
+}
 
 const ACTION_OPTIONS = [
   { value: '', label: '全部动作' },
@@ -117,14 +129,17 @@ async function copyText(value: string, tip: string): Promise<void> {
   }
 }
 
-async function exportLogs(): Promise<void> {
+async function exportLogs(format: string): Promise<void> {
   if (exporting.value) return
+  const ext = (['csv', 'xlsx', 'json'].includes(format) ? format : 'csv') as AuditExportFormat
+  const label = AUDIT_EXPORT_LABELS[ext]
   exporting.value = true
   try {
     const blob = await exportAuditLogs({
       limit: 2000,
       action: action.value || undefined,
       keyword: keyword.value.trim() || undefined,
+      format: ext,
     })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -132,13 +147,17 @@ async function exportLogs(): Promise<void> {
     const pad = (n: number) => String(n).padStart(2, '0')
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
     link.href = url
-    link.download = `audit_logs_${stamp}.csv`
+    link.download = `audit_logs_${stamp}.${ext}`
     link.style.display = 'none'
     document.body.appendChild(link)
     link.click()
     link.remove()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    ElMessage.success(hasFilter.value ? '已按当前筛选导出 CSV（最近 2000 条）' : '已导出 CSV（最近 2000 条）')
+    ElMessage.success(
+      hasFilter.value
+        ? `已按当前筛选导出 ${label}（最近 2000 条）`
+        : `已导出 ${label}（最近 2000 条）`,
+    )
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '导出失败，请稍后重试')
   } finally {
@@ -197,14 +216,13 @@ onMounted(() => {
             <el-option :value="200" label="最近 200 条" />
           </el-select>
           <el-button @click="load()">查询</el-button>
-          <el-button
+          <ExportDropdown
+            :options="AUDIT_EXPORT_OPTIONS"
             :loading="exporting"
             :disabled="loading || (!loaded && !logs.length)"
-            title="按当前筛选条件导出最近 2000 条记录为 CSV"
-            @click="exportLogs()"
-          >
-            <el-icon><Download /></el-icon>导出 CSV
-          </el-button>
+            title="按当前筛选条件导出最近 2000 条记录"
+            @command="exportLogs"
+          />
         </div>
 
         <div v-if="loading && !loaded" class="audit-state">

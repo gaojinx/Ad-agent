@@ -64,6 +64,8 @@ class StreamCancelled(Exception):
 class StreamSession:
     id: str
     fingerprint: str
+    # 会话归属主体（认证用户 ID / 单机设备 ID）：取消、状态查询与重连时校验，防越权
+    owner_id: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
     done: bool = False
     error: str | None = None
@@ -78,7 +80,18 @@ class StreamSession:
         default=None, repr=False
     )
     _closing: bool = field(default=False, repr=False)
+    # 超时看门狗线程；会话正常结束/超时收口后必须 cancel，避免 Timer 线程常驻到 deadline
+    _timer: threading.Timer | None = field(default=None, repr=False, compare=False)
     _condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
+
+    def _stop_timer(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa: BLE001 - 取消失败不影响会话收尾
+                pass
 
     @property
     def count(self) -> int:
@@ -100,6 +113,7 @@ class StreamSession:
                 self.error = error
             self.updated_at = time.time()
             self._condition.notify_all()
+        self._stop_timer()
 
     def cancel(self) -> None:
         with self._condition:
@@ -125,7 +139,8 @@ class StreamSession:
             self.done = True
             self.updated_at = time.time()
             self._condition.notify_all()
-            return True
+        self._stop_timer()
+        return True
 
     def wait_after(self, after: int, timeout: float = 15.0) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
         """返回 (seq, event) 列表和是否已完成；seq 从 1 开始。"""
@@ -166,10 +181,12 @@ class RedisStreamSession:
         deadline: float | None = None,
         timeout_handler: Callable[["RedisStreamSession"], dict[str, Any]] | None = None,
         local_producer: bool = False,
+        owner_id: str = "",
     ) -> None:
         self._client = client
         self.id = stream_id
         self.fingerprint = fingerprint
+        self.owner_id = owner_id
         self._ttl_sec = ttl_sec
         self.deadline = deadline
         self.timeout_handler = timeout_handler
@@ -179,6 +196,16 @@ class RedisStreamSession:
         self._local_producer = local_producer
         self._cancel_cache: bool | None = None
         self._cancel_cache_at = 0.0
+        self._timer: threading.Timer | None = None
+
+    def _stop_timer(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- 内部工具 ----------
     def _meta(self) -> dict[str, str]:
@@ -251,6 +278,7 @@ class RedisStreamSession:
         if self.done:
             self._touch(int(self._ttl_sec))
             _drop_cond(self.id)
+            self._stop_timer()
             return
         mapping = {"done": "1", "updated_at": str(time.time())}
         if error:
@@ -260,6 +288,7 @@ class RedisStreamSession:
         self._touch(int(self._ttl_sec))
         self._notify()
         _drop_cond(self.id)
+        self._stop_timer()
 
     def begin_timeout_close(self) -> bool:
         """超时收口占位：看门狗 / producer / 消费端兜底之间只允许一个执行收尾。"""
@@ -285,6 +314,7 @@ class RedisStreamSession:
         self._touch(int(self._ttl_sec))
         self._notify()
         _drop_cond(self.id)
+        self._stop_timer()
         return True
 
     def _read(self, after: int) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
@@ -371,6 +401,7 @@ class StreamRegistry:
         *,
         timeout_sec: float = 0,
         on_timeout: Callable[[StreamSession], dict[str, Any]] | None = None,
+        owner_id: str = "",
     ) -> StreamSession:
         """取得已有会话，或启动一个后台生产线程。
 
@@ -391,6 +422,7 @@ class StreamRegistry:
                     producer,
                     timeout_sec=timeout_sec,
                     on_timeout=on_timeout,
+                    owner_id=owner_id,
                 )
             except (ValueError, RuntimeError):
                 raise
@@ -401,6 +433,8 @@ class StreamRegistry:
             existing = self._sessions.get(stream_id)
             if existing is not None:
                 if existing.fingerprint != fingerprint:
+                    raise ValueError("request_id 已被其他请求占用，请换一个 request_id")
+                if existing.owner_id and owner_id and existing.owner_id != owner_id:
                     raise ValueError("request_id 已被其他请求占用，请换一个 request_id")
                 return existing
             if len(self._sessions) >= self.max_sessions:
@@ -414,6 +448,7 @@ class StreamRegistry:
             session = StreamSession(
                 id=stream_id,
                 fingerprint=fingerprint,
+                owner_id=owner_id,
                 deadline=deadline,
                 timeout_handler=on_timeout,
             )
@@ -425,6 +460,7 @@ class StreamRegistry:
                     args=(session, on_timeout),
                 )
                 timer.daemon = True
+                session._timer = timer
                 timer.start()
             thread = threading.Thread(
                 target=self._run,
@@ -444,6 +480,7 @@ class StreamRegistry:
         *,
         timeout_sec: float = 0,
         on_timeout: Callable[[Any], dict[str, Any]] | None = None,
+        owner_id: str = "",
     ) -> RedisStreamSession:
         """Redis 后端：跨 worker 原子地「取已有会话或新建并启动 producer」。"""
         meta_key = f"ad:stream:{stream_id}"
@@ -463,8 +500,17 @@ class StreamRegistry:
             if meta:
                 if str(meta.get("fingerprint") or "") != fingerprint:
                     raise ValueError("request_id 已被其他请求占用，请换一个 request_id")
+                stored_owner = str(meta.get("owner_id") or "")
+                if stored_owner and owner_id and stored_owner != owner_id:
+                    raise ValueError("request_id 已被其他请求占用，请换一个 request_id")
                 # 已有会话：重连只取状态，不重跑 producer
-                return RedisStreamSession(client, stream_id, fingerprint, ttl_sec=self.ttl_sec)
+                return RedisStreamSession(
+                    client,
+                    stream_id,
+                    fingerprint,
+                    ttl_sec=self.ttl_sec,
+                    owner_id=stored_owner,
+                )
 
             # 清理 active 集合里已过期（meta 键不存在）的残留 id 后再判断容量
             alive = 0
@@ -488,6 +534,7 @@ class StreamRegistry:
                     "cancelled": "0",
                     "timed_out": "0",
                     "error": "",
+                    "owner_id": owner_id,
                     "created_at": str(now),
                     "updated_at": str(now),
                     "deadline": str(deadline or ""),
@@ -505,6 +552,7 @@ class StreamRegistry:
                 deadline=deadline,
                 timeout_handler=on_timeout,
                 local_producer=True,
+                owner_id=owner_id,
             )
         finally:
             try:
@@ -521,6 +569,7 @@ class StreamRegistry:
                 args=(session, on_timeout),
             )
             timer.daemon = True
+            session._timer = timer
             timer.start()
         thread = threading.Thread(
             target=self._run,
@@ -566,9 +615,10 @@ class StreamRegistry:
                 session.append(event)
             if session.cancelled and not session.timed_out:
                 session.append({"type": "error", "message": "已停止生成"})
-        except Exception as exc:  # pragma: no cover - 由具体请求路径覆盖
+        except Exception:  # pragma: no cover - 由具体请求路径覆盖
             logger.exception("chat stream failed request_id=%s", session.id)
-            session.append({"type": "error", "message": f"Agent 执行失败：{exc}"})
+            # 内部异常细节只进日志，不向前端回传（可能含 SQL/DSN 等实现信息）
+            session.append({"type": "error", "message": "Agent 执行失败，请稍后重试"})
         finally:
             try:
                 gen.close()
@@ -598,15 +648,19 @@ class StreamRegistry:
                     stream_id,
                     str(meta.get("fingerprint") or ""),
                     ttl_sec=self.ttl_sec,
+                    owner_id=str(meta.get("owner_id") or ""),
                 )
             except Exception as exc:  # noqa: BLE001 - Redis 异常回退进程内
                 logger.warning("Redis 读取流式会话失败，回退进程内：%s", exc)
         with self._lock:
             return self._sessions.get(stream_id)
 
-    def cancel(self, stream_id: str) -> bool:
+    def cancel(self, stream_id: str, owner_id: str = "") -> bool:
         session = self.get(stream_id)
         if session is None:
+            return False
+        session_owner = str(getattr(session, "owner_id", "") or "")
+        if owner_id and session_owner and session_owner != owner_id:
             return False
         session.cancel()
         return True

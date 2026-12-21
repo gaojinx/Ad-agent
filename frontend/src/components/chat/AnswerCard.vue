@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 
-import { ChatLineSquare, CopyDocument, RefreshRight, Search, SwitchButton } from '@element-plus/icons-vue'
+import { ChatLineSquare, CopyDocument, Link, RefreshRight, Search, SwitchButton } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { submitFeedback, trackFollowupClick } from '@/api/chat'
@@ -60,6 +60,7 @@ const NODE_LABELS: Record<string, string> = {
   check_result: '核对结果',
   gen_report: '生成结论',
   answer_attachment: '解读附件',
+  vision_recheck: '重新识别画面',
   general_answer: '组织回答',
   mcp_answer: '调用外部工具',
   action: '执行操作',
@@ -192,6 +193,36 @@ const webNotice = computed(() => {
 })
 
 const webNoticeTone = computed(() => (view.value?.web_lookup?.ok ? 'ok' : 'warn'))
+
+/** 链接内容分析：让用户知道本轮确实读取了链接正文，失败时展示原因 */
+const linkNotice = computed(() => {
+  const info = view.value?.link_lookup
+  if (!info || info.ok === undefined) return ''
+  if (info.ok) {
+    const count = info.success_count ?? info.count ?? 0
+    const total = info.count ?? info.links?.length ?? count
+    const failed = info.links?.filter((item) => !item.ok).length ?? 0
+    if (failed > 0) {
+      return `已读取 ${count}/${total} 个链接的正文内容，另有 ${failed} 个链接读取失败`
+    }
+    return count ? `已读取 ${count} 个链接的正文内容，回答基于这些信息` : ''
+  }
+  const reason = info.links?.find((item) => !item.ok)?.error || ''
+  return reason ? `本轮未能读取链接内容：${reason}` : '本轮未能读取链接内容'
+})
+
+/** 外部来源链接只放行 http(s)：检索结果原样透传，防 javascript: 等协议注入 */
+function safeExternalUrl(raw: unknown): string {
+  const url = String(raw ?? '').trim()
+  return /^https?:\/\//i.test(url) ? url : ''
+}
+
+const linkNoticeTone = computed(() => (view.value?.link_lookup?.ok ? 'ok' : 'warn'))
+const linkSourceUrl = computed(() => {
+  const item = view.value?.link_lookup?.links?.find((link) => link.ok)
+  return safeExternalUrl(item?.final_url || item?.url)
+})
+const webSourceUrl = computed(() => safeExternalUrl(view.value?.web_lookup?.urls?.[0]))
 
 /* ---------- 深度思考：实时显示推理摘要，正文开始后折叠成一行 ---------- */
 const reasoningText = computed(() => (view.value?.reasoning?.text ?? '').trim())
@@ -792,9 +823,23 @@ const replyTime = computed(() => {
         <el-icon><Search /></el-icon>
         <span>{{ webNotice }}</span>
         <a
-          v-if="view?.web_lookup?.ok && view?.web_lookup?.urls?.length"
+          v-if="webSourceUrl"
           class="web-notice-link"
-          :href="view.web_lookup.urls[0]"
+          :href="webSourceUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          查看来源
+        </a>
+      </div>
+
+      <div v-if="linkNotice" class="web-notice" :class="linkNoticeTone">
+        <el-icon><Link /></el-icon>
+        <span>{{ linkNotice }}</span>
+        <a
+          v-if="linkSourceUrl"
+          class="web-notice-link"
+          :href="linkSourceUrl"
           target="_blank"
           rel="noopener noreferrer"
         >
@@ -980,7 +1025,7 @@ const replyTime = computed(() => {
       </div>
 
       <div class="answer-toolbar">
-        <el-tooltip content="复制报告（含数据说明）" placement="top" :show-after="0" :hide-after="0">
+        <el-tooltip content="复制报告（含数据说明）" placement="top" :show-after="0" :hide-after="0" :enterable="false">
           <el-button text class="tool-btn" aria-label="复制报告" @click="copyReport">
             <el-icon :size="15"><CopyDocument /></el-icon>
           </el-button>
@@ -998,17 +1043,17 @@ const replyTime = computed(() => {
           :date-end="view?.date_end"
           :source-note="sourceNote"
         />
-        <el-tooltip content="重新生成" placement="top" :show-after="0" :hide-after="0">
+        <el-tooltip content="重新生成" placement="top" :show-after="0" :hide-after="0" :enterable="false">
           <el-button text class="tool-btn" aria-label="重新生成" @click="emit('retry')">
             <el-icon :size="15"><RefreshRight /></el-icon>
           </el-button>
         </el-tooltip>
-        <el-tooltip content="引用这条问答继续追问" placement="top" :show-after="0" :hide-after="0">
+        <el-tooltip content="引用这条问答继续追问" placement="top" :show-after="0" :hide-after="0" :enterable="false">
           <el-button text class="tool-btn" aria-label="引用这条问答" @click="quoteAnswer">
             <el-icon :size="15"><ChatLineSquare /></el-icon>
           </el-button>
         </el-tooltip>
-        <el-tooltip content="有用" placement="top" :show-after="0" :hide-after="0">
+        <el-tooltip content="有用" placement="top" :show-after="0" :hide-after="0" :enterable="false">
           <el-button text class="tool-btn" :class="{ active: message.feedback === 'up' }" aria-label="回答有用" @click="setFeedback('up')">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
               <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z" />
@@ -1020,6 +1065,7 @@ const replyTime = computed(() => {
           placement="top"
           :show-after="0"
           :hide-after="0"
+          :enterable="false"
         >
           <el-button text class="tool-btn" :class="{ active: message.feedback === 'down' }" aria-label="回答没用" @click="setFeedback('down')">
             <svg class="thumb-down" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
@@ -1035,6 +1081,7 @@ const replyTime = computed(() => {
           placement="top"
           :show-after="0"
           :hide-after="0"
+          :enterable="false"
         >
           <button type="button" class="trace-code" @click="copyRequestId">
             追踪码 {{ shortRequestId }}
@@ -1049,6 +1096,7 @@ const replyTime = computed(() => {
         placement="top"
         :show-after="0"
         :hide-after="0"
+        :enterable="false"
       >
         <button type="button" class="trace-code" @click="copyRequestId">
           追踪码 {{ shortRequestId }}

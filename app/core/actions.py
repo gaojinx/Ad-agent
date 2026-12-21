@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from dataclasses import dataclass
 
@@ -60,13 +61,36 @@ _TASK_ONLY_RE = re.compile(r"^(这个|该|这条|当前)?(定时)?任务[？?。
 
 @dataclass(frozen=True)
 class Action:
-    type: str  # create_skill / create_task / run_task / enable_task / disable_task / view_task / update_task / scriptize_task
+    type: str  # create_skill / create_task / ... / set_target / create_alert_rule
     question: str = ""  # 需要固化的数据问题；空表示沿用上一轮
     frequency: str = "daily"
     time: str = "09:00"
     weekday: int = 0
     task_id: str = ""
     task_code: str = ""
+    # set_target / create_alert_rule 参数
+    metric: str = ""
+    op: str = ""
+    value: float = 0.0
+    period_type: str = ""
+    start_date: str = ""
+    end_date: str = ""
+    scope_type: str = ""
+    scope_value: str = ""
+    consecutive: int = 0
+
+    def params(self) -> dict[str, object]:
+        return {
+            "metric": self.metric,
+            "op": self.op,
+            "value": self.value,
+            "period_type": self.period_type,
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "scope_type": self.scope_type,
+            "scope_value": self.scope_value,
+            "consecutive": self.consecutive,
+        }
 
 
 def _to_int(text: str) -> int | None:
@@ -148,6 +172,10 @@ def _base_question(text: str) -> str:
     cleaned = _clean_question(text)
     # “创建一个定时任务”被去掉“创建”后会残留“一个，”，它不是用户要查询的内容
     cleaned = re.sub(r"^一个\s*[，,、:：]\s*", "", cleaned)
+    # 「以后都按这个模板出日报」是指向上一轮/既有套路的指令，不是一个新的查询问题；
+    # 返回空串，交给 action 节点沿用上一轮的 SQL 与问题。
+    if re.match(r"^(以后|今后|后续)", cleaned):
+        return ""
     # “生成一个笑话/一段文案”中的“生成”是内容动作，不能像“生成昨日日报”那样省掉
     generated = re.search(
         r"生成\s*((?:一个|一首|一段|一篇|一条|一份|一张).{1,50}?)(?:[，,。；;]|$)",
@@ -237,6 +265,439 @@ def detect_task_command(text: str, task_id: str = "") -> Action | None:
     )
 
 
+# ------------------------------------------------- 目标 / 巡检规则指令（P1）
+# 例：「本月线索成本目标不超过 80」「把本周抖音 ROI 目标改成 2」
+#     「加一条预警：线索成本连续 3 天超过 120」「抖音 ROI 低于 1.2 连续 2 天提醒我」
+_METRIC_ALIASES: tuple[tuple[str, str], ...] = (
+    ("千次曝光成本", "cpm"),
+    ("千次展示成本", "cpm"),
+    ("线索成本", "cpl"),
+    ("线索单价", "cpl"),
+    ("投入产出比", "roi"),
+    ("投产比", "roi"),
+    ("点击率", "ctr"),
+    ("转化率", "cvr"),
+    ("成交金额", "revenue"),
+    ("成交额", "revenue"),
+    ("线索数", "leads"),
+    ("线索量", "leads"),
+    ("转化数", "conversion"),
+    ("转化量", "conversion"),
+    ("千展", "cpm"),
+    ("花费", "cost"),
+    ("消耗", "cost"),
+    ("收入", "revenue"),
+    ("cpl", "cpl"),
+    ("roi", "roi"),
+    ("ctr", "ctr"),
+    ("cvr", "cvr"),
+    ("cpm", "cpm"),
+    ("leads", "leads"),
+    ("cost", "cost"),
+    ("conversion", "conversion"),
+    ("revenue", "revenue"),
+)
+_SORTED_METRIC_ALIASES = tuple(
+    sorted(_METRIC_ALIASES, key=lambda item: len(item[0]), reverse=True)
+)
+_DEFAULT_METRIC_OPS = {
+    "cpl": "lte",
+    "cpm": "lte",
+    "roi": "gte",
+    "ctr": "gte",
+    "cvr": "gte",
+    "cost": "gte",
+    "leads": "gte",
+    "conversion": "gte",
+    "revenue": "gte",
+}
+# 目标：方向词（lte / gte）
+_TARGET_OP_WORDS: tuple[tuple[str, str], ...] = (
+    ("不超过", "lte"),
+    ("不高于", "lte"),
+    ("不大于", "lte"),
+    ("不超出", "lte"),
+    ("小于等于", "lte"),
+    ("小于", "lte"),
+    ("低于", "lte"),
+    ("不到", "lte"),
+    ("最多", "lte"),
+    ("上限", "lte"),
+    ("控制在", "lte"),
+    ("≤", "lte"),
+    ("<=", "lte"),
+    ("不低于", "gte"),
+    ("不少于", "gte"),
+    ("不小于", "gte"),
+    ("大于等于", "gte"),
+    ("至少", "gte"),
+    ("达到", "gte"),
+    ("做到", "gte"),
+    ("冲刺", "gte"),
+    ("高于", "gte"),
+    ("超过", "gte"),
+    ("大于", "gte"),
+    ("≥", "gte"),
+    (">=", "gte"),
+)
+# 目标：只表达“设成某个值”，方向沿用指标默认方向
+_TARGET_FILLER_WORDS: tuple[str, ...] = (
+    "调整到",
+    "调整为",
+    "目标为",
+    "调到",
+    "设为",
+    "改为",
+    "改成",
+    "定为",
+    "定在",
+    "定到",
+    "目标",
+    "预算",
+    "是",
+    "为",
+)
+# 巡检规则：比较词（gt / gte / lt / lte）
+_ALERT_OP_WORDS: tuple[tuple[str, str], ...] = (
+    ("不超过", "lte"),
+    ("不高于", "lte"),
+    ("不大于", "lte"),
+    ("小于等于", "lte"),
+    ("≤", "lte"),
+    ("<=", "lte"),
+    ("不低于", "gte"),
+    ("不少于", "gte"),
+    ("不小于", "gte"),
+    ("大于等于", "gte"),
+    ("至少", "gte"),
+    ("≥", "gte"),
+    (">=", "gte"),
+    ("超过", "gt"),
+    ("高于", "gt"),
+    ("大于", "gt"),
+    ("超出", "gt"),
+    ("突破", "gt"),
+    (">", "gt"),
+    ("低于", "lt"),
+    ("小于", "lt"),
+    ("跌破", "lt"),
+    ("不足", "lt"),
+    ("不到", "lt"),
+    ("<", "lt"),
+)
+_TARGET_WORD_RE = re.compile(r"(目标|预算|kpi)", re.IGNORECASE)
+_ALERT_WORD_RE = re.compile(r"(预警|告警|巡检|监控|阈值|超标|报警)")
+_REMIND_RE = re.compile(r"(提醒|通知)")
+_QUESTION_RE = re.compile(r"[？?]|吗|是否|多少|怎么样|如何|达标了|完成得|几号")
+_ASK_RE = re.compile(r"(怎么|如何|怎样|哪些|哪个|为什么|能不能|可不可以)")
+_TARGET_IMPERATIVE_RE = re.compile(
+    r"(设|设定|设置|定个|制定|添加|新增|加一?[条个]|改|调整|修改|更新|创建|立个|把|将)"
+)
+_ALERT_IMPERATIVE_RE = re.compile(
+    r"(添加|新增|加一?[条个]|设|设定|设置|建立|创建|新建|定一?[条个]|加|帮我|给我)"
+)
+# 明确“新建规则”的祈使表达：只有带这类表达（或“连续 N 天 + 提醒/就预警”句式）才算添加规则，
+# 避免把异常分析问句（「…超过阈值 1.50%，请分析原因，并给出修复建议…」）误判成添加巡检规则
+_ALERT_CREATE_RE = re.compile(
+    r"(添加|新增|加一?[条个项]|加上|加个|加条|创建|新建|建立|设立|"
+    r"设[定置]|设一?[条个]|定一?[条个]|开一?[条个])"
+)
+_ALERT_TRIGGER_RE = re.compile(r"(就|时|自动)\s*(提醒|通知|预警|告警|报警)")
+# 分析 / 咨询 / 进展 / 叙述类句子：要的是原因、建议或当前状态，不是执行写操作。
+# 统一用于目标、巡检规则等对话指令的拦截，避免异常追问、复盘、进度询问被误判成动作。
+_ANALYSIS_RE = re.compile(
+    r"(分析|原因|建议|决策|诊断|排查|优化|评估|修复|怎么办|如何处理|如何改善|"
+    r"为什么|怎么回事|怎么还|怎么没|怎么样)"
+)
+_PROGRESS_RE = re.compile(r"(达标|达成|完成度|完成情况|完成得|进度|实际情况|完成率)")
+_NARRATIVE_RE = re.compile(r"(反而|但是|可是|不过|却|涨到|跌到|降到|升到|变成|已经)")
+
+
+def _is_analysis_like(text: str) -> bool:
+    """数据陈述 / 分析追问 / 进度咨询句：不应被当成设置目标、删除规则或创建任务。"""
+    return bool(
+        _ANALYSIS_RE.search(text) or _PROGRESS_RE.search(text) or _NARRATIVE_RE.search(text)
+    )
+_RANGE_RE = re.compile(
+    r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*(?:到|至|~|—|-)\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]?"
+)
+_QUOTED_PLAN_RE = re.compile(r"计划\s*[「“\"']([^」”\"']{1,40})[」”\"']")
+_CHANNEL_ALIASES: tuple[tuple[str, str], ...] = (
+    ("抖音", "douyin"),
+    ("douyin", "douyin"),
+    ("巨量", "douyin"),
+    ("快手", "kuaishou"),
+    ("kuaishou", "kuaishou"),
+    ("小红书", "xiaohongshu"),
+    ("xiaohongshu", "xiaohongshu"),
+)
+
+
+def _detect_metric(text: str) -> str:
+    lowered = text.lower()
+    for alias, key in _SORTED_METRIC_ALIASES:
+        if alias.isascii():
+            if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", lowered):
+                return key
+        elif alias in text:
+            return key
+    return ""
+
+
+def _scale_metric_value(metric: str, value: float, percent: bool) -> float:
+    if metric in ("ctr", "cvr"):
+        if percent or value > 1.5:
+            return round(value / 100.0, 6)
+    return round(value, 6)
+
+
+def _earliest_op(
+    text: str, words: tuple[tuple[str, str], ...]
+) -> tuple[int, str] | None:
+    """按「出现位置最早、同位置取最长词」选出比较词，避免「不超过」被「超过」抢先。"""
+    best: tuple[tuple[int, int], int, str] | None = None
+    for word, op in words:
+        idx = text.find(word)
+        if idx < 0:
+            continue
+        key = (idx, -len(word))
+        if best is None or key < best[0]:
+            best = (key, idx + len(word), op)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _earliest_filler(text: str) -> int | None:
+    best: tuple[tuple[int, int], int] | None = None
+    for word in _TARGET_FILLER_WORDS:
+        idx = text.find(word)
+        if idx < 0:
+            continue
+        key = (idx, -len(word))
+        if best is None or key < best[0]:
+            best = (key, idx + len(word))
+    return best[1] if best else None
+
+
+def _extract_value_and_op(
+    text: str, metric: str, *, alert: bool
+) -> tuple[float, str] | None:
+    value_re = re.compile(r"[^\d]{0,8}?(\d+(?:\.\d+)?)\s*(%|％)?")
+    if alert:
+        hit = _earliest_op(text, _ALERT_OP_WORDS)
+        if hit is not None:
+            tail, op = hit
+            match = value_re.match(text[tail:])
+            if match:
+                value = _scale_metric_value(metric, float(match.group(1)), bool(match.group(2)))
+                return value, op
+    else:
+        hit = _earliest_op(text, _TARGET_OP_WORDS)
+        if hit is not None:
+            tail, op = hit
+            match = value_re.match(text[tail:])
+            if match:
+                value = _scale_metric_value(metric, float(match.group(1)), bool(match.group(2)))
+                return value, op
+        filler = _earliest_filler(text)
+        if filler is not None:
+            match = value_re.match(text[filler:])
+            if match:
+                value = _scale_metric_value(metric, float(match.group(1)), bool(match.group(2)))
+                return value, ""
+    # 兜底：去掉「连续 N 天」「N 月 N 日」后取第一个数字
+    cleaned = re.sub(r"连续\s*\d+\s*天", " ", text)
+    cleaned = re.sub(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]?", " ", cleaned)
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(%|％)?", cleaned)
+    if match:
+        return _scale_metric_value(metric, float(match.group(1)), bool(match.group(2))), ""
+    return None
+
+
+def _detect_period(text: str) -> tuple[str, str, str]:
+    if any(word in text for word in ("本周", "这周", "周度", "每周", "这一周")):
+        return "weekly", "", ""
+    match = _RANGE_RE.search(text)
+    if match:
+        year = dt.date.today().year
+        try:
+            start = dt.date(year, int(match.group(1)), int(match.group(2)))
+            end_month = int(match.group(3)) if match.group(3) else int(match.group(1))
+            end = dt.date(year, end_month, int(match.group(4)))
+            if end < start:
+                end = dt.date(year + 1, end_month, int(match.group(4)))
+            return "custom", start.isoformat(), end.isoformat()
+        except ValueError:
+            return "", "", ""
+    if any(word in text for word in ("本月", "这个月", "当月", "每月", "月度", "这月")):
+        return "monthly", "", ""
+    return "", "", ""
+
+
+def _detect_scope(text: str) -> tuple[str, str]:
+    plan = _QUOTED_PLAN_RE.search(text)
+    if plan:
+        return "plan", plan.group(1).strip()
+    lowered = text.lower()
+    for alias, code in _CHANNEL_ALIASES:
+        if alias.isascii():
+            if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", lowered):
+                return "channel", code
+        elif alias in text:
+            return "channel", code
+    return "all", ""
+
+
+def detect_target_command(text: str) -> Action | None:
+    """识别「设置 / 修改投放目标」：需要同时出现目标词、指标、数值。"""
+    if not _TARGET_WORD_RE.search(text) or _ASK_RE.search(text) or _is_analysis_like(text):
+        return None
+    if _QUESTION_RE.search(text) and not _TARGET_IMPERATIVE_RE.search(text):
+        return None
+    metric = _detect_metric(text)
+    if not metric:
+        return None
+    parsed = _extract_value_and_op(text, metric, alert=False)
+    if parsed is None:
+        return None
+    value, op = parsed
+    if value <= 0:
+        return None
+    op = op or _DEFAULT_METRIC_OPS.get(metric, "gte")
+    period_type, start_date, end_date = _detect_period(text)
+    scope_type, scope_value = _detect_scope(text)
+    return Action(
+        "set_target",
+        metric=metric,
+        op=op,
+        value=value,
+        period_type=period_type,
+        start_date=start_date,
+        end_date=end_date,
+        scope_type=scope_type,
+        scope_value=scope_value,
+    )
+
+
+def detect_alert_rule_command(text: str) -> Action | None:
+    """识别「添加指标巡检规则」：需要预警词（或“连续 N 天 + 提醒”）、指标、比较词与阈值。"""
+    if _is_analysis_like(text):
+        return None
+    explicit = bool(_ALERT_WORD_RE.search(text))
+    remind = bool(_REMIND_RE.search(text)) and "连续" in text
+    create = bool(_ALERT_CREATE_RE.search(text) or _ALERT_TRIGGER_RE.search(text))
+    # 含“阈值/超标”等描述词的句子很常见（异常提醒、数据解读），必须是明确的创建指令才接管
+    if not (remind or (explicit and create)) or _ASK_RE.search(text):
+        return None
+    if _QUESTION_RE.search(text) and not _ALERT_IMPERATIVE_RE.search(text):
+        return None
+    metric = _detect_metric(text)
+    if not metric:
+        return None
+    parsed = _extract_value_and_op(text, metric, alert=True)
+    if parsed is None:
+        return None
+    value, op = parsed
+    if value <= 0 or not op:
+        return None
+    days = 1
+    match = re.search(r"连续\s*(\d+|[零〇一二两三四五六七八九十]{1,3})\s*天", text)
+    if match:
+        parsed_days = _to_int(match.group(1))
+        if parsed_days:
+            days = max(1, min(parsed_days, 14))
+    scope_type, scope_value = _detect_scope(text)
+    return Action(
+        "create_alert_rule",
+        metric=metric,
+        op=op,
+        value=value,
+        scope_type=scope_type,
+        scope_value=scope_value,
+        consecutive=days,
+    )
+
+
+_DELETE_RE = re.compile(r"(删除|删掉|删了|删去|取消|移除|去掉|撤销|清除|清空)")
+_DELETE_NEGATE_RE = re.compile(r"(不要|别|不用|无需|不需要)\s*(删除|删掉|删了|取消|移除|去掉|撤销|清除|清空)")
+_DELETE_IMPERATIVE_RE = re.compile(r"(帮我|请|麻烦|把|将|给我|直接|一下)")
+
+
+def _delete_question_blocked(text: str) -> bool:
+    """「线索成本目标取消了吗」这类带疑问语气的句子只是在问，不是让删除。"""
+    return bool(_QUESTION_RE.search(text)) and not bool(_DELETE_IMPERATIVE_RE.search(text))
+
+
+def detect_delete_target_command(text: str) -> Action | None:
+    """识别「删除 / 取消投放目标」：删除词 + 目标词 + 指标（可选范围与周期）。"""
+    if (
+        not _DELETE_RE.search(text)
+        or not _TARGET_WORD_RE.search(text)
+        or _DELETE_NEGATE_RE.search(text)
+        or _is_analysis_like(text)
+    ):
+        return None
+    if _ASK_RE.search(text) or _delete_question_blocked(text) or _ALERT_WORD_RE.search(text) or "任务" in text:
+        return None
+    metric = _detect_metric(text)
+    if not metric:
+        return None
+    period_type, start_date, end_date = _detect_period(text)
+    scope_type, scope_value = _detect_scope(text)
+    return Action(
+        "delete_target",
+        metric=metric,
+        period_type=period_type,
+        start_date=start_date,
+        end_date=end_date,
+        scope_type=scope_type,
+        scope_value=scope_value,
+    )
+
+
+def detect_delete_alert_rule_command(text: str) -> Action | None:
+    """识别「删除 / 取消指标巡检规则」：删除词 + 预警词 + 指标（可选范围/阈值/连续天数）。"""
+    if (
+        not _DELETE_RE.search(text)
+        or not _ALERT_WORD_RE.search(text)
+        or _DELETE_NEGATE_RE.search(text)
+        or _is_analysis_like(text)
+    ):
+        return None
+    if _ASK_RE.search(text) or _delete_question_blocked(text) or _TARGET_WORD_RE.search(text) or "任务" in text:
+        return None
+    metric = _detect_metric(text)
+    if not metric:
+        return None
+    scope_type, scope_value = _detect_scope(text)
+    op = ""
+    value = 0.0
+    hit = _earliest_op(text, _ALERT_OP_WORDS)
+    if hit is not None:
+        tail, op_hit = hit
+        match = re.compile(r"[^\d]{0,8}?(\d+(?:\.\d+)?)\s*(%|％)?").match(text[tail:])
+        if match:
+            parsed_value = _scale_metric_value(metric, float(match.group(1)), bool(match.group(2)))
+            if parsed_value > 0:
+                op, value = op_hit, parsed_value
+    days = 0
+    match_days = re.search(r"连续\s*(\d+|[零〇一二两三四五六七八九十]{1,3})\s*天", text)
+    if match_days:
+        parsed_days = _to_int(match_days.group(1))
+        if parsed_days:
+            days = max(1, min(parsed_days, 14))
+    return Action(
+        "delete_alert_rule",
+        metric=metric,
+        op=op,
+        value=value,
+        scope_type=scope_type,
+        scope_value=scope_value,
+        consecutive=days,
+    )
+
+
 def detect_action(question: str, task_id: str = "") -> Action | None:
     text = (question or "").strip()
     if not text:
@@ -246,11 +707,33 @@ def detect_action(question: str, task_id: str = "") -> Action | None:
     if task_action is not None:
         return task_action
 
+    delete_target = detect_delete_target_command(text)
+    if delete_target is not None:
+        return delete_target
+
+    delete_alert = detect_delete_alert_rule_command(text)
+    if delete_alert is not None:
+        return delete_alert
+
+    target_action = detect_target_command(text)
+    if target_action is not None:
+        return target_action
+
+    alert_action = detect_alert_rule_command(text)
+    if alert_action is not None:
+        return alert_action
+
     if _SKILL_RE.search(text):
         return Action("create_skill", _base_question(text))
 
     schedule = parse_schedule(text)
-    if schedule and _TASK_HINT_RE.search(text):
+    # 带时间词的复盘 / 追问（「删除预警后为什么还是每天提醒」）不是创建定时任务
+    if (
+        schedule
+        and _TASK_HINT_RE.search(text)
+        and not _ASK_RE.search(text)
+        and not _PROGRESS_RE.search(text)
+    ):
         return Action("create_task", _base_question(text), **schedule)
 
     return None

@@ -187,26 +187,48 @@ def _meta(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_shares(owner_id: str, *, is_admin: bool = False) -> list[dict[str, Any]]:
+def list_shares(
+    owner_id: str, *, is_admin: bool = False, owner_ids: set[str] | None = None
+) -> list[dict[str, Any]]:
     with _LOCK:
         items = _load()
         kept, removed = _cleanup_items(items)
         if removed:
             _save(kept)
             items = kept
-    visible = [item for item in items if is_admin or item.get("owner_id") == owner_id]
+    visible = [
+        item
+        for item in items
+        if is_admin
+        or item.get("owner_id") == owner_id
+        or (owner_ids is not None and item.get("owner_id") in owner_ids)
+    ]
     visible.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return [_meta(item) for item in visible]
 
 
-def revoke_share(token: str, *, owner_id: str, is_admin: bool = False) -> bool:
+def revoke_share(
+    token: str,
+    *,
+    owner_id: str,
+    is_admin: bool = False,
+    allowed_owner_ids: set[str] | None = None,
+) -> bool:
     with _LOCK:
         items = _load()
         found = False
         for item in items:
             if item.get("token") != token:
                 continue
-            if not is_admin and item.get("owner_id") != owner_id:
+            allowed = (
+                is_admin
+                or item.get("owner_id") == owner_id
+                or (
+                    allowed_owner_ids is not None
+                    and item.get("owner_id") in allowed_owner_ids
+                )
+            )
+            if not allowed:
                 raise ShareError("无权撤销该分享链接")
             item["revoked"] = True
             item.setdefault("revoked_at", dt.datetime.now().isoformat(timespec="seconds"))

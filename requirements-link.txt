@@ -1,0 +1,4 @@
+# 可选：链接分析的 JS 渲染兜底（需本机安装 Chrome/Edge/Chromium）
+# 默认自动查找系统浏览器，也可通过 LINK_RENDER_BROWSER 指定可执行文件路径；
+# 设置 LINK_RENDER_ENABLED=0 可关闭渲染兜底。
+playwright>=1.49,<2

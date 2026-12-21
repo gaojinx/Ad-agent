@@ -31,6 +31,8 @@ export const useHealthStore = defineStore('health', () => {
   const degraded = computed(() => health.value?.status === 'degraded')
   /** 视觉模型未配置时图片解析不可用，上传前就要提示 */
   const visionReady = computed(() => health.value?.vision ?? true)
+  /** 视频读取模型未配置时视频解析不可用，上传前就要提示 */
+  const videoReady = computed(() => health.value?.video ?? true)
 
   return {
     health,
@@ -40,6 +42,7 @@ export const useHealthStore = defineStore('health', () => {
     dbReady,
     degraded,
     visionReady,
+    videoReady,
     load,
   }
 })

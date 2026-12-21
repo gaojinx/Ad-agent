@@ -90,6 +90,14 @@ def test_alias_is_allowed():
     assert result.ok, result.message
 
 
+def test_alias_does_not_mask_unknown_aggregate_column():
+    """`SUM(conversion) AS conversion` 同名别名不能让不存在的字段绕过校验。"""
+    sql = "SELECT SUM(cost) AS cost, SUM(conversion) AS conversion FROM ad_plan GROUP BY plan_id"
+    result = validate_sql(sql, known_columns=KNOWN)
+    assert not result.ok
+    assert "ad_plan.conversion" in result.message
+
+
 def test_replace_function_not_blocked():
     result = validate_sql("SELECT REPLACE(plan_name, 'a', 'b') AS x FROM ad_plan", known_columns=KNOWN)
     assert result.ok, result.message

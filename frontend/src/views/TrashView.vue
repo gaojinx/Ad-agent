@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import {
   ChatDotRound,
@@ -11,6 +11,7 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import type { TrashedSkill, TrashedTask } from '@/api/types'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 import { TRASH_RETENTION_DAYS, useChatStore } from '@/stores/chat'
 import type { TrashedConversation } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
@@ -42,6 +43,42 @@ const counts = computed(() => ({
   task: tasksStore.trashCount,
   skill: skillsStore.trashCount,
 }))
+
+const TRASH_FILTERS: Array<{ value: TrashFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'conversation', label: '对话' },
+  { value: 'task', label: '定时任务' },
+  { value: 'skill', label: '技能' },
+]
+const trashFilterEl = ref<HTMLElement | null>(null)
+const {
+  indicator: trashIndicator,
+  pulse: trashPulse,
+  measure: measureTrashIndicator,
+  pulseIndicator: pulseTrashIndicator,
+  observe: observeTrashFilter,
+} = useCapsuleIndicator(trashFilterEl, '.trash-filter-btn.active')
+
+function setActiveFilter(value: TrashFilter): void {
+  if (activeFilter.value === value) return
+  activeFilter.value = value
+  nextTick(() => {
+    measureTrashIndicator()
+    pulseTrashIndicator()
+  })
+}
+
+watch(activeFilter, () => {
+  nextTick(() => measureTrashIndicator())
+})
+
+onMounted(() => {
+  nextTick(() => {
+    measureTrashIndicator()
+    observeTrashFilter()
+    document.fonts?.ready.then(() => measureTrashIndicator()).catch(() => {})
+  })
+})
 
 const activeCount = computed(() => counts.value[activeFilter.value])
 const loading = computed(() => tasksStore.trashLoading || skillsStore.trashLoading)
@@ -454,12 +491,31 @@ async function purgeDetail(): Promise<void> {
       </header>
 
       <div class="list-toolbar trash-toolbar">
-        <el-radio-group v-model="activeFilter" class="trash-switch">
-          <el-radio-button value="all">全部 {{ counts.all }}</el-radio-button>
-          <el-radio-button value="conversation">对话 {{ counts.conversation }}</el-radio-button>
-          <el-radio-button value="task">定时任务 {{ counts.task }}</el-radio-button>
-          <el-radio-button value="skill">技能 {{ counts.skill }}</el-radio-button>
-        </el-radio-group>
+        <div ref="trashFilterEl" class="trash-switch" role="tablist" aria-label="回收站类型筛选">
+          <span
+            class="trash-switch-indicator"
+            :class="{ ready: trashIndicator.ready, moving: trashPulse }"
+            aria-hidden="true"
+            :style="{
+              width: `${trashIndicator.width}px`,
+              height: `${trashIndicator.height}px`,
+              transform: `translate(${trashIndicator.left}px, ${trashIndicator.top}px)`,
+            }"
+          ></span>
+          <button
+            v-for="item in TRASH_FILTERS"
+            :key="item.value"
+            type="button"
+            role="tab"
+            class="trash-filter-btn"
+            :class="{ active: activeFilter === item.value }"
+            :aria-selected="activeFilter === item.value"
+            @click="setActiveFilter(item.value)"
+          >
+            <span class="trash-filter-label">{{ item.label }}</span>
+            <span class="trash-filter-count">{{ counts[item.value] }}</span>
+          </button>
+        </div>
         <el-input v-model="keyword" clearable placeholder="搜索标题、内容或关键词" class="list-search">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>

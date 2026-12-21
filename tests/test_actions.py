@@ -60,6 +60,12 @@ def test_detect_skill_and_quoted_question():
     action = detect_action("把「上周各渠道消耗」做成技能")
     assert action is not None and action.question == "上周各渠道消耗"
 
+    # 「以后都/以后就…」指向既有套路：问题留空，沿用上一轮，不能把指令本身当查询
+    for command in ("以后都按这个模板出日报", "以后就这样分析"):
+        action = detect_action(command)
+        assert action is not None and action.type == "create_skill"
+        assert action.question == ""
+
 
 def test_detect_task_commands_by_code_or_reference():
     run = detect_action("运行 T-8F3A2C")

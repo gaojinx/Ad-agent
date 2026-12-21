@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,87 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUNTIME_SETTINGS_FILE = BASE_DIR / "config" / "runtime_settings.json"
+
+# 模型能力标识：text=文本对话，vision=图片/视觉理解，video=视频理解（关键帧按图片发送，因此同时包含 vision）
+MODEL_CAPABILITIES: tuple[str, ...] = ("text", "vision", "video")
+MODEL_CAPABILITY_LABELS: dict[str, str] = {
+    "text": "文本对话",
+    "vision": "视觉",
+    "video": "视频",
+}
+# 角色 → 所需能力：主模型/联网/兜底需文本，视觉模型需视觉，视频读取模型需视频
+ROLE_CAPABILITY_RULES: tuple[tuple[str, str, str], ...] = (
+    ("llm_active_model", "text", "当前使用模型"),
+    ("llm_vision_profile", "vision", "视觉模型"),
+    ("llm_video_profile", "video", "视频读取模型"),
+    ("llm_web_profile", "text", "联网模型"),
+    ("llm_fallback_profile", "text", "兜底模型"),
+)
+# 与前端 SettingsView 的推断规则保持一致
+_VISION_MODEL_PATTERN = re.compile(
+    r"(^|[-_/])vl([-_]|$)|vision|omni|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4-turbo|gpt-5"
+    r"|(^|[-_/])o[134](-|$)|gemini|claude|doubao-seed|glm-4(?:\.\d+)?v|step-1[vo]"
+    r"|llava|pixtral|internvl|minicpm-v|kimi-latest|flash",
+    re.IGNORECASE,
+)
+_VIDEO_MODEL_PATTERN = re.compile(r"gemini|omni|video", re.IGNORECASE)
+
+
+def normalize_model_capabilities(value: Any) -> list[str]:
+    """把能力字段规整为去重、固定顺序的合法列表；缺失或空值回退为 text。"""
+    raw: list[str] = []
+    if isinstance(value, str):
+        raw = [part.strip().lower() for part in value.split(",")]
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(part).strip().lower() for part in value]
+    picked = {item for item in raw if item in MODEL_CAPABILITIES}
+    if not picked:
+        picked.add("text")
+    if "video" in picked:
+        picked.add("vision")
+    return [key for key in MODEL_CAPABILITIES if key in picked]
+
+
+def infer_model_capabilities(model_name: str) -> list[str]:
+    """按常见模型名推断能力，仅用于历史配置缺省能力时的兜底，用户可在设置页手动修正。"""
+    value = str(model_name or "").strip()
+    picked = {"text"}
+    if value and _VISION_MODEL_PATTERN.search(value):
+        picked.add("vision")
+    if value and _VIDEO_MODEL_PATTERN.search(value):
+        picked.update(("vision", "video"))
+    return [key for key in MODEL_CAPABILITIES if key in picked]
+
+
+def model_has_capability(profile: dict[str, Any] | None, capability: str) -> bool:
+    if not profile:
+        return False
+    raw = profile.get("capabilities")
+    if raw is None or raw == [] or raw == "":
+        # 只按模型名（model 字段）推断，不按配置名称（name 字段）
+        raw = infer_model_capabilities(str(profile.get("model") or ""))
+    return capability in normalize_model_capabilities(raw)
+
+
+def role_capability_error(
+    profiles: list[dict[str, Any]], roles: dict[str, str | None]
+) -> str | None:
+    """校验角色指定的模型是否具备对应能力；不通过时返回可读错误。"""
+    by_name = {str(item.get("name") or ""): item for item in profiles if isinstance(item, dict)}
+    for role_key, capability, label in ROLE_CAPABILITY_RULES:
+        name = str(roles.get(role_key) or "").strip()
+        if not name:
+            continue
+        profile = by_name.get(name)
+        if not profile:
+            continue
+        if not model_has_capability(profile, capability):
+            capability_label = MODEL_CAPABILITY_LABELS.get(capability, capability)
+            return (
+                f"{label}「{name}」未标识支持「{capability_label}」能力，"
+                "请更换模型或在模型编辑中勾选对应支持能力"
+            )
+    return None
 
 
 class Settings(BaseSettings):
@@ -42,6 +124,8 @@ class Settings(BaseSettings):
     # 视觉模型留空时沿用 LLM 配置；联网模型留空时通用问答仍用主模型
     # fallback 仅主模型失败后使用
     llm_vision_profile: str = ""
+    # 视频读取模型留空时沿用视觉模型 / 主模型
+    llm_video_profile: str = ""
     llm_web_profile: str = ""
     llm_fallback_profile: str = ""
 
@@ -310,6 +394,11 @@ def model_profiles(settings: Settings) -> list[dict[str, Any]]:
         if weight != weight:  # NaN
             weight = 1.0
         item["credit_weight"] = round(max(0.1, min(weight, 20.0)), 2)
+        raw_capabilities = item.get("capabilities")
+        if raw_capabilities is None or raw_capabilities == [] or raw_capabilities == "":
+            # 历史配置未记录能力时按模型名（model 字段）推断，不按配置名称（name 字段）
+            raw_capabilities = infer_model_capabilities(str(item.get("model") or ""))
+        item["capabilities"] = normalize_model_capabilities(raw_capabilities)
     return profiles
 
 
@@ -351,6 +440,15 @@ def vision_model_profile(settings: Settings) -> dict[str, Any] | None:
     if not getattr(settings, "llm_configured", False):
         return None
     return active_model_profile(settings)
+
+
+def video_model_profile(settings: Settings) -> dict[str, Any] | None:
+    """视频读取模型解析顺序：角色指定配置 → 视觉模型 → 当前主模型。"""
+    role_name = str(getattr(settings, "llm_video_profile", "") or "").strip()
+    selected = model_profile_by_name(settings, role_name) if role_name else None
+    if selected:
+        return selected
+    return vision_model_profile(settings)
 
 
 def web_model_profile(settings: Settings) -> dict[str, Any] | None:

@@ -44,9 +44,10 @@ class AgentState(TypedDict, total=False):
     general_answer: bool  # 域外问题已由模型正常回答（末尾附投放分析引导）
     project_help: bool  # 项目配置/接入类问题，走 config_answer 按代码现状给地址与步骤
     data_status: bool  # 数据覆盖情况（最新到几号/有哪些数据源），查库直答
+    metric_definition: bool  # 指标口径问题（含显式引用指标），直接按 metrics 配置回答
     mcp_server: str  # 域外问题命中的 MCP server 名（外部工具链路，空表示未走该链路）
     mcp_tool: str  # 实际调用的工具名
-    action_type: str  # 对话动作：create_skill / create_task / run_task / enable_task / disable_task / view_task / update_task
+    action_type: str  # 对话动作：create_skill / create_task / run_task / ... / set_target / create_alert_rule
     action_question: str  # 动作要求固化的数据问题（空表示沿用上一轮）
     action_frequency: str
     action_time: str
@@ -54,6 +55,8 @@ class AgentState(TypedDict, total=False):
     action_task_id: str  # 任务操作的目标任务 id
     action_task_code: str  # 用户在对话里使用的任务短标识，例如 T-8F3A2C
     action_name: str  # 已创建的技能名/任务名，供前端标识
+    # set_target / create_alert_rule 的结构化参数（metric/op/value/period/scope/consecutive）
+    action_params: dict[str, Any]
     meta_context: list[str]
     sql: str
     sql_valid: bool
@@ -85,6 +88,7 @@ class AgentState(TypedDict, total=False):
     data_warning: str  # 数据新鲜度提醒（滞后或区间超出截止日）
     data_latest: str  # 本次 SQL 引用事实表的最早数据截止日（ISO 日期）
     range_note: str  # 滚动窗口被对齐到最后可用日时的口径说明
+    metric_boundary_note: str  # 问到库内没有的指标（如利润）时的口径限制说明
     boundary_message: str  # 模板能力边界文案（对比类问题）
     # 多轮上下文：最近几轮 user/assistant 消息与旧轮次摘要，由 app/core/context.py 注入
     history: list[dict[str, Any]]
@@ -93,6 +97,9 @@ class AgentState(TypedDict, total=False):
     report: str
     # 实际作答模型（主模型失败由兜底接管时记录真实配置），供前端如实标注
     answer_model: dict[str, Any]
+    # 用户消息中包含的链接及抓取结果（供链接内容分析使用）
+    link_urls: list[str]
+    link_lookup: dict[str, Any]
     # 联网检索结果 {ok, provider, count, urls, query, reason, source, error}；未触发检索时为空
     web_lookup: dict[str, Any]
     # AI 联网判定 {need_web, query, reason, source}：决定是否检索、检索词与提示词/模型选择

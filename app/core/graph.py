@@ -110,6 +110,8 @@ def _out_of_scope_target(state: AgentState) -> str:
         or state.get("question")
         or ""
     )
+    if state.get("link_urls"):
+        return "general_answer"
     if state.get("project_help") or project_guide.is_project_config_question(question):
         return "config_answer"
     try:
@@ -126,6 +128,8 @@ def route_intent(state: AgentState) -> str:
         return "action"
     if state.get("data_status"):
         return "data_status"
+    if state.get("metric_definition"):
+        return "general_answer"
     if intent == "out_of_scope":
         # 配置/接入类问题即使被理解节点改写，也要走配置指引而不是通用回答
         if state.get("project_help") or project_guide.is_project_config_question(
@@ -796,6 +800,7 @@ def _initial_state(
     question_source: str = "",
     thinking_mode: str = "",
     user_id: str = "",
+    trace: list[dict[str, Any]] | None = None,
 ) -> AgentState:
     return {
         "request_id": request_id,
@@ -856,7 +861,7 @@ def _initial_state(
         # 追问可继承的上一轮时间范围（ISO 日期对），本轮带时间时不生效
         "inherited_date_range": list(inherited_date_range or []),
         "report": "",
-        "trace": [],
+        "trace": list(trace or []),
     }
 
 
@@ -945,6 +950,16 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "session_id": result.get("session_id"),
         "question": result.get("question"),
         "attachments": result.get("attachment_names", []),
+        # 显式引用随响应落库：刷新/换设备回看时用户气泡仍能显示「指标 / 数据表 / 知识」标签
+        "references": [
+            {
+                "type": str(item.get("type") or ""),
+                "label": str(item.get("label") or ""),
+                "value": str(item.get("value") or ""),
+            }
+            for item in (result.get("user_references") or [])[:6]
+            if isinstance(item, dict) and item.get("label")
+        ],
         "intent": result.get("intent"),
         "intent_reason": result.get("intent_reason", ""),
         "intent_title": result.get("reply_title") or _intent_title(result),
@@ -983,6 +998,9 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "model": str((result.get("answer_model") or {}).get("model") or get_settings().llm_model),
         "answer_profile": str((result.get("answer_model") or {}).get("name") or ""),
         "fallback_used": bool((result.get("answer_model") or {}).get("fallback")),
+        # 链接内容分析：ok=True 表示至少成功抓取到一个链接正文
+        "link_lookup": result.get("link_lookup") or {},
+        "vision_recheck": result.get("vision_recheck") or {},
         # 联网检索结果：ok=True 表示本轮确实取到了外部资料
         "web_lookup": result.get("web_lookup") or {},
         # AI 联网判定：need_web / query / reason / source，说明为什么联网或不联网
@@ -1060,6 +1078,80 @@ def _attachments_for_turn(
     if not session_id or resolved.mode == "standalone":
         return []
     return context_store.last_attachments(session_id)
+
+
+def _recheck_visual_context(
+    file_ids: list[str] | None,
+    user_id: str,
+    question: str,
+    history: list[dict[str, Any]] | None,
+    context_summary: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """多轮追问命中视觉线索时，按新问题重新识别图片/视频关键帧。
+
+    返回 (trace 条目列表, 给前端/历史落库的重识别元信息)。失败或预算不足时静默回退到
+    原识别结果，不影响正常作答与积分结算；调用方负责激活外层 turn_budget。
+    """
+    if not file_ids:
+        return [], {}
+    try:
+        result = attachments.recheck_visual_attachments(
+            file_ids,
+            owner_id=user_id,
+            question=question,
+            history=history,
+            context_summary=context_summary,
+        )
+    except Exception as exc:  # noqa: BLE001 - 视觉重识别是增值能力，失败不能拖垮主链路
+        logger.warning("视觉重识别跳过：%s", exc)
+        return [], {}
+    triggered = int(result.get("triggered") or 0)
+    updated = int(result.get("updated") or 0)
+    failed = int(result.get("failed") or 0)
+    reused = int(result.get("reused") or 0)
+    if triggered <= 0:
+        return [], {}
+    usage = result.get("usage") or {}
+    tokens = {
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or 0),
+        "total_tokens": int(usage.get("total_tokens") or 0),
+    }
+    names = [str(name) for name in (result.get("names") or []) if name]
+    updates = [item for item in (result.get("updates") or []) if isinstance(item, dict)]
+    meta = {
+        "triggered": triggered,
+        "updated": updated,
+        "failed": failed,
+        "reused": reused,
+        "updates": updates,
+    }
+    if updated > 0:
+        summary = f"按本轮问题重新识别画面：{'、'.join(names[:3])}"[:120]
+        if failed:
+            summary = f"{summary}（{failed} 个失败，已沿用首次识别结果）"[:120]
+        status = "success"
+    elif failed > 0:
+        summary = f"重新识别画面失败（{failed} 个），已沿用首次识别结果"
+        status = "failed"
+    else:
+        summary = "未取得新的识别结果，已沿用首次识别结果"
+        status = "failed"
+    return [
+        {
+            "node": "vision_recheck",
+            "elapsed_ms": float(result.get("elapsed_ms") or 0),
+            "summary": summary,
+            "status": status,
+            "tokens": tokens,
+            "model_name": str(usage.get("model") or ""),
+            "model": str(usage.get("model_id") or ""),
+            "triggered": triggered,
+            "updated": updated,
+            "failed": failed,
+            "reused": reused,
+        }
+    ], meta
 
 
 def _finalize(
@@ -1229,7 +1321,35 @@ def _run_agent_inner(
     resolved, history, context_summary, context_meta = _prepare_context(
         original, session_id, context_seed, user_id
     )
+    started = time.perf_counter()
     effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
+    # 非流式路径与后续图执行共享同一轮预算：重识别消耗的 token 从 turn_budget_tokens 扣除
+    recheck_budget_used = 0
+    if effective_attachments and turn_budget_tokens and turn_budget_tokens > 0:
+        from app.core import llm_budget
+
+        with llm_budget.turn_budget(int(turn_budget_tokens)) as recheck_budget:
+            visual_traces, vision_meta = _recheck_visual_context(
+                effective_attachments,
+                user_id,
+                original,
+                history,
+                context_summary,
+            )
+        recheck_budget_used = int(getattr(recheck_budget, "used_tokens", 0) or 0)
+    else:
+        visual_traces, vision_meta = _recheck_visual_context(
+            effective_attachments,
+            user_id,
+            original,
+            history,
+            context_summary,
+        )
+    remaining_turn_budget = (
+        max(1, int(turn_budget_tokens) - recheck_budget_used)
+        if turn_budget_tokens and turn_budget_tokens > 0
+        else 0
+    )
     attachment_context, attachment_names = (
         attachments.build_attachment_context(
             effective_attachments, owner_id=user_id, question=resolved.question
@@ -1240,7 +1360,6 @@ def _run_agent_inner(
     if effective_attachments and attachment_context:
         context_store.remember_attachments(session_id, effective_attachments)
 
-    started = time.perf_counter()
     limit = get_settings().reply_timeout_sec if timeout_sec is None else timeout_sec
     initial = _initial_state(
         resolved.question,
@@ -1258,9 +1377,11 @@ def _run_agent_inner(
         question_source=(source or "").strip()[:16],
         thinking_mode=thinking_mode,
         user_id=user_id,
+        trace=visual_traces,
     )
     if limit and limit > 0:
-        initial["deadline"] = time.time() + limit
+        remaining = max(0.01, limit - (time.perf_counter() - started))
+        initial["deadline"] = time.time() + remaining
     progress: dict[str, Any] = {"started": started, "resolved": resolved}
     box: dict[str, Any] = {}
     finished = threading.Event()
@@ -1268,7 +1389,7 @@ def _run_agent_inner(
     def _work() -> None:
         from app.core import llm_budget
 
-        budget_token = llm_budget.activate_turn_budget(turn_budget_tokens)
+        budget_token = llm_budget.activate_turn_budget(remaining_turn_budget)
         try:
             last: dict[str, Any] = {}
             for snapshot in get_graph().stream(initial, stream_mode="values"):
@@ -1289,7 +1410,7 @@ def _run_agent_inner(
             target=_work, name=f"agent-run-{request_id[:8]}", daemon=True
         )
         worker.start()
-        if not finished.wait(timeout=limit):
+        if not finished.wait(timeout=max(0.01, limit - (time.perf_counter() - started))):
             result = timeout_result(
                 question=original,
                 request_id=request_id,
@@ -1300,6 +1421,7 @@ def _run_agent_inner(
                 resolved=resolved,
                 user_id=user_id,
             )
+            result["vision_recheck"] = vision_meta
             result["context_meta"] = context_meta
             return result
     else:
@@ -1307,6 +1429,7 @@ def _run_agent_inner(
     if "error" in box:
         raise box["error"]
     result = box.get("result") or {}
+    result["vision_recheck"] = vision_meta
     result["context_meta"] = context_meta
     return _finalize(result, original, request_id, session_id, started, resolved, user_id)
 
@@ -1414,7 +1537,33 @@ def _stream_agent_events(
     resolved, history, context_summary, context_meta = _prepare_context(
         original, session_id, context_seed, user_id
     )
+    started = time.perf_counter()
     effective_attachments = _attachments_for_turn(attachment_ids, session_id, resolved)
+    if progress is not None:
+        progress["started"] = started
+        progress["resolved"] = resolved
+        progress["original"] = original
+    # 重识别在流式事件产出前同步执行：先推送 running 状态，避免用户等待时页面无反馈
+    if effective_attachments and attachments.has_pending_visual_recheck(
+        effective_attachments, user_id, original
+    ):
+        if progress is not None:
+            progress["current_node"] = "vision_recheck"
+        yield {
+            "type": "node_start",
+            "node": "vision_recheck",
+            "status": "running",
+            "duration_ms": 0,
+            "summary": "正在按你的问题重新识别画面…",
+        }
+    # 流式路径外层 _stream_agent_inner 已激活 turn_budget，这里直接复用
+    visual_traces, vision_meta = _recheck_visual_context(
+        effective_attachments,
+        user_id,
+        original,
+        history,
+        context_summary,
+    )
     attachment_context, attachment_names = (
         attachments.build_attachment_context(
             effective_attachments, owner_id=user_id, question=resolved.question
@@ -1425,7 +1574,6 @@ def _stream_agent_events(
     if effective_attachments and attachment_context:
         context_store.remember_attachments(session_id, effective_attachments)
 
-    started = time.perf_counter()
     limit = get_settings().reply_timeout_sec if timeout_sec is None else timeout_sec
     initial = _initial_state(
         resolved.question,
@@ -1443,10 +1591,12 @@ def _stream_agent_events(
         question_source=(source or "").strip()[:16],
         thinking_mode=thinking_mode,
         user_id=user_id,
+        trace=visual_traces,
     )
     initial["context_meta"] = context_meta
     if limit and limit > 0:
-        initial["deadline"] = time.time() + limit
+        remaining = max(0.01, limit - (time.perf_counter() - started))
+        initial["deadline"] = time.time() + remaining
     if progress is not None:
         progress["started"] = started
         progress["resolved"] = resolved
@@ -1499,6 +1649,7 @@ def _stream_agent_events(
         seen = len(trace)
 
     final["context_meta"] = context_meta
+    final["vision_recheck"] = vision_meta
     yield {"type": "done", "response": public_response(
         _finalize(final, original, request_id, session_id, started, resolved, user_id)
     )}

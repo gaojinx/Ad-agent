@@ -1,4 +1,4 @@
-"""导出文件生成：CSV / Excel / Word / PDF。
+"""导出文件生成：CSV / Excel / Word / PDF / JSON。
 
 输入是前端已拿到的表格数据，后端只负责排版与编码，不重新查库。
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from datetime import datetime
 from typing import Any
@@ -16,6 +17,7 @@ from xml.sax.saxutils import escape
 FORMATS = {
     "csv": ("text/csv; charset=utf-8", "csv"),
     "xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
+    "json": ("application/json; charset=utf-8", "json"),
     "docx": (
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "docx",
@@ -35,7 +37,7 @@ _MARKDOWN_PATTERNS = (
 
 def safe_filename(name: str, ext: str) -> str:
     base = re.sub(r'[\\/:*?"<>|\r\n]+', "-", str(name or "")).strip(" .-")
-    base = re.sub(r"\.(csv|xlsx|docx|pdf)$", "", base, flags=re.IGNORECASE)
+    base = re.sub(r"\.(csv|xlsx|json|docx|pdf)$", "", base, flags=re.IGNORECASE)
     return f"{base or 'ad-agent-export'}.{ext}"
 
 
@@ -266,6 +268,7 @@ def build_xlsx(
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
     source_note: str = "",
+    sheet_title: str = "",
 ) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -273,7 +276,7 @@ def build_xlsx(
 
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "投放数据" if columns else "报告摘要"
+    sheet.title = sheet_title or ("投放数据" if columns else "报告摘要")
 
     last_col = max(len(columns), 1)
     last_letter = get_column_letter(last_col)
@@ -619,6 +622,41 @@ def build_pdf(
     return buffer.getvalue()
 
 
+def build_json(
+    title: str,
+    question: str,
+    report: str,
+    date_start: str,
+    date_end: str,
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    source_note: str = "",
+) -> bytes:
+    """结构化 JSON：保留元信息、分析结论与明细行，便于程序二次处理。"""
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item: dict[str, Any] = {}
+        for column in columns:
+            label = str(column["label"] or column["key"])
+            value = row.get(column["key"])
+            if value is not None and not isinstance(value, (int, float, bool, str, list, dict)):
+                value = str(value)
+            item[label] = value
+        items.append(item)
+    payload = {
+        "title": title,
+        "question": question,
+        "date_start": date_start,
+        "date_end": date_end,
+        "source_note": source_note,
+        "exported_at": _now_text(),
+        "report": clean_markdown(report),
+        "columns": [str(column["label"]) for column in columns],
+        "rows": items,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+
+
 def build_export(
     fmt: str,
     *,
@@ -651,6 +689,8 @@ def build_export(
         )
     elif fmt == "xlsx":
         payload = build_xlsx(**kwargs)
+    elif fmt == "json":
+        payload = build_json(**kwargs)
     elif fmt == "docx":
         payload = build_docx(**kwargs)
     else:

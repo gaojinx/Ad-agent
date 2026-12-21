@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 from functools import lru_cache
 from string import Template
@@ -12,7 +13,12 @@ from typing import Any, Callable
 
 import httpx
 
-from app.config import active_model_profile, fallback_model_profile, get_settings
+from app.config import (
+    active_model_profile,
+    fallback_model_profile,
+    get_settings,
+    normalize_model_capabilities,
+)
 from app.core import llm_budget
 from app.core.llm_budget import TurnBudgetExceeded
 
@@ -225,6 +231,100 @@ class ModelListError(Exception):
     """模型列表获取失败；message 直接面向设置页展示，避免泄露服务端响应细节。"""
 
 
+def _model_capability_hints(payload: Any) -> dict[str, list[str]]:
+    """从 /models 返回的元数据中提取模型能力提示（OpenRouter 等网关会带模态字段）。
+
+    只读取能力/模态相关字段，不扫描 id/name，避免模型名里的 vision 等字样干扰；
+    服务商没有返回元数据时返回空字典，由前端按模型名规则兜底。
+    """
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = next(
+            (
+                payload[key]
+                for key in ("data", "models", "result", "items")
+                if isinstance(payload.get(key), list)
+            ),
+            [],
+        )
+    else:
+        items = []
+
+    meta_fields = (
+        "capabilities",
+        "modalities",
+        "input_modalities",
+        "output_modalities",
+        "supported_modalities",
+        "supported_input_types",
+        "architecture",
+        "features",
+    )
+    flag_fields = (
+        ("supports_vision", "vision"),
+        ("vision", "vision"),
+        ("supports_image", "vision"),
+        ("image_input", "vision"),
+        ("supports_video", "video"),
+        ("video_input", "video"),
+    )
+
+    def _collect_tokens(node: Any, tokens: set[str]) -> None:
+        if isinstance(node, str):
+            for part in re.split(r"[^a-z0-9]+", node.lower()):
+                if part:
+                    tokens.add(part)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                key_lower = str(key).lower()
+                if isinstance(value, bool):
+                    if value and key_lower in {"vision", "image", "video", "text", "multimodal"}:
+                        tokens.add(key_lower)
+                    continue
+                _collect_tokens(value, tokens)
+        elif isinstance(node, (list, tuple, set)):
+            for item in node:
+                _collect_tokens(item, tokens)
+
+    hints: dict[str, list[str]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
+        if not model_id:
+            continue
+        tokens: set[str] = set()
+        for field in meta_fields:
+            if field in item:
+                _collect_tokens(item[field], tokens)
+        for field, capability in flag_fields:
+            value = item.get(field)
+            if value is True:
+                tokens.add(capability)
+            elif isinstance(value, str) and value.strip():
+                _collect_tokens(value, tokens)
+        if not tokens:
+            continue
+        caps: set[str] = set()
+        if any(token == "text" or token.startswith("text") for token in tokens):
+            caps.add("text")
+        if any(
+            token in {"vision", "visual", "vl", "multimodal", "image"}
+            or "image" in token
+            for token in tokens
+        ):
+            caps.add("vision")
+        if any("video" in token for token in tokens):
+            caps.update(("vision", "video"))
+        if not caps:
+            continue
+        # 对话模型默认具备文本能力（即使元数据只列了 input_modalities=image）
+        caps.add("text")
+        hints[model_id] = normalize_model_capabilities(sorted(caps))
+    return hints
+
+
 def _model_ids(payload: Any) -> list[str]:
     """兼容 OpenAI 标准 data 列表及少数网关的 models/result 结构。"""
     if isinstance(payload, list):
@@ -257,13 +357,7 @@ def _model_ids(payload: Any) -> list[str]:
     return sorted(result, key=str.lower)
 
 
-def list_available_models(
-    base_url: str,
-    api_key: str,
-    *,
-    timeout: float = 15.0,
-) -> list[str]:
-    """读取 OpenAI 兼容服务的 /models，返回可用模型 ID。"""
+def _fetch_models_payload(base_url: str, api_key: str, *, timeout: float) -> Any:
     url = base_url.strip().rstrip("/")
     if not url.lower().endswith("/models"):
         url = f"{url}/models"
@@ -276,7 +370,7 @@ def list_available_models(
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
             response = client.get(url, headers=headers)
             response.raise_for_status()
-            payload = response.json()
+            return response.json()
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         if status in (401, 403):
@@ -293,20 +387,85 @@ def list_available_models(
     except ValueError as exc:
         raise ModelListError("服务返回的不是合法 JSON，无法解析模型列表") from exc
 
-    return _model_ids(payload)[:500]
+
+def list_available_models_catalog(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 15.0,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """读取 /models：返回可用模型 ID 与服务商元数据中的能力提示。"""
+    payload = _fetch_models_payload(base_url, api_key, timeout=timeout)
+    ids = _model_ids(payload)[:500]
+    allowed = set(ids)
+    hints = {
+        name: caps
+        for name, caps in _model_capability_hints(payload).items()
+        if name in allowed
+    }
+    return ids, hints
+
+
+def list_available_models(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 15.0,
+) -> list[str]:
+    """读取 OpenAI 兼容服务的 /models，返回可用模型 ID。"""
+    models, _hints = list_available_models_catalog(base_url, api_key, timeout=timeout)
+    return models
 
 
 class LLMClient:
     def __init__(self) -> None:
         self._client: Any = None
         self._alt_clients: dict[tuple[str, str, int], Any] = {}
-        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        # 最近一次响应的 finish_reason / token 构成，供失败时定位原因
-        self.last_meta: dict[str, Any] = {}
-        # 最近一次成功调用实际使用的模型（含是否兜底），供前端如实展示
-        self.last_call_model: dict[str, Any] = {}
-        # 最近一次成功调用的思考过程（深度思考模式）：文本 / 耗时 / 思考 token
-        self.last_reasoning: dict[str, Any] = {}
+        # 每次调用结果按线程隔离：并发请求（多会话 / 定时任务 / IM）互不串账。
+        # 访问器仍是 last_usage / last_meta / last_call_model / last_reasoning 属性，
+        # 节点在调用返回后立即读取同一线程内的快照。
+        self._local = threading.local()
+
+    def _state(self) -> Any:
+        state = self._local
+        if not hasattr(state, "usage"):
+            state.usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            state.meta = {}
+            state.call_model = {}
+            state.reasoning = {}
+        return state
+
+    @property
+    def last_usage(self) -> dict[str, int]:
+        return self._state().usage
+
+    @last_usage.setter
+    def last_usage(self, value: dict[str, int]) -> None:
+        self._state().usage = value
+
+    @property
+    def last_meta(self) -> dict[str, Any]:
+        return self._state().meta
+
+    @last_meta.setter
+    def last_meta(self, value: dict[str, Any]) -> None:
+        self._state().meta = value
+
+    @property
+    def last_call_model(self) -> dict[str, Any]:
+        return self._state().call_model
+
+    @last_call_model.setter
+    def last_call_model(self, value: dict[str, Any]) -> None:
+        self._state().call_model = value
+
+    @property
+    def last_reasoning(self) -> dict[str, Any]:
+        return self._state().reasoning
+
+    @last_reasoning.setter
+    def last_reasoning(self, value: dict[str, Any]) -> None:
+        self._state().reasoning = value
 
     @property
     def available(self) -> bool:

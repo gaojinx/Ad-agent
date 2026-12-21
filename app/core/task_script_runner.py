@@ -17,6 +17,44 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 运行时只读放行目录在安装钩子前固定下来（放行目录仅 Python 运行时，不含项目业务目录）
+_RUNTIME_READ_PREFIXES = ()
+
+
+def _warmup_runtime() -> None:
+    """在安装审计钩子前完成所有惰性 import 与引擎初始化。
+
+    sqlglot 的 MySQL 方言/生成器、SQLAlchemy 的 pymysql 方言、pymysql 驱动与连接期模块
+    都是在首次真正解析 SQL / 连接数据库时才加载；若不预热，首次 ctx["query"] 触发的
+    importlib 读文件会被审计钩子的 open 拦截，报「SQL 解析失败：脚本禁止执行该操作：open」。
+    """
+    try:
+        from app.config import get_settings
+
+        settings = get_settings()
+        import pymysql as _pymysql  # noqa: F401
+        from sqlalchemy import text
+        from sqlalchemy.dialects.mysql import pymysql as _sa_mysql_pymysql  # noqa: F401
+
+        from app.core import db, sql_guard
+
+        sql_guard.validate_sql(
+            "SELECT s.stat_date, SUM(s.cost) AS cost FROM ad_stat AS s "
+            "WHERE s.stat_date BETWEEN :start AND :end GROUP BY s.stat_date LIMIT 1",
+            max_rows=settings.sql_max_rows,
+            allowed_db=settings.mysql_db,
+            table_whitelist=frozenset({"ad_stat"}),
+        )
+        # 只在 DB 可达时建立并预热连接；不可达时由脚本内的真实查询给出明确报错
+        try:
+            engine = db.get_read_engine()
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
 MAX_ROWS = 500
 MAX_REPORT_CHARS = 20000
 
@@ -83,14 +121,14 @@ def _query_factory(state: dict[str, Any]):
 
 
 def _normalize_result(result: Any, ctx: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """脚本只负责取数并输出 rows/columns（report 可选，用于兼容旧脚本）。
+
+    新契约下脚本不拼 Markdown 报告，分析结论交给 AI 在运行时根据 rows 生成。
+    """
     if isinstance(result, str):
         result = {"report": result}
     if not isinstance(result, dict):
         raise TypeError("run(ctx) 必须返回 dict 或 Markdown 字符串")
-
-    report = str(result.get("report") or result.get("answer") or "").strip()
-    if not report:
-        raise ValueError("run(ctx) 没有返回 report")
 
     raw_rows = result.get("rows") or []
     if not isinstance(raw_rows, list):
@@ -103,6 +141,9 @@ def _normalize_result(result: Any, ctx: dict[str, Any], state: dict[str, Any]) -
     ]
     if not columns and rows:
         columns = [str(key) for key in rows[0].keys()]
+    report = str(result.get("report") or result.get("answer") or "").strip()
+    if not report and not rows and not columns:
+        raise ValueError("run(ctx) 没有返回 rows / columns（或旧版 report）")
 
     return {
         "report": report[:MAX_REPORT_CHARS],
@@ -116,7 +157,6 @@ def _normalize_result(result: Any, ctx: dict[str, Any], state: dict[str, Any]) -
 
 _BLOCKED_AUDIT_EVENTS = frozenset(
     {
-        "open",
         "os.system",
         "os.popen",
         "os.remove",
@@ -144,6 +184,59 @@ _BLOCKED_AUDIT_EVENTS = frozenset(
 )
 
 
+def _runtime_read_prefixes() -> tuple[str, ...]:
+    """允许只读打开的 Python 运行时目录（惰性 import / 编解码模块加载）。
+
+    业务目录（/app/config、项目根目录等）不在此列，脚本仍无法读取其中的密钥与数据文件。
+    """
+    prefixes: set[str] = set()
+    # 只放行 Python 运行时自身（标准库 + site-packages）；sys.path 里的项目目录一律不放行
+    for raw in (sys.prefix, sys.base_prefix):
+        if not raw:
+            continue
+        try:
+            real = os.path.realpath(raw)
+        except OSError:
+            continue
+        if real and os.path.isdir(real):
+            prefixes.add(real if os.name != "nt" else real.lower())
+    return tuple(sorted(prefixes, key=len, reverse=True))
+
+
+def _is_runtime_readonly_open(args: tuple[Any, ...]) -> bool:
+    """判断 open 审计事件是否属于 Python 运行时内部的只读加载（非脚本读写文件）。"""
+    if not args:
+        return False
+    path = args[0]
+    mode = args[1] if len(args) > 1 else None
+    flags = args[2] if len(args) > 2 else None
+    if isinstance(path, int) or path is None:
+        return False
+    writable = False
+    if isinstance(mode, str):
+        writable = any(ch in mode for ch in ("w", "a", "x", "+"))
+    elif isinstance(flags, int):
+        writable = bool(
+            flags
+            & (
+                getattr(os, "O_WRONLY", 1)
+                | getattr(os, "O_RDWR", 2)
+                | getattr(os, "O_CREAT", 64)
+                | getattr(os, "O_TRUNC", 512)
+                | getattr(os, "O_APPEND", 1024)
+            )
+        )
+    if writable:
+        return False
+    try:
+        real = os.path.realpath(os.fspath(path))
+    except (TypeError, ValueError, OSError):
+        return False
+    if os.name == "nt":
+        real = real.lower()
+    return any(real == prefix or real.startswith(prefix + os.sep) for prefix in _RUNTIME_READ_PREFIXES)
+
+
 def _install_audit_hook() -> None:
     """最后一道运行时防线：拦截文件读写、子进程、系统调用与数据库以外的网络连接。
 
@@ -160,6 +253,12 @@ def _install_audit_hook() -> None:
     }
 
     def hook(event: str, args: tuple[Any, ...]) -> None:
+        if event == "open":
+            # 惰性 import 会触发 importlib 只读打开 site-packages / 标准库文件（审计事件同为 open），
+            # 放行 Python 运行时目录的只读打开；业务目录读写仍一律拦截。
+            if _is_runtime_readonly_open(args):
+                return
+            raise PermissionError("脚本禁止执行该操作：open")
         if event in _BLOCKED_AUDIT_EVENTS:
             raise PermissionError(f"脚本禁止执行该操作：{event}")
         if event == "socket.connect":
@@ -190,15 +289,10 @@ def execute(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_ctx, dict):
         raise TypeError("脚本上下文不合法")
 
-    # 在安装审计钩子之前预加载查询依赖（避免钩子影响惰性 import）
-    try:
-        from app.config import get_settings as _child_settings
-        from app.core import db as _child_db  # noqa: F401
-        from app.core import sql_guard as _child_guard  # noqa: F401
-
-        _child_settings()
-    except Exception:  # 依赖预载失败不影响后续按 Query 报错
-        pass
+    global _RUNTIME_READ_PREFIXES
+    # 在安装审计钩子之前预加载查询依赖并预热引擎（避免钩子拦截惰性 import 的只读 open）
+    _warmup_runtime()
+    _RUNTIME_READ_PREFIXES = _runtime_read_prefixes()
     _install_audit_hook()
 
     state: dict[str, Any] = {"truncated": False}

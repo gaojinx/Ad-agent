@@ -163,6 +163,16 @@ export function notifyAuthExpired(): void {
   }
 }
 
+/**
+ * 统一的 401 会话失效处理：清本地令牌并广播过期事件。
+ * SSE 走原生 fetch 不经过 axios 拦截器，流式 401 也要调用这里才能踢回登录页。
+ */
+export function handleAuthExpired(): void {
+  setAuthToken('')
+  setAccountSession(false)
+  notifyAuthExpired()
+}
+
 export function getUserId(): string {
   // 登录后（或后端启用了账号体系时）身份由账号决定，不再生成/复用浏览器匿名 ID
   if (accountSession || accountAuthEnabled) return ''
@@ -199,8 +209,11 @@ export function setApiToken(token: string): void {
 http.interceptors.request.use((config) => {
   const token = getSettingsToken()
   if (token) config.headers.set('X-Settings-Token', token)
-  const authToken = getAuthToken()
-  if (authToken) config.headers.set('X-Auth-Token', authToken)
+  // skipAuthHeader：探测 HttpOnly Cookie 会话是否可用时，不附带本地兜底令牌
+  if (!config.skipAuthHeader) {
+    const authToken = getAuthToken()
+    if (authToken) config.headers.set('X-Auth-Token', authToken)
+  }
   const apiToken = getApiToken()
   if (apiToken) config.headers.set('Authorization', `Bearer ${apiToken}`)
   const userId = getUserId()
@@ -210,6 +223,24 @@ http.interceptors.request.use((config) => {
 
 interface RetriableConfig {
   __retried?: boolean
+}
+
+declare module 'axios' {
+  export interface AxiosRequestConfig {
+    /** 请求不附带 X-Auth-Token（仅用 HttpOnly Cookie 探测登录态） */
+    skipAuthHeader?: boolean
+    /** 401 只报错，不清理登录态、不广播过期事件（登录/注册/公开分享/探测请求用） */
+    skipAuthExpired?: boolean
+  }
+}
+
+/** 这些接口的 401 属于业务语义（密码错误/分享密码/静态配置），不能当作登录态失效 */
+const AUTH_EXPIRED_SKIP_PREFIXES = ['/auth/login', '/auth/register', '/share/']
+
+function isAuthExpiredSkipped(url: string | undefined): boolean {
+  if (!url) return false
+  const path = url.split('?')[0]
+  return AUTH_EXPIRED_SKIP_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix))
 }
 
 /** FastAPI 422 的 detail 是数组，直接塞进 Error 会变成 "[object Object]" */
@@ -242,7 +273,9 @@ http.interceptors.response.use(
   (error: unknown) => {
     if (axios.isAxiosError(error)) {
       // GET 幂等请求：网络故障/超时时自动重试一次
-      const config = error.config as (RetriableConfig & { method?: string }) | undefined
+      const config = error.config as
+        | (RetriableConfig & { method?: string; url?: string; skipAuthExpired?: boolean })
+        | undefined
       if (!error.response && config && config.method === 'get' && !config.__retried) {
         config.__retried = true
         return http.request(config)
@@ -257,12 +290,10 @@ http.interceptors.response.use(
           : status
             ? `HTTP_${status}`
             : 'NETWORK_ERROR'
-      // 令牌/Cookie 失效（过期、被禁用、改密后旧 token 作废）：清掉本地令牌并广播一次
-      // 后端 code 已改为中文报错文案（不再有英文 machine code），401 一律按登录态失效处理
-      if (status === 401) {
-        setAuthToken('')
-        setAccountSession(false)
-        notifyAuthExpired()
+      // 令牌/Cookie 失效（过期、被禁用、改密后旧 token 作废）：清掉本地令牌并广播一次。
+      // 登录/注册/公开分享与显式探测请求的 401 是业务错误，不踢登录态。
+      if (status === 401 && !config?.skipAuthExpired && !isAuthExpiredSkipped(config?.url)) {
+        handleAuthExpired()
       }
       const readable = detailText(payload?.detail)
       const useStatusHint = !readable || isGenericDetail(readable)

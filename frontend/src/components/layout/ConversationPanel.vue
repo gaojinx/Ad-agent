@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
-import { Document, Download, Fold, Picture, Search } from '@element-plus/icons-vue'
+import { Document, Fold, Picture, Search, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { searchSessions } from '@/api'
 import type { SessionSearchItem } from '@/api/types'
+import ExportDropdown from '@/components/common/ExportDropdown.vue'
 import { formatSize } from '@/utils/format'
 
-import { useChatStore } from '@/stores/chat'
+import { useChatStore, type ConversationExportFormat } from '@/stores/chat'
 
 const props = defineProps<{ focusSection?: 'search' | 'files' | 'summary' | null }>()
 const emit = defineEmits<{ (event: 'collapse'): void }>()
@@ -33,7 +34,7 @@ watch(
 interface FileItem {
   name: string
   size: number
-  kind: 'image' | 'document'
+  kind: 'image' | 'video' | 'document'
   messageId: string
 }
 
@@ -70,19 +71,42 @@ const searchAll = ref(false)
 const remoteResults = ref<SessionSearchItem[]>([])
 const remoteSearching = ref(false)
 
-watch([keyword, searchAll], async ([kw, all]) => {
+let remoteSearchSeq = 0
+let remoteSearchTimer: number | undefined
+
+watch([keyword, searchAll], ([kw, all]) => {
+  // 防抖 + 序号保护：后发请求覆盖先发，清空关键词/切页时丢弃旧响应
+  remoteSearchSeq += 1
+  const seq = remoteSearchSeq
+  if (remoteSearchTimer !== undefined) {
+    window.clearTimeout(remoteSearchTimer)
+    remoteSearchTimer = undefined
+  }
   if (!all || !String(kw).trim()) {
     remoteResults.value = []
+    remoteSearching.value = false
     return
   }
+  const term = String(kw).trim()
   remoteSearching.value = true
-  try {
-    remoteResults.value = (await searchSessions(String(kw).trim(), 20)).items
-  } catch {
-    remoteResults.value = []
-  } finally {
-    remoteSearching.value = false
-  }
+  remoteSearchTimer = window.setTimeout(async () => {
+    remoteSearchTimer = undefined
+    try {
+      const result = await searchSessions(term, 20)
+      if (seq !== remoteSearchSeq) return
+      remoteResults.value = result.items
+    } catch {
+      if (seq !== remoteSearchSeq) return
+      remoteResults.value = []
+    } finally {
+      if (seq === remoteSearchSeq) remoteSearching.value = false
+    }
+  }, 250)
+})
+
+onBeforeUnmount(() => {
+  if (remoteSearchTimer !== undefined) window.clearTimeout(remoteSearchTimer)
+  remoteSearchSeq += 1
 })
 
 /** 全库结果点击：切换到对应会话（消息按时间就近展示，不逐条高亮） */
@@ -142,9 +166,21 @@ const summary = computed(() => {
 const PERSIST_LIMIT = 20
 const hitPersistLimit = computed(() => store.messages.length >= PERSIST_LIMIT)
 
-function exportCurrent(): void {
-  if (store.exportConversation(store.activeConversationId)) {
-    ElMessage.success('已导出为 Markdown 文件')
+const CONVERSATION_EXPORT_OPTIONS = [
+  { value: 'md', label: 'Markdown（.md）' },
+  { value: 'txt', label: '纯文本（.txt）' },
+  { value: 'json', label: 'JSON（.json）', divided: true },
+]
+const CONVERSATION_EXPORT_LABELS: Record<ConversationExportFormat, string> = {
+  md: 'Markdown',
+  txt: '纯文本',
+  json: 'JSON',
+}
+
+function exportCurrent(format: string): void {
+  const value = (['md', 'txt', 'json'].includes(format) ? format : 'md') as ConversationExportFormat
+  if (store.exportConversation(store.activeConversationId, value)) {
+    ElMessage.success(`已导出为 ${CONVERSATION_EXPORT_LABELS[value]} 文件`)
   }
 }
 </script>
@@ -153,18 +189,17 @@ function exportCurrent(): void {
   <aside ref="panelEl" class="conversation-panel">
     <header class="panel-head">
       <strong>对话面板</strong>
-      <el-button
-        v-if="store.messages.length"
-        text
-        size="small"
-        title="导出当前对话为 Markdown"
-        @click="exportCurrent"
-      >
-        <el-icon><Download /></el-icon>
-      </el-button>
-      <el-button text size="small" title="收起面板" @click="emit('collapse')">
-        <el-icon><Fold /></el-icon>
-      </el-button>
+      <div class="panel-head-actions">
+        <ExportDropdown
+          v-if="store.messages.length"
+          :options="CONVERSATION_EXPORT_OPTIONS"
+          title="导出当前对话"
+          @command="exportCurrent"
+        />
+        <el-button text size="small" title="收起面板" @click="emit('collapse')">
+          <el-icon><Fold /></el-icon>
+        </el-button>
+      </div>
     </header>
 
     <section class="panel-section" data-section="search">
@@ -174,7 +209,7 @@ function exportCurrent(): void {
           <el-icon><Search /></el-icon>
         </template>
         <template #append>
-          <el-tooltip content="同时搜索服务端所有会话（含其他设备与重启前的历史）" placement="top">
+          <el-tooltip content="同时搜索服务端所有会话（含其他设备与重启前的历史）" placement="top" :enterable="false" :show-after="0" :hide-after="0">
             <el-switch v-model="searchAll" size="small" />
           </el-tooltip>
         </template>
@@ -211,7 +246,8 @@ function exportCurrent(): void {
       <ul v-if="relatedFiles.length" class="file-list">
         <li v-for="file in relatedFiles" :key="file.name" @click="store.highlightMessage(file.messageId)">
           <el-icon :size="14" class="file-icon">
-            <Picture v-if="file.kind === 'image'" />
+            <VideoCamera v-if="file.kind === 'video'" />
+            <Picture v-else-if="file.kind === 'image'" />
             <Document v-else />
           </el-icon>
           <span class="file-name" :title="file.name">{{ file.name }}</span>
@@ -255,3 +291,11 @@ function exportCurrent(): void {
     </section>
   </aside>
 </template>
+
+<style scoped>
+.panel-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+</style>

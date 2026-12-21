@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 
 import { CopyDocument, Refresh, CirclePlus, Delete, Search, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -16,6 +16,7 @@ import {
   updateFeedbackRecord,
 } from '@/api/chat'
 import type { AnswerQualityReport, FeedbackRecord, TraceDetail } from '@/api/types'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 
 const RATING_FILTERS: { value: '' | 'good' | 'bad'; label: string }[] = [
   { value: '', label: '全部' },
@@ -226,6 +227,10 @@ async function loadQuality(): Promise<void> {
 function setQualityDays(days: number): void {
   if (qualityDays.value === days) return
   qualityDays.value = days
+  nextTick(() => {
+    measureQaRangeIndicator()
+    pulseQaRangeIndicator()
+  })
   void loadQuality()
 }
 
@@ -306,10 +311,46 @@ async function load(reset = true): Promise<void> {
   }
 }
 
+/* 评价筛选切换：复用输入框回答模式的胶囊滑块样式与测量逻辑 */
+const filterCapsuleEl = ref<HTMLElement | null>(null)
+const {
+  indicator: filterIndicator,
+  pulse: filterPulse,
+  measure: measureFilterIndicator,
+  pulseIndicator: pulseFilterIndicator,
+  observe: observeFilterCapsule,
+} = useCapsuleIndicator(filterCapsuleEl, '.mode-btn.active')
+
+const qaRangeEl = ref<HTMLElement | null>(null)
+const {
+  indicator: qaRangeIndicator,
+  pulse: qaRangePulse,
+  measure: measureQaRangeIndicator,
+  pulseIndicator: pulseQaRangeIndicator,
+  observe: observeQaRange,
+} = useCapsuleIndicator(qaRangeEl, '.qa-range .mode-btn.active')
+
+onMounted(() => {
+  nextTick(() => {
+    measureFilterIndicator()
+    observeFilterCapsule()
+    measureQaRangeIndicator()
+    observeQaRange()
+    document.fonts?.ready.then(() => {
+      measureFilterIndicator()
+      measureQaRangeIndicator()
+    }).catch(() => {})
+  })
+})
+
 function setFilter(value: '' | 'good' | 'bad'): void {
   if (filter.value === value) return
   filter.value = value
   records.value = []
+  nextTick(() => {
+    measureFilterIndicator()
+    pulseFilterIndicator()
+  })
   void load()
 }
 
@@ -421,6 +462,9 @@ onMounted(() => {
           <el-tooltip
             content="已标注建议里，被判定「可执行」的比例；这是建议质量的主要指标"
             placement="bottom"
+            :enterable="false"
+            :show-after="0"
+            :hide-after="0"
           >
             <el-tag size="small" effect="plain" type="success">
               可执行率 {{ actionableRateText }}
@@ -436,16 +480,28 @@ onMounted(() => {
           <span class="muted">
             最近 {{ qualityDays }} 天 · 好评/点踩率与点踩原因来自反馈表，耗时/降级/缓存来自运行轨迹
           </span>
-          <div class="qa-range">
+          <div ref="qaRangeEl" class="mode-capsule qa-range" role="tablist" aria-label="回答质量统计范围">
+            <span
+              class="mode-indicator"
+              :class="{ ready: qaRangeIndicator.ready, moving: qaRangePulse }"
+              aria-hidden="true"
+              :style="{
+                width: `${qaRangeIndicator.width}px`,
+                height: `${qaRangeIndicator.height}px`,
+                transform: `translate(${qaRangeIndicator.left}px, ${qaRangeIndicator.top}px)`,
+              }"
+            ></span>
             <button
               v-for="item in [7, 14, 30]"
               :key="item"
               type="button"
-              class="qa-range-btn"
+              role="tab"
+              class="mode-btn"
               :class="{ active: qualityDays === item }"
+              :aria-selected="qualityDays === item"
               @click="setQualityDays(item)"
             >
-              {{ item }} 天
+              <span class="mode-btn-label">{{ item }} 天</span>
             </button>
           </div>
         </div>
@@ -499,6 +555,15 @@ onMounted(() => {
               <span class="qa-metric-label">快速模式直答</span>
               <strong class="qa-metric-value">{{ quality.trace.eval_fast_count }}</strong>
               <span class="qa-metric-sub">跳过模型日报的评估轮次</span>
+            </div>
+            <div class="qa-metric">
+              <span class="qa-metric-label">视觉重识别</span>
+              <strong class="qa-metric-value">{{ quality.trace.vision_recheck?.count ?? 0 }} 次</strong>
+              <span class="qa-metric-sub">
+                失败率 {{ pctText(quality.trace.vision_recheck?.failure_rate ?? 0) }} ·
+                {{ msText(quality.trace.vision_recheck?.avg_ms ?? 0) }} ·
+                {{ Math.round(quality.trace.vision_recheck?.avg_tokens ?? 0) }} tokens
+              </span>
             </div>
           </div>
 
@@ -630,16 +695,28 @@ onMounted(() => {
         </div>
 
         <div class="fb-toolbar">
-          <div class="mode-capsule">
+          <div ref="filterCapsuleEl" class="mode-capsule" role="tablist" aria-label="按评价筛选反馈">
+            <span
+              class="mode-indicator"
+              :class="{ ready: filterIndicator.ready, moving: filterPulse }"
+              aria-hidden="true"
+              :style="{
+                width: `${filterIndicator.width}px`,
+                height: `${filterIndicator.height}px`,
+                transform: `translate(${filterIndicator.left}px, ${filterIndicator.top}px)`,
+              }"
+            ></span>
             <button
               v-for="item in RATING_FILTERS"
               :key="item.value || 'all'"
               class="mode-btn"
               :class="{ active: filter === item.value }"
+              role="tab"
+              :aria-selected="filter === item.value"
               type="button"
               @click="setFilter(item.value)"
             >
-              {{ item.label }}
+              <span class="mode-btn-label">{{ item.label }}</span>
             </button>
           </div>
           <el-input
@@ -1153,14 +1230,6 @@ onMounted(() => {
   background: rgba(207, 34, 46, 0.09);
 }
 
-.fb-meta {
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
 /* 追踪码：开发排查用，给足可读性和一键复制，不淹没在灰字里 */
 .fb-trace {
   display: flex;
@@ -1293,30 +1362,7 @@ onMounted(() => {
 }
 
 .qa-range {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel);
-}
-
-.qa-range-btn {
-  padding: 3px 10px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  font-size: 12px;
-  color: var(--muted);
-  cursor: pointer;
-  transition:
-    background 0.18s ease,
-    color 0.18s ease;
-}
-
-.qa-range-btn.active {
-  background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary);
-  font-weight: 500;
+  flex: none;
 }
 
 .qa-body.loading {

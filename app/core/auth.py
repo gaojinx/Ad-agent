@@ -418,7 +418,7 @@ def _user_from_cache(data: Any) -> User | None:
             username=str(data.get("username") or ""),
             role=str(data.get("role") or "user"),
             status=str(data.get("status") or "active"),
-            token_version=int(data.get("token_version") or 1),
+            token_version=int(data["token_version"]) if data.get("token_version") is not None else 1,
             created_at=str(data.get("created_at") or ""),
             last_login_at=str(data.get("last_login_at") or ""),
             must_change_password=bool(data.get("must_change_password")),
@@ -1196,11 +1196,12 @@ def login_with_first(
     if not raw:
         register_failure(name)
         raise ValueError("用户名或密码不正确")
-    if raw.get("status") != "active":
-        raise ValueError("账号已停用，请联系管理员")
+    # 先校验密码再判断停用状态：否则无需密码就能枚举出“账号已停用”的已有用户名
     if not verify_password(password or "", str(raw.get("password_hash") or "")):
         register_failure(name)
         raise ValueError("用户名或密码不正确")
+    if raw.get("status") != "active":
+        raise ValueError("账号已停用，请联系管理员")
     if bool(raw.get("mfa_enabled")):
         submitted_code = (mfa_code or "").strip()
         if not submitted_code:

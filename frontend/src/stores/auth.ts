@@ -26,6 +26,7 @@ import type {
   LoginPayload,
   RegisterPayload,
 } from '@/api/types'
+import { clearChatLiveState } from '@/api/chat'
 import { ROLE_LABELS, notifyCreditsUpdated } from '@/utils/credits'
 import { markOnboardingPending } from '@/utils/onboarding'
 import { usePreferencesStore } from '@/stores/preferences'
@@ -92,6 +93,8 @@ export const useAuthStore = defineStore('auth', () => {
   const registerBonusCredits = ref(10)
   const registerInviteRequired = ref(false)
   const tokensPerCredit = ref(10_000)
+  /** 本轮部署标识（/auth/config 下发）：仅用于标识部署版本，不再触发新手引导重弹 */
+  const deployId = ref('')
 
   const loggedIn = computed(() => {
     if (!authEnabled.value) return true
@@ -126,6 +129,7 @@ export const useAuthStore = defineStore('auth', () => {
       registerBonusCredits.value = Number(config.register_bonus_credits ?? 10)
       registerInviteRequired.value = Boolean(config.register_invite_required)
       tokensPerCredit.value = Number(config.tokens_per_credit ?? 10_000)
+      deployId.value = String(config.deploy_id ?? '')
       // 后端关掉账号体系时，把本地登录痕迹清掉，避免旧令牌造成 401 抖动
       if (!config.auth_enabled) {
         clearSession()
@@ -147,21 +151,22 @@ export const useAuthStore = defineStore('auth', () => {
     // 换账号时先清掉上一账号留在本机的会话缓存，避免对话列表串号
     resetLocalUserData()
     user.value = result.user
-    // 登录接口已下发 HttpOnly Cookie：先按 Cookie 会话处理，令牌不进本地存储
-    token.value = ''
-    setAuthToken('')
     sessionActive.value = true
     setAccountSession(true)
+    // 先用 HttpOnly Cookie 验证会话（不带 X-Auth-Token）：成功说明 Cookie 可用，本地不落令牌
     try {
-      const me = await getMe()
+      const me = await getMe({ cookieOnly: true })
       user.value = me
+      token.value = ''
+      setAuthToken('')
       sessionValidated.value = true
+      return
     } catch {
-      // Cookie 不可用时回退到请求头令牌，保证仍然能登录
-      token.value = result.token
-      setAuthToken(result.token)
-      sessionValidated.value = true
+      /* Cookie 不可用（跨站/浏览器拒绝 Set-Cookie）：回退到 sessionStorage 令牌 */
     }
+    token.value = result.token
+    setAuthToken(result.token)
+    sessionValidated.value = true
   }
 
   async function login(payload: LoginPayload): Promise<void> {
@@ -212,14 +217,20 @@ export const useAuthStore = defineStore('auth', () => {
     checking.value = true
     try {
       if (token.value) {
-        // 旧版浏览器本地令牌：先换成 HttpOnly Cookie，成功后就地清除
+        // 旧版浏览器本地令牌：尝试换成 Cookie；只有「不带 Header」的 /auth/me 验证 Cookie
+        // 真正可用后才清掉本地令牌，避免 Cookie 被浏览器拒绝时把唯一可用凭证删掉
         try {
-          if (await promoteSession()) {
-            token.value = ''
-            setAuthToken('')
-          }
+          await promoteSession()
+          const me = await getMe({ cookieOnly: true })
+          token.value = ''
+          setAuthToken('')
+          user.value = me
+          sessionActive.value = true
+          setAccountSession(true)
+          sessionValidated.value = true
+          return true
         } catch {
-          /* 旧令牌可能已失效，继续用令牌完成本次校验 */
+          /* Cookie 不可用或旧令牌已失效：继续用本地令牌完成本次校验 */
         }
       }
       const me = await getMe()
@@ -237,6 +248,8 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout(): Promise<void> {
+    // 先清掉后端的对话实时状态（进行中的回答/排队追问）：退出后不应在被重新登录时恢复
+    await clearChatLiveState()
     try {
       await apiLogout()
     } catch {
@@ -277,6 +290,7 @@ export const useAuthStore = defineStore('auth', () => {
     registerBonusCredits,
     registerInviteRequired,
     tokensPerCredit,
+    deployId,
     loggedIn,
     isAdmin,
     isSuperAdmin,

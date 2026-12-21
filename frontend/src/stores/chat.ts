@@ -7,6 +7,7 @@ import router from '@/router'
 import {
   cancelChatStream,
   cancelFeedback,
+  clearChatLiveState,
   clearNoticesRemote,
   clearSessionTrashRemote,
   compactContext,
@@ -14,6 +15,8 @@ import {
   deleteSessionRemote,
   deleteSessionTurns,
   getExamples,
+  getChatLiveState,
+  getChatStreamStatus,
   getNotices,
   getSessions,
   getSessionTurns,
@@ -25,6 +28,7 @@ import {
   purgeSessionRemote,
   removeNoticeRemote,
   restoreSessionRemote,
+  saveChatLiveState,
   updateSessionMeta,
 } from '@/api'
 import type {
@@ -39,11 +43,15 @@ import type {
   SessionTurn,
   StreamNodeEvent,
   ThinkingMode,
+  VisionRecheckUpdate,
 } from '@/api/types'
 import { ApiError, setApiToken } from '@/api/http'
 import { FALLBACK_EXAMPLES } from '@/constants/examples'
 import { downloadText } from '@/utils/csv'
 import { useAuthStore } from '@/stores/auth'
+
+/** 对话导出格式：Markdown / 纯文本 / JSON */
+export type ConversationExportFormat = 'md' | 'txt' | 'json'
 
 export interface TaskContext {
   id: string
@@ -157,6 +165,8 @@ export interface QueuedItem {
   source?: string
   quote?: QuoteRef
   thinkingMode?: ThinkingMode
+  /** 入队时所在的会话：出队发送必须回到该会话，不能跟着当前选中的会话跑 */
+  conversationId?: string
 }
 
 /** 输入框引用随问题一起提交：技能走显式字段，指标/数据表作为提示词上下文 */
@@ -169,12 +179,14 @@ export interface AskOptions {
   source?: string
   /** 本轮回答模式；不传则走快速模式 */
   thinkingMode?: ThinkingMode
+  /** 指定目标会话（队列项出队时回到入队会话）；不传则用当前会话 */
+  conversationId?: string
 }
 
 export interface NoticeItem {
   id: string
   ts: number
-  type: 'anomaly' | 'error' | 'skill'
+  type: 'anomaly' | 'error' | 'skill' | 'digest'
   title: string
   detail: string
   read: boolean
@@ -227,6 +239,60 @@ function writeSessionStorage(key: string, value: string): void {
   } catch {
     /* sessionStorage 不可用时忽略 */
   }
+}
+
+/** 进行中回答与排队追问的恢复快照：以后端数据库（chat_live_state）为准，刷新/换标签可恢复 */
+const LIVE_STATE_TTL_MS = 30 * 60 * 1000
+
+interface PersistedActiveTurn {
+  conversationId: string
+  conversationTitle: string
+  userMessage: ChatMessage
+  assistantMessage: ChatMessage
+  payload: ChatRequest
+  requestId: string
+  attachmentIds?: string[]
+  savedAt: number
+}
+
+interface PersistedLiveState {
+  activeConversationId?: string
+  active?: PersistedActiveTurn
+  queue: QueuedItem[]
+  savedAt: number
+}
+
+/** 快照里的附件：去掉无法序列化的本地 File 与临时预览地址，仅保留已上传的 file_id 引用 */
+function persistableAttachments(attachments?: AttachmentMeta[]): AttachmentMeta[] | undefined {
+  if (!attachments?.length) return undefined
+  const list = attachments
+    .filter((item) => Boolean(item.file_id || /^f_/.test(item.id)))
+    .map(({ file: _file, preview_url: _previewUrl, ...rest }) => ({ ...rest }))
+  return list.length ? list : undefined
+}
+
+/** 仅保留恢复气泡所需字段：流式中间态刷新后会通过后端事件重放补齐 */
+function persistableMessage(message: ChatMessage): ChatMessage {
+  return {
+    id: message.id,
+    role: message.role,
+    text: message.text,
+    question: message.question,
+    status: message.status,
+    ts: message.ts,
+    attachments: persistableAttachments(message.attachments),
+    quote: message.quote,
+    references: message.references,
+    skill: message.skill,
+    source: message.source,
+    contextSeed: message.contextSeed,
+    thinkingMode: message.thinkingMode,
+    requestId: message.requestId,
+  }
+}
+
+function persistableQueuedItem(item: QueuedItem): QueuedItem {
+  return { ...item, attachments: persistableAttachments(item.attachments) }
 }
 
 function purgeLegacyLocalChatData(): void {
@@ -301,9 +367,40 @@ function titleFromMessages(messages: ChatMessage[]): string {
   return first ? clip(first.text) : '新对话'
 }
 
+const REFERENCE_TYPES = new Set<ChatReference['type']>(['skill', 'metric', 'table', 'knowledge', 'task'])
+
+/** 还原随回答落库的显式引用；旧数据没有该字段时返回 undefined。 */
+function savedReferences(raw: unknown): ChatReference[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const refs = raw
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null
+      const record = item as Record<string, unknown>
+      const type = String(record.type || '') as ChatReference['type']
+      const label = String(record.label || '').trim()
+      const value = String(record.value || '').trim()
+      if (!REFERENCE_TYPES.has(type) || !label || !value) return null
+      return { type, label, value } satisfies ChatReference
+    })
+    .filter((item): item is ChatReference => item !== null)
+  return refs.length ? refs : undefined
+}
+
 /** 服务端 turns 还原成前端消息：一轮 = 提问 + 回答（AnswerCard 依赖 response.report） */
 export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMessage[] {
   const messages: ChatMessage[] = []
+  // 跨轮次收集附件最新的视觉重识别状态，刷新后早期用户气泡仍能显示「已重新识别 · 第 N 轮」
+  const visionById = new Map<string, VisionRecheckUpdate>()
+  const visionByName = new Map<string, VisionRecheckUpdate>()
+  for (const turn of turns) {
+    const updates = turn.response?.vision_recheck?.updates
+    if (!Array.isArray(updates)) continue
+    for (const item of updates) {
+      if (!item || typeof item !== 'object') continue
+      if (item.file_id) visionById.set(item.file_id, item)
+      if (item.filename) visionByName.set(item.filename, item)
+    }
+  }
   for (const turn of turns) {
     const ts = serverTimeToTs(turn.created_at)
     const question = turn.question.trim()
@@ -318,13 +415,24 @@ export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMe
     )
       .map((name) => String(name || '').trim())
       .filter(Boolean)
-      .map((name, index) => ({
-        id: `saved:${turn.seq}:${index}`,
-        name,
-        size: 0,
-        mime: '',
-        kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'document',
-      }))
+      .map((name, index) => {
+        const update = visionByName.get(name)
+        return {
+          id: `saved:${turn.seq}:${index}`,
+          name,
+          size: 0,
+          mime: '',
+          kind: /\.(mp4|mov|webm|m4v|mkv)$/i.test(name)
+            ? 'video'
+            : /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name)
+              ? 'image'
+              : 'document',
+          file_id: update?.file_id || undefined,
+          vision_rounds: update?.vision_rounds,
+          vision_updated_at: update?.vision_updated_at,
+        }
+      })
+    const savedRefs = savedReferences(responseData?.references)
     if (question) {
       messages.push({
         id: `${sessionId}:${turn.seq}:u`,
@@ -334,6 +442,7 @@ export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMe
         ts,
         turnSeq: turn.seq,
         attachments: savedAttachments.length ? savedAttachments : undefined,
+        references: savedRefs,
         thinkingMode: savedMode,
       })
     }
@@ -384,6 +493,36 @@ export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMe
     }
   }
   return messages
+}
+
+/** 把本轮后端返回的视觉重识别轮次回写到对应用户气泡的附件（本会话内即时生效）。 */
+function applyVisionRecheckUpdates(
+  conversation: Conversation | undefined,
+  assistantMessageId: string,
+  response?: ChatResponse,
+): void {
+  const updates = response?.vision_recheck?.updates
+  if (!conversation || !Array.isArray(updates) || !updates.length) return
+  const byId = new Map(updates.filter((item) => item?.file_id).map((item) => [item.file_id, item]))
+  const byName = new Map(
+    updates.filter((item) => item?.filename).map((item) => [item.filename, item]),
+  )
+  const targetIndex = conversation.messages.findIndex((item) => item.id === assistantMessageId)
+  const before = targetIndex >= 0 ? conversation.messages.slice(0, targetIndex).reverse() : []
+  for (const message of before) {
+    if (message.role !== 'user' || !message.attachments?.length) continue
+    let changed = false
+    for (const attachment of message.attachments) {
+      const update =
+        (attachment.file_id && byId.get(attachment.file_id)) || byName.get(attachment.name)
+      if (!update) continue
+      if (!attachment.file_id && update.file_id) attachment.file_id = update.file_id
+      attachment.vision_rounds = update.vision_rounds
+      attachment.vision_updated_at = update.vision_updated_at
+      changed = true
+    }
+    if (changed) break
+  }
 }
 
 function contextText(message: ChatMessage): string {
@@ -1008,6 +1147,45 @@ export const useChatStore = defineStore('chat', () => {
   const queue = ref<QueuedItem[]>([])
   const queueCount = computed(() => queue.value.length)
 
+  /** 进行中回答的快照：刷新后用于恢复气泡并续传后端流（后端数据库为准） */
+  const activeTurn = ref<PersistedActiveTurn | null>(null)
+  let liveStateRevision = 0
+  let liveStateWriteChain: Promise<void> = Promise.resolve()
+
+  /** 把当前实时状态同步到后端（串行写入，updated 前的旧写入自动跳过） */
+  function persistLiveState(): void {
+    const state: PersistedLiveState = {
+      activeConversationId: activeId.value,
+      active: activeTurn.value ?? undefined,
+      queue: queue.value.map(persistableQueuedItem),
+      savedAt: Date.now(),
+    }
+    const revision = ++liveStateRevision
+    liveStateWriteChain = liveStateWriteChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (revision !== liveStateRevision) return
+        try {
+          if (state.active || state.queue.length) {
+            await saveChatLiveState(state as unknown as Record<string, unknown>)
+          } else {
+            await clearChatLiveState()
+          }
+        } catch {
+          /* 后端暂不可达时忽略，后续状态变化会再次同步 */
+        }
+      })
+  }
+
+  // 排队问题任何改动（新增/编辑/删除/调序/出队）都同步写入后端
+  watch(
+    queue,
+    () => {
+      persistLiveState()
+    },
+    { deep: true },
+  )
+
   /** 右侧面板定位消息用：id + 时间戳保证重复点击同一结果也能再次触发滚动 */
   const highlight = ref<{ id: string; ts: number } | null>(null)
 
@@ -1116,10 +1294,47 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
+  /** 视频/图片解析时携带的近期对话背景（不含当前问题，当前问题单独传递） */
+  function visionDialogueContext(conversation: Conversation | undefined, messageId: string): string {
+    if (!conversation) return ''
+    const index = conversation.messages.findIndex((message) => message.id === messageId)
+    const before = index >= 0 ? conversation.messages.slice(0, index) : conversation.messages
+    const history = before
+      .filter((message) => message.status !== 'pending' && message.status !== 'error')
+      .map((message) => ({
+        role: message.role,
+        text: (message.text || message.response?.report || '').trim().replace(/\s+/g, ' '),
+      }))
+      .filter((message) => message.text)
+    // 最后一条用户消息就是本轮正在发送的问题，已经单独作为 question 传递，避免重复
+    if (history.length && history[history.length - 1].role === 'user') history.pop()
+    const lines = history.slice(-4).map((message) => {
+      const content = message.text.slice(0, 220)
+      return `${message.role === 'user' ? '用户' : '助手'}：${content}`
+    })
+    return lines.join('\n').slice(0, 1600)
+  }
+
+  /** 视觉解析上下文 = 引用/上下文摘要 + 近期对话，避免用户引用旧回答时视觉模型丢失背景 */
+  function visionParseContext(
+    conversation: Conversation | undefined,
+    messageId: string,
+    contextSeed = '',
+  ): string {
+    const seed = contextSeed.trim().replace(/\s+/g, ' ').slice(0, 400)
+    const dialogue = visionDialogueContext(conversation, messageId)
+    return [seed ? `引用/补充上下文：${seed}` : '', dialogue]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 1600)
+  }
+
   /** 发送前把本地文件逐个换成后端 file_id；已解析过的附件直接复用。 */
   async function uploadAttachments(
     attachments?: AttachmentMeta[],
     requestId?: string,
+    question = '',
+    conversationContext = '',
   ): Promise<string[]> {
     if (!attachments?.length) return []
     const missing = attachments.find(
@@ -1134,7 +1349,7 @@ export const useChatStore = defineStore('chat', () => {
         ids.push(item.file_id || item.id)
         continue
       }
-      const parsed = await parseFile(item.file as File, requestId)
+      const parsed = await parseFile(item.file as File, requestId, question, conversationContext)
       if (!parsed.file_id) {
         throw new Error(`附件「${item.name}」上传失败，请重试`)
       }
@@ -1146,6 +1361,7 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
       item.file_id = parsed.file_id
+      if (parsed.video) item.video = parsed.video
       ids.push(parsed.file_id)
     }
     return ids
@@ -1166,6 +1382,30 @@ export const useChatStore = defineStore('chat', () => {
     controllers.get(messageId)?.abort()
     const streamId = streamIds.get(messageId)
     if (streamId) void cancelChatStream(streamId)
+  }
+
+  /** 当前正在生成的回答消息：优先当前会话，其次任意会话（输入框暂停按钮用） */
+  const streamingMessage = computed<ChatMessage | null>(() => {
+    const active = activeConversation.value
+    const inActive = active?.messages.find(
+      (message) => message.status === 'pending' && !message.task,
+    )
+    if (inActive) return inActive
+    for (const item of conversations.value) {
+      const found = item.messages.find(
+        (message) => message.status === 'pending' && !message.task,
+      )
+      if (found) return found
+    }
+    return null
+  })
+
+  /** 输入框暂停按钮：中止当前正在生成的回答 */
+  function stopActive(): boolean {
+    const target = streamingMessage.value
+    if (!target) return false
+    stop(target.id)
+    return true
   }
 
   function isAbortError(error: unknown): boolean {
@@ -1192,6 +1432,7 @@ export const useChatStore = defineStore('chat', () => {
     id: string,
     payload: ChatRequest,
     attachments?: AttachmentMeta[],
+    options?: { resume?: { streamId: string; attachmentIds: string[] } },
   ): Promise<boolean> {
     const target = ownerOf(id)?.messages.find((message) => message.id === id)
     const conversation = ownerOf(id)
@@ -1203,13 +1444,48 @@ export const useChatStore = defineStore('chat', () => {
 
     const controller = new AbortController()
     controllers.set(id, controller)
-    // 本次回答的后台流 ID：断线重连、停止生成共用
-    const streamId = newId()
+    // 本次回答的后台流 ID：断线重连、停止生成共用；刷新恢复时沿用原 request_id
+    const streamId = options?.resume?.streamId || newId()
     streamIds.set(id, streamId)
     // 先把本轮追踪码挂到消息上：即使流式中断、没有完整 response，也能定位问题
     target.requestId = streamId
-    // 附件只上传一次；401 重试时复用 file_id
-    let attachmentIds: string[] | null = null
+    // 附件只上传一次；401 重试、刷新恢复时复用 file_id
+    let attachmentIds: string[] | null = options?.resume ? options.resume.attachmentIds : null
+
+    /** 记下当前进行中的一轮：刷新后据此恢复界面并续传后端流（不重跑模型） */
+    const rememberActiveTurn = (): void => {
+      if (!conversation) return
+      const index = conversation.messages.findIndex((message) => message.id === id)
+      const before = index >= 0 ? conversation.messages.slice(0, index).reverse() : []
+      const userMessage =
+        before.find((message) => message.role === 'user') ?? {
+          id: `${id}:u`,
+          role: 'user' as const,
+          text: payload.question || '',
+          status: 'success' as const,
+          ts: target.ts ?? Date.now(),
+          attachments: target.attachments,
+        }
+      activeTurn.value = {
+        conversationId: conversation.id,
+        conversationTitle: conversation.title,
+        userMessage: persistableMessage(userMessage),
+        assistantMessage: persistableMessage(target),
+        payload: {
+          question: payload.question,
+          session_id: payload.session_id,
+          skill: payload.skill,
+          references: payload.references,
+          context_seed: payload.context_seed,
+          source: payload.source,
+          thinking_mode: payload.thinking_mode,
+        },
+        requestId: streamId,
+        attachmentIds: attachmentIds ?? undefined,
+        savedAt: Date.now(),
+      }
+      persistLiveState()
+    }
 
     // 流式增量按帧合并：后端逐 token 推送，逐个 token 写响应式状态会让整页每 token 重排
     // 一次；这里攒 ~40ms 再一次性写，视觉上仍是逐字出现，渲染次数降到 1/3 以内
@@ -1252,7 +1528,18 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const send = async (): Promise<void> => {
-      if (attachmentIds === null) attachmentIds = await uploadAttachments(attachments, streamId)
+      // 先落一次快照：即便在上传附件期间刷新，也能恢复出当前问题气泡（不会整轮消失）
+      rememberActiveTurn()
+      if (attachmentIds === null) {
+        attachmentIds = await uploadAttachments(
+          attachments,
+          streamId,
+          payload.question,
+          visionParseContext(conversation, id, payload.context_seed),
+        )
+      }
+      // 上传完成后补全 attachment_ids，续传时请求体需与原来一致
+      rememberActiveTurn()
       target.response = await postChatStream(
         { ...payload, request_id: streamId, attachment_ids: attachmentIds },
         {
@@ -1335,6 +1622,7 @@ export const useChatStore = defineStore('chat', () => {
       target.status = 'success'
       target.requestId = target.response?.request_id || target.requestId || streamId
       target.contextMeta = target.response?.context_meta
+      applyVisionRecheckUpdates(conversation, target.id, target.response)
       // 流式正文与最终 report 一致时保留，收尾不重排；不一致（降级/补齐）才交给 response 重渲染
       const finalReport = (target.response?.report ?? '').trim()
       if ((target.streamText ?? '').trim() !== finalReport) target.streamText = undefined
@@ -1441,6 +1729,10 @@ export const useChatStore = defineStore('chat', () => {
       dropPendingStream()
       controllers.delete(id)
       streamIds.delete(id)
+      if (activeTurn.value?.requestId === streamId && activeTurn.value.assistantMessage?.id === id) {
+        activeTurn.value = null
+        persistLiveState()
+      }
       if (conversation) conversation.updatedAt = Date.now()
       pumpQueue()
     }
@@ -1489,7 +1781,11 @@ export const useChatStore = defineStore('chat', () => {
     options?: AskOptions,
   ): Promise<boolean> {
     const ts = Date.now()
-    const conv = activeConversation.value ?? conversations.value[0]
+    const conv = options?.conversationId
+      ? conversations.value.find((item) => item.id === options.conversationId) ??
+        activeConversation.value ??
+        conversations.value[0]
+      : activeConversation.value ?? conversations.value[0]
     if (!conv) return false
     // 数据库会话首次打开的消息是异步拉的：发送前先补齐历史，避免新消息覆盖/丢失旧上下文展示
     if (conv.serverBacked && !conv.messages.length) {
@@ -1574,6 +1870,7 @@ export const useChatStore = defineStore('chat', () => {
           quote: next.quote,
           source: next.source,
           thinkingMode: next.thinkingMode,
+          conversationId: next.conversationId,
         })
         if (!started) {
           // 没有可用会话：放回队首，等下一次触发，避免消息被静默丢弃
@@ -1619,6 +1916,7 @@ export const useChatStore = defineStore('chat', () => {
           quote: options?.quote,
           source: options?.source,
           thinkingMode: options?.thinkingMode,
+          conversationId: conv?.id,
         },
       ]
       // 空闲但队列有滞留：立刻尝试推进，不让消息一直挂在卡片里
@@ -1639,6 +1937,7 @@ export const useChatStore = defineStore('chat', () => {
       quote: item.quote,
       source: item.source,
       thinkingMode: item.thinkingMode,
+      conversationId: item.conversationId,
     }
     if (!loading.value) {
       void startAsk(item.text, item.attachments, options).then((started) => {
@@ -1662,6 +1961,18 @@ export const useChatStore = defineStore('chat', () => {
     target.text = clean
   }
 
+  /** 调整排队顺序：把 from 位置的项移动到目标下标 to（移动后的最终位置）。 */
+  function moveQueued(from: number, to: number): void {
+    const items = queue.value
+    if (from < 0 || from >= items.length) return
+    const target = Math.max(0, Math.min(items.length - 1, to))
+    if (target === from) return
+    const next = items.slice()
+    const [moved] = next.splice(from, 1)
+    next.splice(target, 0, moved)
+    queue.value = next
+  }
+
   function removeQueued(id: string): void {
     queue.value = queue.value.filter((item) => item.id !== id)
   }
@@ -1669,10 +1980,26 @@ export const useChatStore = defineStore('chat', () => {
   async function resend(id: string): Promise<void> {
     const conv = activeConversation.value
     if (!conv) return
+    // 重新生成期间禁止并发：同一会话已有回答在生成或正在删除旧轮次时直接忽略连点
+    if (loading.value || resending.value) return
     const index = conv.messages.findIndex((message) => message.id === id)
     if (index < 0) return
     const target = conv.messages[index]
     if (target.role !== 'assistant' || (!target.question && !target.attachments?.length)) return
+    resending.value = true
+    try {
+      await resendInner(conv, id)
+    } finally {
+      resending.value = false
+    }
+  }
+
+  const resending = ref(false)
+
+  async function resendInner(conv: Conversation, id: string): Promise<void> {
+    const index = conv.messages.findIndex((message) => message.id === id)
+    if (index < 0) return
+    const target = conv.messages[index]
     const question = target.question ?? ''
     const attachments = target.attachments?.length
       ? target.attachments
@@ -1712,10 +2039,13 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
     }
-    conv.messages.splice(index, 1)
+    // 等待删除旧轮次期间列表可能变动：重新定位确保原位替换准确
+    const currentIndex = conv.messages.findIndex((message) => message.id === id)
+    if (currentIndex < 0) return
+    conv.messages.splice(currentIndex, 1)
     const assistantId = newId()
     // 原位插入新的 pending 气泡：重试历史消息时回答不会跑到对话末尾
-    conv.messages.splice(index, 0, {
+    conv.messages.splice(currentIndex, 0, {
       id: assistantId,
       role: 'assistant',
       text: '',
@@ -1809,6 +2139,13 @@ export const useChatStore = defineStore('chat', () => {
           ? 2
           : 1
       const pair = conv.messages.slice(index, index + count)
+      // 删除进行中的问答前先中止后台生成并取消流式会话：否则流跑完后端仍落库，刷新又会冒出来
+      for (const message of pair) {
+        if (message.status !== 'pending') continue
+        const streamId = streamIds.get(message.id) || message.requestId || ''
+        controllers.get(message.id)?.abort()
+        if (streamId) void cancelChatStream(streamId)
+      }
       const requestIds = [
         ...new Set(
           pair
@@ -1834,24 +2171,58 @@ export const useChatStore = defineStore('chat', () => {
     return false
   }
 
-  /** 把整个对话导出为 Markdown 文件 */
-  function exportConversation(id: string): boolean {
+  /** 把整个对话导出为 Markdown / 纯文本 / JSON 文件 */
+  function exportConversation(
+    id: string,
+    format: ConversationExportFormat = 'md',
+  ): boolean {
     const conv = conversations.value.find((item) => item.id === id)
     if (!conv) return false
-    const lines: string[] = [`# ${conv.title}`, '']
+    const safeName = conv.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || '对话'
+    if (format === 'json') {
+      const payload = {
+        title: conv.title,
+        exported_at: new Date().toISOString(),
+        messages: conv.messages.map((message) => ({
+          role: message.role,
+          status: message.status,
+          question: message.role === 'user' ? message.text : message.question || '',
+          answer:
+            message.role === 'user'
+              ? ''
+              : message.response?.report || message.error || '',
+          attachments: (message.attachments ?? []).map((item) => item.name),
+          request_id: message.response?.request_id || message.requestId || '',
+          created_at: message.ts ?? null,
+        })),
+      }
+      downloadText(
+        `ad-agent-${safeName}`,
+        JSON.stringify(payload, null, 2),
+        'application/json;charset=utf-8',
+        'json',
+      )
+      return true
+    }
+    const markdown = format === 'md'
+    const lines: string[] = [markdown ? `# ${conv.title}` : conv.title, '']
     for (const message of conv.messages) {
       if (message.role === 'user') {
-        lines.push('## 提问', '', message.text || '（仅附件）', '')
+        lines.push(markdown ? '## 提问' : '【提问】', '', message.text || '（仅附件）', '')
         const names = (message.attachments ?? []).map((item) => item.name).filter(Boolean)
         if (names.length) lines.push(`> 附件：${names.join('、')}`, '')
       } else if (message.status === 'success') {
-        lines.push('### 回答', '', message.response?.report || '（无报告内容）', '')
+        lines.push(markdown ? '### 回答' : '【回答】', '', message.response?.report || '（无报告内容）', '')
       } else if (message.status === 'error') {
-        lines.push('### 回答（失败）', '', message.error || '请求失败', '')
+        lines.push(markdown ? '### 回答（失败）' : '【回答（失败）】', '', message.error || '请求失败', '')
       }
     }
-    const safeName = conv.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || '对话'
-    downloadText(`ad-agent-${safeName}`, lines.join('\n'))
+    const content = lines.join('\n')
+    if (markdown) {
+      downloadText(`ad-agent-${safeName}`, content)
+    } else {
+      downloadText(`ad-agent-${safeName}`, content, 'text/plain;charset=utf-8', 'txt')
+    }
     return true
   }
 
@@ -1910,8 +2281,12 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const { items } = await getSessions(200)
       const deleted = new Set(deletedSessionIds.value)
+      // 只对本地占位会话按「标题+日期」去重；服务端会话按 session_id 判定，
+      // 否则同一天同名但内容不同的两个会话会被误判重复而漏显示
       const seen = new Set(
-        conversations.value.map((item) => `${item.title}|${dayKey(item.updatedAt)}`),
+        conversations.value
+          .filter((item) => !item.serverBacked)
+          .map((item) => `${item.title}|${dayKey(item.updatedAt)}`),
       )
       let added = 0
       for (const item of items) {
@@ -2045,6 +2420,161 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
+  /**
+   * 页面加载后恢复：从后端拉回当前账号的实时状态，排队问题原样回到输入框上方；
+   * 正在回复的回答恢复气泡并用原 request_id 续传后端流（后端 Agent 独立线程执行，不会重跑模型）。
+   */
+  async function restoreLiveChatState(): Promise<void> {
+    let snapshot: PersistedLiveState | null = null
+    try {
+      const raw = await getChatLiveState()
+      if (raw && typeof raw === 'object') {
+        const savedAt = Number(raw.savedAt || 0)
+        if (!savedAt || Date.now() - savedAt <= LIVE_STATE_TTL_MS) {
+          snapshot = raw as unknown as PersistedLiveState
+        }
+      }
+    } catch {
+      return
+    }
+    if (!snapshot) return
+    // 拉取期间用户已经开始新的提问/排队：以当前界面为准，不用旧快照覆盖
+    if (activeTurn.value || queue.value.length || loading.value) return
+    // 1. 恢复排队问题（未上传完成的本地附件刷新后无法恢复，只能保留文字并提示）
+    const restoredQueue: QueuedItem[] = []
+    let dropped = 0
+    for (const raw of Array.isArray(snapshot.queue) ? snapshot.queue : []) {
+      if (!raw || typeof raw !== 'object') continue
+      const text = typeof raw.text === 'string' ? raw.text : ''
+      const attachments = persistableAttachments(raw.attachments)
+      if (!text.trim() && !attachments?.length) {
+        dropped += 1
+        continue
+      }
+      restoredQueue.push({
+        id: typeof raw.id === 'string' && raw.id ? raw.id : newId(),
+        text,
+        attachments,
+        references: Array.isArray(raw.references) ? raw.references : undefined,
+        skill: raw.skill,
+        source: raw.source,
+        quote: raw.quote,
+        thinkingMode: raw.thinkingMode,
+      })
+    }
+    if (restoredQueue.length) queue.value = restoredQueue
+    if (dropped > 0) {
+      pushNotice('error', '部分排队消息未恢复', '刷新前尚未上传完成的附件无法恢复，请重新添加后发送')
+    }
+    const active = snapshot.active
+    if (!active?.requestId || !active.conversationId || !active.assistantMessage?.id) {
+      if (queue.value.length && !loading.value) pumpQueue()
+      return
+    }
+    // 2. 同步恢复进行中的会话与 pending 气泡，避免 hydrate 把本轮覆盖掉
+    let conv = conversations.value.find((item) => item.id === active.conversationId)
+    if (!conv) {
+      conv = {
+        id: active.conversationId,
+        title: active.conversationTitle || '对话',
+        messages: [],
+        createdAt: active.userMessage?.ts ?? active.assistantMessage.ts ?? Date.now(),
+        updatedAt: Date.now(),
+        serverBacked: false,
+      }
+      conversations.value = [conv, ...conversations.value].slice(0, MAX_CONVERSATIONS)
+    }
+    const restoredAssistant: ChatMessage = {
+      ...active.assistantMessage,
+      status: 'pending',
+      error: undefined,
+      streamText: undefined,
+      streamThinking: undefined,
+      progress: undefined,
+      requestId: active.requestId,
+    }
+    const restoredMessages = [active.userMessage, restoredAssistant].filter(
+      (message): message is ChatMessage => Boolean(message?.id),
+    )
+    for (const message of restoredMessages) {
+      if (!conv.messages.some((item) => item.id === message.id)) conv.messages.push(message)
+    }
+    if (rememberedActiveId === active.conversationId || !rememberedActiveId) {
+      activeId.value = active.conversationId
+    }
+    activeTurn.value = { ...active, assistantMessage: restoredAssistant }
+    void recoverActiveTurn(conv, restoredAssistant, active)
+  }
+
+  /** 恢复中的回答：合并历史轮次 → 确认后端流仍存在 → 用原请求续传事件 */
+  async function recoverActiveTurn(
+    conv: Conversation,
+    assistant: ChatMessage,
+    active: PersistedActiveTurn,
+  ): Promise<void> {
+    try {
+      const { turns } = await getSessionTurns(active.conversationId, 100)
+      const history = turnsToMessages(active.conversationId, turns)
+      if (history.length) {
+        // 后端其实已经跑完并落库：直接用数据库历史，不再重连
+        const alreadySaved = history.some(
+          (message) =>
+            message.role === 'assistant' &&
+            (message.requestId === active.requestId ||
+              message.response?.request_id === active.requestId),
+        )
+        if (alreadySaved) {
+          conv.messages = history
+          conv.serverBacked = true
+          activeTurn.value = null
+          persistLiveState()
+          pumpQueue()
+          return
+        }
+        const existingIds = new Set(conv.messages.map((item) => item.id))
+        conv.messages = [
+          ...history.filter((item) => !existingIds.has(item.id)),
+          ...conv.messages,
+        ]
+        conv.serverBacked = true
+        if (!conv.title || conv.title === '新对话' || conv.title === '对话') {
+          conv.title = active.conversationTitle || titleFromMessages(history)
+        }
+      }
+    } catch {
+      /* 新会话（首轮完成前没有历史）或网络失败：不影响本轮恢复 */
+    }
+    // 气泡可能已被删除（连同对话）：放弃恢复并继续推进队列
+    if (!conv.messages.some((message) => message.id === assistant.id)) {
+      activeTurn.value = null
+      persistLiveState()
+      pumpQueue()
+      return
+    }
+    let resumable = false
+    try {
+      const status = await getChatStreamStatus(active.requestId)
+      resumable = status.exists
+    } catch {
+      resumable = false
+    }
+    if (!resumable) {
+      // 后端重启过或流式会话已过期：无法续传，明确提示并允许重试
+      assistant.status = 'error'
+      assistant.error = '页面刷新后原回答已中断，请点击重新生成或重新提问'
+      activeTurn.value = null
+      persistLiveState()
+      pumpQueue()
+      return
+    }
+    await run(assistant.id, active.payload, assistant.attachments, {
+      resume: { streamId: active.requestId, attachmentIds: active.attachmentIds ?? [] },
+    })
+  }
+
+  // 页面加载时从后端恢复刷新前的排队问题与进行中回答
+  void restoreLiveChatState()
+
   return {
     messages,
     activeHydrating,
@@ -2100,10 +2630,13 @@ export const useChatStore = defineStore('chat', () => {
     navigateTaskScriptize,
     takePendingPrefill,
     stop,
+    streamingMessage,
+    stopActive,
     ask,
     resend,
     sendQueuedNow,
     updateQueued,
+    moveQueued,
     removeQueued,
     loadExamples,
     syncSessionsFromServer,

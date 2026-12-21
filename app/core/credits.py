@@ -1514,6 +1514,60 @@ def _migrate_legacy_pending_file() -> None:
         logger.warning("旧版待结算文件迁入数据库失败，保留原文件：%s", exc)
 
 
+def _open_hold_exists(uid: str, rid: str) -> bool:
+    """该 request_id 是否还有未结算的预扣（决定补扣走 settle_turn 还是 consume）。"""
+    if not uid or not rid:
+        return False
+    if ensure_schema():
+        try:
+            with _ro_engine().connect() as conn:
+                row = conn.execute(
+                    text(
+                        f"SELECT id FROM {_HOLD_TABLE} "
+                        "WHERE user_id = :uid AND request_id = :rid AND status = 'held' LIMIT 1"
+                    ),
+                    {"uid": uid, "rid": rid},
+                ).first()
+            return row is not None
+        except Exception:  # noqa: BLE001 - 查询失败按无预扣处理
+            return False
+    with _mem_lock:
+        return any(
+            item.get("status") == "held"
+            and item.get("user_id") == uid
+            and item.get("request_id") == rid
+            for item in _mem_holds.values()
+        )
+
+
+def _settle_pending_entry(item: dict[str, Any]) -> None:
+    """把一条待结算记录按预扣口径结清。
+
+    仍有未结算的预扣时走 settle_turn：把预扣额度计入可用余额，
+    避免「预扣已扣走、余额为 0 时补扣只扣到 0，随后又整笔退还预扣」导致漏计费；
+    预扣已被释放/清理（或此前已结算）时退回 consume 直接补扣，保证既不漏账也不重复扣费。
+    """
+    uid = str(item.get("user_id") or "").strip()
+    tokens = int(item.get("tokens") or 0)
+    rid = str(item.get("request_id") or "").strip()
+    meta = {
+        "request_id": rid,
+        "note": str(item.get("note") or ""),
+        "model": str(item.get("model") or ""),
+        "prompt_tokens": int(item.get("prompt_tokens") or 0),
+        "completion_tokens": int(item.get("completion_tokens") or 0),
+        "weight": float(item.get("weight") or 0),
+    }
+    if _open_hold_exists(uid, rid):
+        settle_turn(uid, tokens, **meta)
+    else:
+        consume(uid, tokens, **meta)
+    try:
+        release_turn(uid, request_id=rid)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("补扣后释放预扣失败 user=%s req=%s：%s", uid, rid, exc)
+
+
 def _flush_pending_db() -> int:
     with _pending_lock:
         entries = pending_entries()
@@ -1541,20 +1595,7 @@ def _flush_pending_db() -> int:
                         pass
                     flushed += 1
                     continue
-                consume(
-                    uid,
-                    tokens,
-                    request_id=rid,
-                    note=str(item.get("note") or ""),
-                    model=str(item.get("model") or ""),
-                    prompt_tokens=int(item.get("prompt_tokens") or 0),
-                    completion_tokens=int(item.get("completion_tokens") or 0),
-                    weight=float(item.get("weight") or 0),
-                )
-                try:
-                    release_turn(uid, request_id=rid)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("补扣后释放预扣失败 user=%s req=%s：%s", uid, rid, exc)
+                _settle_pending_entry(item)
                 if rid:
                     _delete_pending_row(rid)
                 flushed += 1
@@ -1592,7 +1633,6 @@ def flush_pending() -> int:
                 remaining.append(item)
                 continue
             uid = str(item.get("user_id") or "").strip()
-            tokens = int(item.get("tokens") or 0)
             rid = str(item.get("request_id") or "").strip()
             try:
                 if rid and _deduct_log_exists(uid, rid):
@@ -1602,21 +1642,7 @@ def flush_pending() -> int:
                         pass
                     flushed += 1
                     continue
-                consume(
-                    uid,
-                    tokens,
-                    request_id=rid,
-                    note=str(item.get("note") or ""),
-                    model=str(item.get("model") or ""),
-                    prompt_tokens=int(item.get("prompt_tokens") or 0),
-                    completion_tokens=int(item.get("completion_tokens") or 0),
-                    weight=float(item.get("weight") or 0),
-                )
-                # 补扣成功后释放可能残留的预扣（若此前已结算/释放则幂等不生效）
-                try:
-                    release_turn(uid, request_id=rid)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("补扣后释放预扣失败 user=%s req=%s：%s", uid, rid, exc)
+                _settle_pending_entry(item)
                 flushed += 1
             except Exception as exc:  # noqa: BLE001
                 logger.warning("补扣积分失败，保留待下次重试：%s", exc)

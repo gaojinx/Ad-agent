@@ -134,10 +134,85 @@ def test_vision_extract_usage_sink_budget_cap_and_missing_usage(monkeypatch):
     assert len(captured) == calls_before
 
 
+def test_vision_extract_prompt_includes_user_dialogue_intent(monkeypatch):
+    captured: list[dict] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="识别结果"))],
+                usage=SimpleNamespace(
+                    prompt_tokens=100, completion_tokens=20, total_tokens=120
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    settings = SimpleNamespace(
+        llm_vision_profile="视觉模型",
+        llm_active_model="视觉模型",
+        llm_models=[_fake_vision_profile()],
+        vision_timeout_sec=10,
+    )
+    monkeypatch.setattr(attachments, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(attachments, "get_settings", lambda: settings)
+
+    text = attachments._vision_extract(
+        b"fake-image",
+        "image/png",
+        {},
+        question="这张截图里哪个计划的线索成本最高？",
+        conversation_context="用户：比较一下昨天的抖音计划\n助手：已列出 3 个计划",
+    )
+    assert text == "识别结果"
+    prompt_text = captured[0]["messages"][0]["content"][0]["text"]
+    assert "这张截图里哪个计划的线索成本最高？" in prompt_text
+    assert "比较一下昨天的抖音计划" in prompt_text
+    assert "请按照用户的对话意图进行视觉理解" in prompt_text
+    assert "不要执行" in prompt_text
+
+
+def test_vision_extract_wraps_upstream_error_without_leaking_details(monkeypatch):
+    class FailingCompletions:
+        def create(self, **kwargs):
+            raise RuntimeError("secret upstream response body")
+
+    class FailingOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = SimpleNamespace(completions=FailingCompletions())
+
+    settings = SimpleNamespace(
+        llm_vision_profile="视觉模型",
+        llm_active_model="视觉模型",
+        llm_models=[_fake_vision_profile()],
+        vision_timeout_sec=10,
+    )
+    monkeypatch.setattr(attachments, "OpenAI", FailingOpenAI)
+    monkeypatch.setattr(attachments, "get_settings", lambda: settings)
+
+    with pytest.raises(attachments.AttachmentError) as excinfo:
+        attachments._vision_extract(b"fake-image", "image/png", {})
+    message = str(excinfo.value)
+    assert "视觉模型调用失败" in message
+    assert "secret" not in message
+
+
+def test_vision_focus_empty_without_question_or_context():
+    from app.core.vision_prompt import build_vision_focus
+
+    assert build_vision_focus() == ""
+    focus = build_vision_focus("看看这张图", "用户：上一轮问题")
+    assert "看看这张图" in focus
+    assert "上一轮问题" in focus
+
+
 def test_parse_file_image_charges_credits_and_blocks_zero_balance(monkeypatch):
     calls: list[bytes] = []
 
-    def fake_extract(content: bytes, mime_type: str, usage_sink=None):
+    def fake_extract(content: bytes, mime_type: str, usage_sink=None, **_kwargs):
         calls.append(content)
         if usage_sink is not None:
             usage_sink.update(

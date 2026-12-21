@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
 import { Key, UserFilled } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -22,6 +22,17 @@ const captchaExpiresAt = ref(0)
 const errorText = ref('')
 const mfaRequired = ref(false)
 const cardRef = ref<HTMLElement | null>(null)
+const auroraRef = ref<HTMLElement | null>(null)
+const spotlightRef = ref<HTMLElement | null>(null)
+const glassPointerRef = ref<HTMLElement | null>(null)
+/** 标签页不可见时暂停背景动画，避免后台空耗 CPU/GPU */
+const paused = ref(false)
+/** 低配设备（核心数或内存偏低）自动降级：关闭部分装饰层，优先保证表单操作流畅 */
+const lite = ref(false)
+let pointerRaf = 0
+let pendingPointer: { x: number; y: number } | null = null
+let cardPointerRaf = 0
+let pendingCardPointer: { x: number; y: number } | null = null
 /** 登录 / 注册 两种模式共用同一张表单卡片 */
 const mode = ref<'login' | 'register'>('login')
 
@@ -76,16 +87,59 @@ function refreshCaptcha(): void {
   void loadCaptcha(true)
 }
 
-/** 指针位置写入 CSS 变量：卡片表面的高光跟随鼠标，形成玻璃反射的实时位移 */
+/** 卡片镜面高光跟随鼠标：rAF 合并到每帧一次，且变量只写在 .glass-pointer 自身（不写卡片根节点，避免自定义属性继承到整棵卡片子树触发大范围样式重算） */
+function flushCardPointer(): void {
+  cardPointerRaf = 0
+  const point = pendingCardPointer
+  const pointer = glassPointerRef.value
+  if (!point || !pointer) return
+  pointer.style.setProperty('--gx', `${point.x}px`)
+  pointer.style.setProperty('--gy', `${point.y}px`)
+}
+
 function trackPointer(event: PointerEvent): void {
   const card = cardRef.value
   if (!card) return
   const rect = card.getBoundingClientRect()
-  card.style.setProperty('--gx', `${event.clientX - rect.left}px`)
-  card.style.setProperty('--gy', `${event.clientY - rect.top}px`)
+  pendingCardPointer = { x: event.clientX - rect.left, y: event.clientY - rect.top }
+  if (!cardPointerRaf) cardPointerRaf = window.requestAnimationFrame(flushCardPointer)
 }
 
-/** 切换登录 / 注册：只切换表单形态，不消耗验证码；有效期内复用当前验证码，过期才换新 */
+/** 整页指针位置：驱动背景聚光跟随鼠标 + 极光层轻微视差。
+ *  直接在两个合成层上写 transform（rAF 合并到每帧一次），不走根节点 CSS 变量继承，避免鼠标移动时整页样式重算 */
+function flushPagePointer(): void {
+  pointerRaf = 0
+  const point = pendingPointer
+  if (!point) return
+  const spotlight = spotlightRef.value
+  const aurora = auroraRef.value
+  if (spotlight) {
+    spotlight.style.transform = `translate3d(${point.x}px, ${point.y}px, 0)`
+  }
+  if (aurora) {
+    const px = ((point.x / window.innerWidth - 0.5) * -28).toFixed(1)
+    const py = ((point.y / window.innerHeight - 0.5) * -22).toFixed(1)
+    aurora.style.transform = `translate3d(${px}px, ${py}px, 0)`
+  }
+}
+
+function trackPagePointer(event: PointerEvent): void {
+  pendingPointer = { x: event.clientX, y: event.clientY }
+  if (!pointerRaf) pointerRaf = window.requestAnimationFrame(flushPagePointer)
+}
+
+function resetPagePointer(): void {
+  if (pointerRaf) {
+    window.cancelAnimationFrame(pointerRaf)
+    pointerRaf = 0
+  }
+  pendingPointer = null
+  if (spotlightRef.value) spotlightRef.value.style.transform = ''
+  if (auroraRef.value) auroraRef.value.style.transform = ''
+}
+
+/** 切换登录 / 注册：两个面板叠放在固定高度的舞台里，只切换激活状态（透明度 + 轻位移），卡片尺寸不变；
+ *  不消耗验证码，有效期内复用当前验证码，过期才换新 */
 function switchMode(next: 'login' | 'register'): void {
   if (loading.value || mode.value === next) return
   if (next === 'register' && !canRegister.value) return
@@ -137,8 +191,13 @@ async function submit(): Promise<void> {
     }
     // 默认/弱口令只提醒不强制：登录后由顶栏的「建议改密」提示引导自行修改
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/chat'
+    // 只接受站内绝对路径：拒绝 //evil.com、/\evil.com 这类协议相对地址（开放重定向）
+    const safeRedirect =
+      redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.startsWith('/\\')
+        ? redirect
+        : '/chat'
     // 整页重载而不是路由跳转：Pinia 里上一个账号的对话状态必须彻底丢弃
-    window.location.replace(redirect.startsWith('/') ? redirect : '/chat')
+    window.location.replace(safeRedirect)
   } catch (error) {
     // 验证码一次性消费：业务失败后必须换一张，否则重试必然报“验证码错误”；
     // 若是 429 限流，请求尚未进入登录逻辑、验证码未被消费，不再追加验证码请求
@@ -161,7 +220,22 @@ async function submit(): Promise<void> {
   }
 }
 
+function onVisibilityChange(): void {
+  paused.value = document.hidden
+}
+
+onBeforeUnmount(() => {
+  if (pointerRaf) window.cancelAnimationFrame(pointerRaf)
+  if (cardPointerRaf) window.cancelAnimationFrame(cardPointerRaf)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
+
 onMounted(async () => {
+  const cores = navigator.hardwareConcurrency || 8
+  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8
+  lite.value = cores <= 4 || memory <= 4
+  paused.value = document.hidden
+  document.addEventListener('visibilitychange', onVisibilityChange)
   await authStore.loadConfig()
   if (!authStore.authEnabled) {
     await router.replace('/chat')
@@ -177,41 +251,48 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="login-page">
-    <!-- 流动光晕背景：多个色团缓慢漂移 + 一道扫光 -->
-    <div class="aurora" aria-hidden="true">
-      <span class="blob blob-1" />
-      <span class="blob blob-2" />
-      <span class="blob blob-3" />
-      <span class="blob blob-4" />
-      <span class="beam" />
+  <div
+    class="login-page"
+    :class="{ 'is-paused': paused, 'is-lite': lite }"
+    @pointermove="trackPagePointer"
+    @pointerleave="resetPagePointer"
+  >
+    <!-- 固定背景层：独立成层并裁剪，卡片超出视口时页面可滚动而背景保持不动 -->
+    <div class="login-bg" aria-hidden="true">
+      <!-- 流动光晕背景：旋转极光 + 彩色光团 + 两道光幕 + 漂浮光点，随指针轻微视差 -->
+      <div class="aurora" ref="auroraRef">
+        <span class="swirl" />
+        <span class="blob blob-1" />
+        <span class="blob blob-2" />
+        <span class="blob blob-3" />
+        <span class="blob blob-4" />
+        <span class="blob blob-5" />
+        <span class="ribbon ribbon-1" />
+        <span class="ribbon ribbon-2" />
+        <span class="beam beam-1" />
+        <span class="beam beam-2" />
+        <span class="comet comet-1" />
+        <span class="comet comet-2" />
+        <span class="comet comet-3" />
+      </div>
+      <div class="grid" />
+      <div class="spotlight" ref="spotlightRef" />
+      <div class="sparks">
+        <span v-for="n in 12" :key="n" class="spark" />
+      </div>
+      <div class="grain" />
+      <!-- 卡片正后方的色光与旋转光环，透过玻璃被模糊后形成液态质感 -->
+      <div class="halo" />
+      <div class="halo-ring" />
+      <div class="vignette" />
     </div>
-    <div class="grain" aria-hidden="true" />
-    <!-- 卡片正后方的色光，透过玻璃被模糊后形成液态质感 -->
-    <div class="halo" aria-hidden="true" />
 
-    <!-- 液态玻璃边缘折射：feTurbulence 位移贴图让高光在边缘持续形变 -->
-    <svg class="liquid-defs" aria-hidden="true" focusable="false">
-      <defs>
-        <filter id="liquid-warp" x="-30%" y="-30%" width="160%" height="160%">
-          <feTurbulence type="fractalNoise" baseFrequency="0.008 0.014" numOctaves="2" seed="7">
-            <animate
-              attributeName="baseFrequency"
-              dur="16s"
-              values="0.006 0.01;0.013 0.018;0.006 0.01"
-              repeatCount="indefinite"
-            />
-          </feTurbulence>
-          <feDisplacementMap in="SourceGraphic" scale="8" xChannelSelector="R" yChannelSelector="G" />
-        </filter>
-      </defs>
-    </svg>
-
+    <!-- 液态玻璃卡片：平滑透镜边缘 + 镜面高光 + 细亮边，三层纯净叠加（无噪波扭曲，避免边缘出现不规则鼓包） -->
     <section ref="cardRef" class="login-card" @pointermove="trackPointer">
-      <span class="glass-lens" aria-hidden="true" />
-      <span class="glass-caustic" aria-hidden="true" />
+      <span class="glass-refract" aria-hidden="true" />
+      <span class="glass-gloss" aria-hidden="true" />
       <span class="glass-rim" aria-hidden="true" />
-      <span class="glass-pointer" aria-hidden="true" />
+      <span class="glass-pointer" ref="glassPointerRef" aria-hidden="true" />
 
       <header class="login-brand">
         <span class="login-mark" aria-hidden="true">
@@ -257,39 +338,140 @@ onMounted(async () => {
           <span class="mode-thumb" :class="{ right: isRegister }" aria-hidden="true" />
         </div>
 
-        <label class="field">
-          <span class="field-label">用户名</span>
-          <el-input
-            v-model="form.username"
-            size="large"
-            :placeholder="isRegister ? '2-64 个字符，支持中文、字母、数字' : '请输入用户名'"
-            autocomplete="username"
-            :prefix-icon="UserFilled"
-          />
-        </label>
+        <!-- 登录 / 注册两个面板叠放在同一网格单元里：卡片高度始终等于较高面板，切换只做透明度 + 位移，不触发卡片重排和背景重采样 -->
+        <div class="form-stage">
+          <!-- 登录面板 -->
+          <div
+            class="form-pane"
+            :class="{ active: !isRegister }"
+            :inert="isRegister"
+            :aria-hidden="isRegister"
+          >
+            <label class="field">
+              <span class="field-label">用户名</span>
+              <el-input
+                v-model="form.username"
+                size="large"
+                placeholder="请输入用户名"
+                autocomplete="username"
+                :prefix-icon="UserFilled"
+              />
+            </label>
 
-        <label class="field">
-          <span class="field-label">密码</span>
-          <el-input
-            v-model="form.password"
-            type="password"
-            size="large"
-            show-password
-            :placeholder="isRegister ? '至少 6 位' : '请输入密码'"
-            :autocomplete="isRegister ? 'new-password' : 'current-password'"
-            :prefix-icon="Key"
-            @keyup.enter="!isRegister && submit()"
-          />
-        </label>
+            <label class="field">
+              <span class="field-label">密码</span>
+              <el-input
+                v-model="form.password"
+                type="password"
+                size="large"
+                show-password
+                placeholder="请输入密码"
+                autocomplete="current-password"
+                :prefix-icon="Key"
+                @keyup.enter="submit"
+              />
+            </label>
 
-        <!-- 注册模式下展开的字段：grid 0fr → 1fr 平滑展开/收起，卡片高度随之过渡 -->
-        <div
-          class="mode-extra"
-          :class="{ open: isRegister }"
-          :inert="!isRegister"
-          :aria-hidden="!isRegister"
-        >
-          <div class="mode-extra-inner">
+            <label v-if="mfaRequired" class="field mfa-field">
+              <span class="field-label">动态验证码（手机验证器）</span>
+              <el-input
+                v-model="form.mfaCode"
+                size="large"
+                maxlength="6"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                placeholder="请输入 6 位动态验证码"
+                @keyup.enter="submit"
+              />
+            </label>
+
+            <label class="field">
+              <span class="field-label">验证码</span>
+              <div class="captcha-row">
+                <el-input
+                  v-model="form.code"
+                  size="large"
+                  maxlength="4"
+                  placeholder="4 位字符"
+                  class="captcha-input"
+                  @keyup.enter="submit"
+                />
+                <button
+                  type="button"
+                  class="captcha-box"
+                  :class="{ loading: captchaLoading }"
+                  title="看不清？点击刷新"
+                  aria-label="刷新验证码"
+                  @click="refreshCaptcha"
+                >
+                  <span v-if="captcha" class="captcha-svg" v-html="captcha.svg" />
+                  <span v-else class="captcha-fallback">{{ captchaLoading ? '加载中' : '点击刷新' }}</span>
+                </button>
+              </div>
+            </label>
+
+            <p v-if="noticeText" class="login-notice">{{ noticeText }}</p>
+            <p v-if="errorText && !isRegister" class="login-error">{{ errorText }}</p>
+
+            <el-button
+              type="primary"
+              size="large"
+              native-type="submit"
+              class="login-submit"
+              :loading="loading"
+              :disabled="submitDisabled || isRegister"
+            >
+              登录
+            </el-button>
+
+            <footer class="login-foot">
+              <span v-if="canRegister">
+                还没有账号？
+                <button
+                  type="button"
+                  class="login-link"
+                  :disabled="loading"
+                  @click="switchMode('register')"
+                >
+                  免费注册
+                </button>
+                <template v-if="bonusCredits > 0">，注册即送 {{ bonusCredits }} 积分</template>
+              </span>
+              <span v-else>账号由管理员分配，忘记密码请联系管理员重置</span>
+            </footer>
+          </div>
+
+          <!-- 注册面板 -->
+          <div
+            class="form-pane"
+            :class="{ active: isRegister }"
+            :inert="!isRegister"
+            :aria-hidden="!isRegister"
+          >
+            <label class="field">
+              <span class="field-label">用户名</span>
+              <el-input
+                v-model="form.username"
+                size="large"
+                placeholder="2-64 个字符，支持中文、字母、数字"
+                autocomplete="username"
+                :prefix-icon="UserFilled"
+              />
+            </label>
+
+            <label class="field">
+              <span class="field-label">密码</span>
+              <el-input
+                v-model="form.password"
+                type="password"
+                size="large"
+                show-password
+                placeholder="至少 6 位"
+                autocomplete="new-password"
+                :prefix-icon="Key"
+              />
+            </label>
+
             <label class="field">
               <span class="field-label">确认密码</span>
               <el-input
@@ -303,6 +485,7 @@ onMounted(async () => {
                 @keyup.enter="submit"
               />
             </label>
+
             <label v-if="inviteRequired" class="field">
               <span class="field-label">邀请码</span>
               <el-input
@@ -313,93 +496,63 @@ onMounted(async () => {
                 maxlength="64"
               />
             </label>
-          </div>
-        </div>
 
-        <label v-if="!isRegister && mfaRequired" class="field mfa-field">
-          <span class="field-label">动态验证码（手机验证器）</span>
-          <el-input
-            v-model="form.mfaCode"
-            size="large"
-            maxlength="6"
-            inputmode="numeric"
-            autocomplete="one-time-code"
-            placeholder="请输入 6 位动态验证码"
-            @keyup.enter="submit"
-          />
-        </label>
+            <label class="field">
+              <span class="field-label">验证码</span>
+              <div class="captcha-row">
+                <el-input
+                  v-model="form.code"
+                  size="large"
+                  maxlength="4"
+                  placeholder="4 位字符"
+                  class="captcha-input"
+                  @keyup.enter="submit"
+                />
+                <button
+                  type="button"
+                  class="captcha-box"
+                  :class="{ loading: captchaLoading }"
+                  title="看不清？点击刷新"
+                  aria-label="刷新验证码"
+                  @click="refreshCaptcha"
+                >
+                  <span v-if="captcha" class="captcha-svg" v-html="captcha.svg" />
+                  <span v-else class="captcha-fallback">{{ captchaLoading ? '加载中' : '点击刷新' }}</span>
+                </button>
+              </div>
+            </label>
 
-        <label class="field">
-          <span class="field-label">验证码</span>
-          <div class="captcha-row">
-            <el-input
-              v-model="form.code"
+            <p v-if="registerHint" class="login-register-tip">{{ registerHint }}</p>
+            <p v-if="errorText && isRegister" class="login-error">{{ errorText }}</p>
+
+            <el-button
+              type="primary"
               size="large"
-              maxlength="4"
-              placeholder="4 位字符"
-              class="captcha-input"
-              @keyup.enter="submit"
-            />
-            <button
-              type="button"
-              class="captcha-box"
-              :class="{ loading: captchaLoading }"
-              title="看不清？点击刷新"
-              aria-label="刷新验证码"
-              @click="refreshCaptcha"
+              native-type="submit"
+              class="login-submit"
+              :loading="loading"
+              :disabled="submitDisabled || !isRegister"
             >
-              <span v-if="captcha" class="captcha-svg" v-html="captcha.svg" />
-              <span v-else class="captcha-fallback">{{ captchaLoading ? '加载中' : '点击刷新' }}</span>
-            </button>
-          </div>
-        </label>
+              注册并登录
+            </el-button>
 
-        <div
-          class="mode-extra mode-extra-tip"
-          :class="{ open: isRegister && !!registerHint }"
-          :inert="!isRegister || !registerHint"
-          :aria-hidden="!isRegister || !registerHint"
-        >
-          <div class="mode-extra-inner">
-            <p class="login-register-tip">{{ registerHint }}</p>
+            <footer class="login-foot">
+              <span v-if="canRegister">
+                已有账号？
+                <button
+                  type="button"
+                  class="login-link"
+                  :disabled="loading"
+                  @click="switchMode('login')"
+                >
+                  返回登录
+                </button>
+              </span>
+              <span v-else>账号由管理员分配，忘记密码请联系管理员重置</span>
+            </footer>
           </div>
         </div>
-        <p v-if="!isRegister && noticeText" class="login-notice">{{ noticeText }}</p>
-        <p v-if="errorText" class="login-error">{{ errorText }}</p>
-
-        <el-button
-          type="primary"
-          size="large"
-          native-type="submit"
-          class="login-submit"
-          :loading="loading"
-          :disabled="submitDisabled"
-        >
-          <Transition name="label-swap" mode="out-in">
-            <span :key="isRegister ? 'register' : 'login'">
-              {{ isRegister ? '注册并登录' : '登录' }}
-            </span>
-          </Transition>
-        </el-button>
       </form>
-
-      <footer class="login-foot">
-        <Transition name="foot-swap" mode="out-in">
-          <span v-if="canRegister" :key="isRegister ? 'register' : 'login'">
-            {{ isRegister ? '已有账号？' : '还没有账号？' }}
-            <button
-              type="button"
-              class="login-link"
-              :disabled="loading"
-              @click="switchMode(isRegister ? 'login' : 'register')"
-            >
-              {{ isRegister ? '返回登录' : '免费注册' }}
-            </button>
-            <template v-if="!isRegister && bonusCredits > 0">，注册即送 {{ bonusCredits }} 积分</template>
-          </span>
-          <span v-else key="closed">账号由管理员分配，忘记密码请联系管理员重置</span>
-        </Transition>
-      </footer>
     </section>
   </div>
 </template>
@@ -418,112 +571,521 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 100vh;
+  /* 固定为视口高度并在内部滚动：视口较矮（如 Windows 150% 缩放、手机弹出键盘）时仍能滚到注册按钮，不会裁掉 */
+  height: 100vh;
+  height: 100dvh;
   padding: 24px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background:
-    radial-gradient(120% 120% at 12% 8%, #101a34 0%, #070b18 46%, #04060e 100%),
+    radial-gradient(120% 120% at 12% 8%, #122347 0%, #080e21 46%, #04060e 100%),
     #04060e;
   color: #e8eefc;
   isolation: isolate;
 }
 
+.login-page::-webkit-scrollbar {
+  display: none;
+}
+
+/* 背景装饰独立成层并裁剪：自身不产生额外滚动高度；卡片超出视口时可滚动页面查看底部按钮 */
+.login-bg {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 /* ---------------- 流动光晕背景 ---------------- */
 .aurora {
   position: absolute;
-  inset: -18%;
-  pointer-events: none;
-  filter: blur(64px);
-  opacity: 0.92;
+  inset: -12%;
   z-index: 0;
+  pointer-events: none;
+  /* 随鼠标轻微视差移动，让背景对指针有回应 */
+  /* 视差 transform 由 trackPagePointer 直接写在内联样式上 */
+  transform: translate3d(0, 0, 0);
+  transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+/* 旋转极光：超大锥形渐变持续旋转，整片背景的色彩位置一直在流动 */
+.swirl {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 120vmax;
+  height: 120vmax;
+  margin: -60vmax 0 0 -60vmax;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    rgba(56, 189, 248, 0) 0deg,
+    rgba(56, 189, 248, 0.72) 42deg,
+    rgba(99, 102, 241, 0.62) 96deg,
+    rgba(168, 85, 247, 0.66) 148deg,
+    rgba(236, 72, 153, 0.42) 202deg,
+    rgba(45, 212, 191, 0.56) 262deg,
+    rgba(56, 189, 248, 0) 328deg,
+    rgba(56, 189, 248, 0) 360deg
+  );
+  filter: blur(48px);
+  opacity: 0.55;
+  mix-blend-mode: screen;
+  animation: swirl-spin 15s linear infinite;
+  will-change: transform;
+}
+
+@keyframes swirl-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .blob {
   position: absolute;
   border-radius: 50%;
-  mix-blend-mode: screen;
-  animation: drift 24s ease-in-out infinite alternate;
+  filter: blur(34px);
+  will-change: transform, opacity;
 }
 
 .blob-1 {
-  width: 46vw;
-  height: 46vw;
-  left: 2%;
-  top: 4%;
-  background: radial-gradient(circle at 34% 34%, rgba(56, 189, 248, 0.62), rgba(56, 189, 248, 0) 64%);
-  animation-duration: 26s;
+  width: 52vw;
+  height: 52vw;
+  left: -8%;
+  top: -14%;
+  background: radial-gradient(circle at 40% 40%, rgba(34, 211, 238, 0.8) 0%, rgba(56, 189, 248, 0.46) 34%, rgba(56, 189, 248, 0) 68%);
+  animation: drift-a 9s ease-in-out infinite;
 }
 
 .blob-2 {
-  width: 40vw;
-  height: 40vw;
-  right: 0;
-  top: 18%;
-  background: radial-gradient(circle at 50% 50%, rgba(129, 140, 248, 0.58), rgba(129, 140, 248, 0) 66%);
-  animation-duration: 21s;
-  animation-delay: -6s;
+  width: 48vw;
+  height: 48vw;
+  right: -10%;
+  top: -2%;
+  background: radial-gradient(circle at 50% 50%, rgba(99, 102, 241, 0.72) 0%, rgba(139, 92, 246, 0.42) 36%, rgba(139, 92, 246, 0) 68%);
+  animation: drift-b 11s ease-in-out infinite;
 }
 
 .blob-3 {
-  width: 38vw;
-  height: 38vw;
-  left: 26%;
-  bottom: -8%;
-  background: radial-gradient(circle at 46% 46%, rgba(16, 185, 129, 0.42), rgba(16, 185, 129, 0) 68%);
-  animation-duration: 29s;
-  animation-delay: -12s;
+  width: 44vw;
+  height: 44vw;
+  left: 12%;
+  bottom: -24%;
+  background: radial-gradient(circle at 48% 48%, rgba(45, 212, 191, 0.64) 0%, rgba(16, 185, 129, 0.36) 38%, rgba(16, 185, 129, 0) 70%);
+  animation: drift-c 10s ease-in-out infinite;
 }
 
 .blob-4 {
-  width: 32vw;
-  height: 32vw;
-  right: 16%;
-  bottom: 2%;
-  background: radial-gradient(circle at 50% 50%, rgba(217, 70, 239, 0.34), rgba(217, 70, 239, 0) 70%);
-  animation-duration: 34s;
-  animation-delay: -4s;
+  width: 40vw;
+  height: 40vw;
+  right: 2%;
+  bottom: -18%;
+  background: radial-gradient(circle at 50% 50%, rgba(232, 121, 249, 0.6) 0%, rgba(217, 70, 239, 0.34) 40%, rgba(217, 70, 239, 0) 70%);
+  animation: drift-d 12s ease-in-out infinite;
 }
 
-.beam {
-  position: absolute;
-  left: -30%;
-  top: 34%;
-  width: 160%;
-  height: 26vh;
-  background: linear-gradient(
-    92deg,
-    transparent 0%,
-    rgba(186, 230, 253, 0.16) 42%,
-    rgba(255, 255, 255, 0.24) 50%,
-    rgba(186, 230, 253, 0.14) 58%,
-    transparent 100%
-  );
-  filter: blur(18px);
-  transform: rotate(-14deg);
-  animation: sweep 18s ease-in-out infinite;
+.blob-5 {
+  width: 26vw;
+  height: 26vw;
+  left: 40%;
+  top: 40%;
+  background: radial-gradient(circle at 50% 50%, rgba(251, 146, 60, 0.46) 0%, rgba(244, 114, 182, 0.24) 42%, rgba(244, 114, 182, 0) 70%);
+  animation: drift-e 7.5s ease-in-out infinite;
 }
 
-@keyframes drift {
-  0% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(4%, -5%, 0) scale(1.12);
-  }
-  100% {
-    transform: translate3d(-4%, 4%, 0) scale(0.94);
-  }
-}
-
-@keyframes sweep {
+@keyframes drift-a {
   0%,
   100% {
-    transform: translate3d(-16%, 0, 0) rotate(-14deg);
-    opacity: 0.35;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(15vw, 9vh, 0) scale(1.2);
+  }
+  66% {
+    transform: translate3d(4vw, 18vh, 0) scale(0.94);
+  }
+}
+
+@keyframes drift-b {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(-17vw, 12vh, 0) scale(1.18);
+  }
+  66% {
+    transform: translate3d(-6vw, 24vh, 0) scale(1.04);
+  }
+}
+
+@keyframes drift-c {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(19vw, -15vh, 0) scale(1.16);
+  }
+  66% {
+    transform: translate3d(31vw, 2vh, 0) scale(0.96);
+  }
+}
+
+@keyframes drift-d {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(-15vw, -17vh, 0) scale(1.22);
+  }
+  66% {
+    transform: translate3d(-24vw, 6vh, 0) scale(1.02);
+  }
+}
+
+@keyframes drift-e {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(0.92);
+    opacity: 0.55;
   }
   50% {
-    transform: translate3d(16%, -6%, 0) rotate(-10deg);
+    transform: translate3d(10vw, -12vh, 0) scale(1.18);
+    opacity: 0.95;
+  }
+}
+
+/* 两道光幕：斜向长条色带来回扫过画面 */
+.ribbon {
+  position: absolute;
+  height: 16vh;
+  border-radius: 999px;
+  filter: blur(18px);
+  will-change: transform, opacity;
+}
+
+.ribbon-1 {
+  left: -25vw;
+  top: 16%;
+  width: 150vw;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0) 8%,
+    rgba(56, 189, 248, 0.4) 30%,
+    rgba(167, 139, 250, 0.48) 48%,
+    rgba(244, 114, 182, 0.36) 64%,
+    transparent 88%
+  );
+  animation: ribbon-flow-1 7s ease-in-out infinite;
+}
+
+.ribbon-2 {
+  right: -30vw;
+  bottom: 12%;
+  width: 150vw;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(45, 212, 191, 0) 6%,
+    rgba(45, 212, 191, 0.34) 28%,
+    rgba(99, 102, 241, 0.42) 50%,
+    rgba(217, 70, 239, 0.36) 68%,
+    transparent 90%
+  );
+  animation: ribbon-flow-2 9s ease-in-out infinite;
+}
+
+@keyframes ribbon-flow-1 {
+  0%,
+  100% {
+    transform: translate3d(-26vw, 5vh, 0) rotate(-12deg) scaleY(0.85);
+    opacity: 0.5;
+  }
+  50% {
+    transform: translate3d(18vw, -4vh, 0) rotate(-8deg) scaleY(1.2);
+    opacity: 0.92;
+  }
+}
+
+@keyframes ribbon-flow-2 {
+  0%,
+  100% {
+    transform: translate3d(26vw, -5vh, 0) rotate(10deg) scaleY(0.9);
+    opacity: 0.5;
+  }
+  50% {
+    transform: translate3d(-18vw, 4vh, 0) rotate(6deg) scaleY(1.22);
+    opacity: 0.88;
+  }
+}
+
+/* 扫过的光幕：两片带明确边缘的斜向极光窗帘，速度更快、位移更大，肉眼能明显看到从一侧扫到另一侧 */
+.beam {
+  position: absolute;
+  top: -45vh;
+  left: 0;
+  width: 36vw;
+  height: 190vh;
+  border-radius: 999px;
+  pointer-events: none;
+  filter: blur(26px);
+  will-change: transform, opacity;
+}
+
+.beam-1 {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0.34) 30%,
+    rgba(167, 139, 250, 0.46) 52%,
+    rgba(244, 114, 182, 0.26) 68%,
+    transparent 92%
+  );
+  animation: beam-sweep-1 8s ease-in-out infinite;
+}
+
+.beam-2 {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(45, 212, 191, 0.34) 28%,
+    rgba(99, 102, 241, 0.46) 50%,
+    rgba(125, 211, 252, 0.28) 70%,
+    transparent 92%
+  );
+  animation: beam-sweep-2 10.5s ease-in-out infinite;
+  animation-delay: -4.2s;
+}
+
+@keyframes beam-sweep-1 {
+  0% {
+    transform: translate3d(-52vw, 0, 0) rotate(18deg) scaleX(0.85);
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.88;
+  }
+  82% {
+    opacity: 0.82;
+  }
+  100% {
+    transform: translate3d(96vw, 0, 0) rotate(18deg) scaleX(1.1);
+    opacity: 0;
+  }
+}
+
+@keyframes beam-sweep-2 {
+  0% {
+    transform: translate3d(96vw, 0, 0) rotate(-16deg) scaleX(1.05);
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.82;
+  }
+  82% {
+    opacity: 0.78;
+  }
+  100% {
+    transform: translate3d(-52vw, 0, 0) rotate(-16deg) scaleX(0.85);
+    opacity: 0;
+  }
+}
+
+/* 流星状光束：几道细长流光沿对角线划过画面，提供清晰的运动线索 */
+.comet {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 220px;
+  height: 2px;
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(125, 211, 252, 0) 0%,
+    rgba(125, 211, 252, 0.65) 55%,
+    rgba(255, 255, 255, 0.95) 92%,
+    #fff 100%
+  );
+  box-shadow:
+    0 0 12px rgba(125, 211, 252, 0.9),
+    0 0 26px rgba(129, 140, 248, 0.55);
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.comet-1 {
+  animation: comet-run-1 6.5s linear infinite;
+  animation-delay: -1.2s;
+}
+
+.comet-2 {
+  animation: comet-run-2 8.5s linear infinite;
+  animation-delay: -4.6s;
+}
+
+.comet-3 {
+  animation: comet-run-3 7.2s linear infinite;
+  animation-delay: -3s;
+}
+
+@keyframes comet-run-1 {
+  0% {
+    transform: translate3d(-20vw, 78vh, 0) rotate(-24deg) scaleX(0.35);
+    opacity: 0;
+  }
+  8% {
+    opacity: 0.95;
+  }
+  55% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(98vw, 14vh, 0) rotate(-24deg) scaleX(1);
+    opacity: 0;
+  }
+}
+
+@keyframes comet-run-2 {
+  0% {
+    transform: translate3d(-18vw, 18vh, 0) rotate(22deg) scaleX(0.4);
+    opacity: 0;
+  }
+  9% {
+    opacity: 0.85;
+  }
+  52% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(98vw, 82vh, 0) rotate(22deg) scaleX(1);
+    opacity: 0;
+  }
+}
+
+@keyframes comet-run-3 {
+  0% {
+    transform: translate3d(8vw, 98vh, 0) rotate(-18deg) scaleX(0.3);
+    opacity: 0;
+  }
+  9% {
+    opacity: 0.8;
+  }
+  50% {
     opacity: 0.7;
+  }
+  100% {
+    transform: translate3d(102vw, 46vh, 0) rotate(-18deg) scaleX(0.95);
+    opacity: 0;
+  }
+}
+
+/* 科技感网格：缓慢斜向平移，径向淡出避免抢卡片 */
+.grid {
+  position: absolute;
+  inset: -100px;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.55;
+  background-image:
+    linear-gradient(rgba(125, 211, 252, 0.16) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(125, 211, 252, 0.16) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 72% 64% at 50% 46%, #000 0%, transparent 78%);
+  mask-image: radial-gradient(ellipse 72% 64% at 50% 46%, #000 0%, transparent 78%);
+  /* 用 transform 平移整层网格（合成层动画），替代 background-position 每帧重绘整屏 */
+  animation: grid-pan 9s linear infinite;
+  will-change: transform;
+}
+
+@keyframes grid-pan {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(56px, 56px, 0);
+  }
+}
+
+/* 跟随鼠标的聚光：指针移到哪里，哪里的背景就亮起一片冷光 */
+.spotlight {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 920px;
+  height: 920px;
+  margin: -460px 0 0 -460px;
+  z-index: 1;
+  pointer-events: none;
+  mix-blend-mode: screen;
+  background: radial-gradient(
+    circle,
+    rgba(125, 211, 252, 0.17) 0%,
+    rgba(129, 140, 248, 0.08) 38%,
+    transparent 68%
+  );
+  /* 用 transform 移动已经绘制好的光斑图层（由 trackPagePointer 直接写内联 transform），指针移动时不再重绘整屏径向渐变 */
+  transform: translate3d(64vw, 36vh, 0);
+  will-change: transform;
+}
+
+/* 漂浮光点：从底部缓缓上升并轻微左右摆动 */
+.sparks {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.spark {
+  position: absolute;
+  bottom: -4%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.98) 0%, rgba(125, 211, 252, 0.9) 38%, rgba(125, 211, 252, 0) 72%);
+  box-shadow: 0 0 14px rgba(125, 211, 252, 0.95);
+  opacity: 0;
+  animation: rise 9s linear infinite;
+  will-change: transform, opacity;
+}
+
+.spark:nth-child(1) { left: 6%; --sx: 42px; animation-duration: 9s; animation-delay: 0s; }
+.spark:nth-child(2) { left: 14%; --sx: -34px; animation-duration: 11s; animation-delay: -4s; width: 4px; height: 4px; }
+.spark:nth-child(3) { left: 24%; --sx: 50px; animation-duration: 8s; animation-delay: -2s; }
+.spark:nth-child(4) { left: 36%; --sx: -40px; animation-duration: 12s; animation-delay: -7s; width: 6px; height: 6px; }
+.spark:nth-child(5) { left: 47%; --sx: 32px; animation-duration: 10s; animation-delay: -5s; }
+.spark:nth-child(6) { left: 56%; --sx: -46px; animation-duration: 11.5s; animation-delay: -8s; width: 4px; height: 4px; }
+.spark:nth-child(7) { left: 66%; --sx: 38px; animation-duration: 8.5s; animation-delay: -3s; }
+.spark:nth-child(8) { left: 74%; --sx: -30px; animation-duration: 10.5s; animation-delay: -6s; width: 6px; height: 6px; }
+.spark:nth-child(9) { left: 83%; --sx: 44px; animation-duration: 9s; animation-delay: -1.5s; }
+.spark:nth-child(10) { left: 91%; --sx: -36px; animation-duration: 12s; animation-delay: -9s; width: 4px; height: 4px; }
+.spark:nth-child(11) { left: 29%; --sx: -26px; animation-duration: 12.5s; animation-delay: -10s; }
+.spark:nth-child(12) { left: 60%; --sx: 46px; animation-duration: 9.5s; animation-delay: -7s; width: 7px; height: 7px; }
+
+@keyframes rise {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.6);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.9;
+  }
+  80% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(var(--sx, 24px), -106vh, 0) scale(1.1);
+    opacity: 0;
   }
 }
 
@@ -537,115 +1099,216 @@ onMounted(async () => {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
-.liquid-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-}
 
 /* 卡片后方色光：透过玻璃被模糊、被边缘折射 */
 .halo {
   position: absolute;
   z-index: 1;
-  width: min(720px, 82vw);
-  height: min(720px, 82vw);
+  width: min(780px, 88vw);
+  height: min(780px, 88vw);
   border-radius: 50%;
   pointer-events: none;
-  filter: blur(52px);
+  filter: blur(44px);
   background:
-    radial-gradient(circle at 34% 30%, rgba(56, 189, 248, 0.3), transparent 56%),
-    radial-gradient(circle at 70% 64%, rgba(139, 92, 246, 0.28), transparent 60%),
-    radial-gradient(circle at 50% 84%, rgba(45, 212, 191, 0.18), transparent 62%);
-  animation: halo-breathe 13s ease-in-out infinite;
+    radial-gradient(circle at 34% 30%, rgba(56, 189, 248, 0.38), transparent 56%),
+    radial-gradient(circle at 70% 64%, rgba(139, 92, 246, 0.38), transparent 58%),
+    radial-gradient(circle at 50% 86%, rgba(45, 212, 191, 0.26), transparent 60%);
+  animation: halo-breathe 6s ease-in-out infinite;
+  will-change: transform, opacity;
 }
 
 @keyframes halo-breathe {
   0%,
   100% {
-    transform: scale(0.94) translateY(4px);
-    opacity: 0.5;
+    transform: scale(0.93) translateY(6px) rotate(-6deg);
+    opacity: 0.7;
   }
   50% {
-    transform: scale(1.06) translateY(-6px);
-    opacity: 0.72;
+    transform: scale(1.08) translateY(-8px) rotate(6deg);
+    opacity: 0.85;
   }
 }
 
-/* ---------------- 液态玻璃卡片（横向长方形） ---------------- */
+/* 卡片背后旋转的椭圆光环：色光绕着玻璃边缘流动 */
+.halo-ring {
+  position: absolute;
+  z-index: 1;
+  width: min(780px, 90vw);
+  height: min(480px, 62vw);
+  border-radius: 50%;
+  pointer-events: none;
+  background: conic-gradient(
+    from 0deg,
+    rgba(56, 189, 248, 0) 0deg,
+    rgba(56, 189, 248, 0.78) 55deg,
+    rgba(167, 139, 250, 0.78) 130deg,
+    rgba(56, 189, 248, 0) 200deg,
+    rgba(45, 212, 191, 0.62) 272deg,
+    rgba(56, 189, 248, 0) 340deg
+  );
+  filter: blur(34px);
+  opacity: 0.56;
+  mix-blend-mode: screen;
+  animation: halo-spin 10s linear infinite;
+  will-change: transform;
+}
+
+@keyframes halo-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 四周暗角：把视线收到中间的玻璃卡片上 */
+.vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:`n    radial-gradient(ellipse 62% 58% at 50% 47%, rgba(4, 8, 20, 0.38) 0%, rgba(4, 8, 20, 0.3) 46%, rgba(3, 6, 16, 0.62) 100%);
+}
+
+/* ---------------- 液态玻璃卡片（Apple / 鸿蒙液态玻璃风格：纯净圆角 + 平滑透镜边缘 + 镜面高光） ---------------- */
 .login-card {
   position: relative;
+  flex: 0 0 auto;
+  margin: auto;
   width: min(760px, 94vw);
-  min-height: 424px;
-  padding: 40px 42px 24px;
-  border-radius: 28px;
+  padding: 34px 42px 26px;
+  border-radius: 32px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1.02fr);
   grid-template-rows: 1fr auto;
   column-gap: 40px;
   z-index: 2;
+  /* 高透玻璃：薄层冷白反光 + 轻烟色底，背后流动色场自然透出 */
   background:
     linear-gradient(
-      152deg,
-      rgba(255, 255, 255, 0.14) 0%,
-      rgba(255, 255, 255, 0.04) 42%,
-      rgba(255, 255, 255, 0.02) 66%,
-      rgba(255, 255, 255, 0.08) 100%
+      140deg,
+      rgba(255, 255, 255, 0.17) 0%,
+      rgba(255, 255, 255, 0.06) 24%,
+      rgba(255, 255, 255, 0.02) 52%,
+      rgba(255, 255, 255, 0.075) 100%
     ),
-    rgba(9, 14, 26, 0.18);
-  backdrop-filter: blur(28px) saturate(155%) brightness(1.05);
-  -webkit-backdrop-filter: blur(28px) saturate(155%) brightness(1.05);
-  /* 无硬边描边：靠光影做玻璃厚度，只留一条极暗的外轮廓和背景分离 */
+    rgba(6, 12, 26, 0.3);
+  /* 均匀柔和的磨砂通透感（8px 半径兼顾玻璃质感与每帧采样成本） */
+  backdrop-filter: blur(8px) saturate(172%) brightness(0.94) contrast(1.03);
+  -webkit-backdrop-filter: blur(8px) saturate(172%) brightness(0.94) contrast(1.03);
+  /* 液态玻璃厚度：柔和外投影 + 顶部内壁高光与底部冷色回光 */
   box-shadow:
-    0 44px 100px rgba(2, 6, 23, 0.6),
-    0 10px 28px rgba(2, 6, 23, 0.35),
-    0 0 0 1px rgba(6, 10, 20, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.34),
-    inset 1px 0 0 rgba(255, 255, 255, 0.12),
-    inset -1px 0 0 rgba(255, 255, 255, 0.08),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.1),
-    inset 0 30px 60px -36px rgba(255, 255, 255, 0.3);
-  animation: card-in 0.7s cubic-bezier(0.2, 0.8, 0.2, 1);
+    0 28px 70px rgba(2, 6, 23, 0.5),
+    0 8px 24px rgba(2, 6, 23, 0.28),
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    inset 0 0 28px rgba(255, 255, 255, 0.07),
+    inset 0 20px 36px -26px rgba(255, 255, 255, 0.34),
+    inset 0 -22px 40px -30px rgba(125, 211, 252, 0.3);
+  animation: card-in 0.55s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* 平滑透镜边缘：内缘 16px 环带轻微提亮增饱和，让流动色彩在边缘像被厚玻璃聚拢；无噪波形变，边缘干净连续 */
+.glass-refract {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  padding: 16px;
+  pointer-events: none;
+  backdrop-filter: blur(1.4px) saturate(205%) brightness(1.15) contrast(1.05);
+  -webkit-backdrop-filter: blur(1.4px) saturate(205%) brightness(1.15) contrast(1.05);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+/* 镜面高光：左上柔和的液态主高光 + 右下浅冷色回光，过渡平滑无边界 */
+.glass-gloss {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.glass-gloss::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(
+      120% 90% at 8% -12%,
+      rgba(255, 255, 255, 0.34) 0%,
+      rgba(255, 255, 255, 0.12) 22%,
+      transparent 52%
+    ),
+    radial-gradient(
+      92% 82% at 98% 108%,
+      rgba(147, 197, 253, 0.24) 0%,
+      rgba(196, 181, 253, 0.1) 34%,
+      transparent 62%
+    );
+}
+
+/* 顶部内缘薄亮线：沿圆角平滑收尾，模拟光源在玻璃倒角上的细窄反光 */
+.glass-gloss::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(255, 255, 255, 0.16) 12%,
+    transparent 28%,
+    transparent 74%,
+    rgba(186, 230, 253, 0.34) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0.7;
 }
 
 @keyframes card-in {
   from {
-    transform: translateY(16px) scale(0.99);
+    opacity: 0;
+    transform: translateY(14px) scale(0.992);
   }
   to {
+    opacity: 1;
     transform: translateY(0) scale(1);
   }
 }
 
-/* 左上角镜面泛光：玻璃厚度的内侧亮边 */
-.login-card::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  background: radial-gradient(560px circle at 10% -16%, rgba(255, 255, 255, 0.22), transparent 62%);
-  opacity: 0.75;
-}
-
-/* 玻璃倒角：一周柔和的受光渐变，左上最亮、中段几乎透明、右下回亮 */
+/* 外轮廓细亮边：左上最亮，沿圆周平滑衰减，右下略微回亮 */
 .glass-rim {
   position: absolute;
   inset: 0;
   z-index: 3;
   border-radius: inherit;
-  padding: 0.8px;
+  padding: 1px;
   pointer-events: none;
   background: linear-gradient(
-    147deg,
-    rgba(214, 242, 255, 0.98) 0%,
-    rgba(255, 255, 255, 0.42) 7%,
-    rgba(255, 255, 255, 0.1) 20%,
-    rgba(255, 255, 255, 0.02) 42%,
-    rgba(226, 214, 255, 0.05) 58%,
-    rgba(214, 226, 255, 0.16) 78%,
-    rgba(186, 224, 255, 0.5) 100%
+    145deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(255, 255, 255, 0.52) 9%,
+    rgba(255, 255, 255, 0.16) 26%,
+    rgba(255, 255, 255, 0.06) 48%,
+    rgba(196, 220, 255, 0.16) 72%,
+    rgba(186, 230, 253, 0.5) 100%
   );
   -webkit-mask:
     linear-gradient(#000 0 0) content-box,
@@ -657,7 +1320,7 @@ onMounted(async () => {
   mask-composite: exclude;
 }
 
-/* 色散：极淡的青/紫错位，模拟玻璃边缘的彩色折光 */
+/* 极淡色散：仅在左上与右下边缘留一丝青/紫冷色折光，保持边缘干净 */
 .glass-rim::after {
   content: '';
   position: absolute;
@@ -666,11 +1329,10 @@ onMounted(async () => {
   padding: 1px;
   background: linear-gradient(
     150deg,
-    rgba(125, 211, 252, 0.55) 0%,
-    rgba(125, 211, 252, 0.08) 18%,
-    transparent 40%,
-    transparent 66%,
-    rgba(196, 181, 253, 0.32) 100%
+    rgba(125, 211, 252, 0.6) 0%,
+    transparent 22%,
+    transparent 74%,
+    rgba(196, 181, 253, 0.55) 100%
   );
   -webkit-mask:
     linear-gradient(#000 0 0) content-box,
@@ -680,88 +1342,39 @@ onMounted(async () => {
     linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
-  transform: translate(0.4px, 0.4px);
-  opacity: 0.55;
+  transform: translate(0.5px, 0.5px);
+  opacity: 0.36;
 }
 
-/* 边缘焦散：贴着内缘的冷暖光被 SVG 位移贴图持续揉动，模拟玻璃对背景的折射 */
-.glass-caustic {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  border-radius: inherit;
-  padding: 5px;
-  pointer-events: none;
-  opacity: 0.34;
-  filter: url(#liquid-warp) blur(2px) saturate(130%);
-  background: conic-gradient(
-    from 205deg at 50% 50%,
-    rgba(125, 211, 252, 0.55),
-    rgba(255, 255, 255, 0.04) 16%,
-    rgba(167, 139, 250, 0.34) 32%,
-    rgba(255, 255, 255, 0.03) 50%,
-    rgba(94, 234, 212, 0.38) 68%,
-    rgba(255, 255, 255, 0.04) 84%,
-    rgba(125, 211, 252, 0.55)
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  animation: caustic-breathe 11s ease-in-out infinite;
-}
-
-@keyframes caustic-breathe {
-  0%,
-  100% {
-    opacity: 0.3;
-  }
-  50% {
-    opacity: 0.5;
-  }
-}
-
-/* 边缘透镜：放大提亮卡片背后真实的色光，让厚边像真的有折射 */
-.glass-lens {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  border-radius: inherit;
-  padding: 8px;
-  pointer-events: none;
-  opacity: 0.24;
-  backdrop-filter: blur(0.6px) brightness(1.16) saturate(160%);
-  -webkit-backdrop-filter: blur(0.6px) brightness(1.16) saturate(160%);
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-}
-
-/* 跟随指针的镜面高光 */
+/* 跟随指针的镜面高光：光斑本身用 transform 平移（合成层），只更新位置不重绘径向渐变 */
 .glass-pointer {
   position: absolute;
   inset: 0;
   z-index: 1;
   border-radius: inherit;
+  overflow: hidden;
   pointer-events: none;
   opacity: 0;
   transition: opacity 0.35s ease;
   mix-blend-mode: screen;
+}
+
+.glass-pointer::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 520px;
+  height: 520px;
+  border-radius: 50%;
   background: radial-gradient(
-    260px circle at var(--gx, 50%) var(--gy, 0%),
-    rgba(255, 255, 255, 0.26),
+    circle,
+    rgba(255, 255, 255, 0.26) 0%,
     rgba(255, 255, 255, 0.05) 42%,
     transparent 68%
   );
+  transform: translate3d(calc(var(--gx, 50%) - 260px), calc(var(--gy, 0%) - 260px), 0);
+  will-change: transform;
 }
 
 .login-card:hover .glass-pointer {
@@ -836,7 +1449,7 @@ onMounted(async () => {
   padding-left: 15px;
   font-size: 12.5px;
   line-height: 1.5;
-  color: rgba(198, 219, 250, 0.62);
+  color: rgba(214, 232, 255, 0.78);
 }
 
 .brand-points li::before {
@@ -889,7 +1502,8 @@ onMounted(async () => {
 .field-label {
   font-size: 12px;
   letter-spacing: 0.6px;
-  color: rgba(206, 226, 255, 0.66);
+  color: rgba(224, 238, 255, 0.82);
+  text-shadow: 0 1px 2px rgba(2, 6, 23, 0.35);
 }
 
 .login-card :deep(.el-input__wrapper) {
@@ -1041,6 +1655,7 @@ onMounted(async () => {
 .mode-thumb {
   position: absolute;
   z-index: 1;
+  pointer-events: none;
   top: 4px;
   left: 4px;
   width: calc(50% - 4px);
@@ -1051,101 +1666,85 @@ onMounted(async () => {
     inset 0 1px 0 rgba(255, 255, 255, 0.3),
     0 6px 16px rgba(59, 130, 246, 0.25);
   transition: transform 0.42s cubic-bezier(0.34, 1.56, 0.64, 1);
+  will-change: transform;
 }
 
 .mode-thumb.right {
   transform: translateX(100%);
 }
 
-/* 登录 / 注册切换时展开的字段区：0fr → 1fr 过渡高度，卡片整体随之平滑伸缩 */
-.mode-extra {
+/* 登录 / 注册两个面板叠放在同一个 grid 单元：舞台高度恒等于较高面板（注册），
+   卡片尺寸与位置在切换前后完全一致，只做透明度 + 轻位移动画，不触发卡片重排与背景重采样 */
+.form-stage {
   display: grid;
-  grid-template-rows: 0fr;
-  margin: -7.5px 0;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition:
-    grid-template-rows 0.4s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.26s ease,
-    margin 0.4s cubic-bezier(0.22, 1, 0.36, 1),
-    visibility 0s linear 0.4s;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
 }
 
-.mode-extra.open {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transition:
-    grid-template-rows 0.4s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.26s ease,
-    margin 0.4s cubic-bezier(0.22, 1, 0.36, 1),
-    visibility 0s linear 0s;
-}
-
-.mode-extra-inner {
-  min-height: 0;
-  overflow: hidden;
+.form-pane {
+  grid-area: 1 / 1;
+  /* 在固定高度的舞台内垂直居中：登录面板较短时上下留白均衡，避免整块信息挤在卡片上半部分 */
+  align-self: center;
+  z-index: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 15px;
-}
-
-.mode-extra-inner > * {
   opacity: 0;
-  transform: translateY(10px);
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate3d(0, 8px, 0) scale(0.992);
   transition:
-    opacity 0.24s ease,
-    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 0.22s ease,
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.28s;
+  will-change: opacity, transform;
+  contain: layout style;
 }
 
-.mode-extra-inner > :first-child {
-  margin-top: 7.5px;
-}
-
-.mode-extra-inner > :last-child {
-  margin-bottom: 7.5px;
-}
-
-.mode-extra.open .mode-extra-inner > * {
+.form-pane.active {
+  z-index: 2;
   opacity: 1;
-  transform: translateY(0);
-}
-
-.mode-extra.open .mode-extra-inner > :nth-child(2) {
-  transition-delay: 0.05s;
-}
-
-.mode-extra.open .mode-extra-inner > :nth-child(3) {
-  transition-delay: 0.09s;
-}
-
-/* 按钮文案与底部提示切换时淡入上移 / 淡出上移 */
-.label-swap-enter-active,
-.label-swap-leave-active,
-.foot-swap-enter-active,
-.foot-swap-leave-active {
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0) scale(1);
   transition:
-    opacity 0.18s ease,
-    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 0.26s ease 0.04s,
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.04s,
+    visibility 0s linear 0s;
 }
 
-.label-swap-enter-from,
-.label-swap-leave-to {
-  opacity: 0;
-  transform: translateY(5px) scale(0.98);
+/* 标签页切到后台时暂停背景持续动画（极光、光团、光带、网格、光点、光环），回到前台自动恢复 */
+.login-page.is-paused .swirl,
+.login-page.is-paused .blob,
+.login-page.is-paused .ribbon,
+.login-page.is-paused .beam,
+.login-page.is-paused .comet,
+.login-page.is-paused .grid,
+.login-page.is-paused .spark,
+.login-page.is-paused .halo,
+.login-page.is-paused .halo-ring {
+  animation-play-state: paused !important;
 }
 
-.foot-swap-enter-from,
-.foot-swap-leave-to {
-  opacity: 0;
-  transform: translateY(6px);
+/* 低配设备降级：隐藏额外的光幕/流光/光环与网格装饰层，保留基础的极光与光团流动 */
+.login-page.is-lite .beam,
+.login-page.is-lite .comet,
+.login-page.is-lite .halo-ring,
+.login-page.is-lite .grid {
+  display: none;
 }
 
-.foot-swap-enter-active,
-.foot-swap-leave-active {
-  display: inline-block;
+.login-page.is-lite .swirl,
+.login-page.is-lite .blob,
+.login-page.is-lite .ribbon,
+.login-page.is-lite .halo {
+  filter: blur(30px);
+}
+
+.login-page.is-lite .login-card {
+  backdrop-filter: blur(6px) saturate(165%) brightness(0.94) contrast(1.03);
+  -webkit-backdrop-filter: blur(6px) saturate(165%) brightness(0.94) contrast(1.03);
 }
 
 .login-register-tip {
@@ -1237,29 +1836,36 @@ onMounted(async () => {
 .login-foot {
   position: relative;
   z-index: 4;
-  grid-column: 3;
-  grid-row: 2;
-  margin-top: 14px;
+  margin-top: 0;
   padding-top: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.09);
   font-size: 11px;
   line-height: 1.6;
   text-align: center;
-  color: rgba(196, 214, 244, 0.48);
+  color: rgba(214, 230, 255, 0.72);
+  text-shadow: 0 1px 2px rgba(2, 6, 23, 0.35);
 }
 
 /* 尊重系统「减少动态效果」偏好 */
 @media (prefers-reduced-motion: reduce) {
+  .swirl,
   .blob,
+  .ribbon,
   .beam,
+  .comet,
+  .grid,
+  .spark,
   .halo,
-  .glass-caustic,
+  .halo-ring,
   .login-card {
     animation: none;
   }
 
-  .mode-extra,
-  .mode-extra-inner > *,
+  .aurora {
+    transition: none;
+  }
+
+  .form-pane,
   .mode-thumb {
     transition-duration: 0.01ms !important;
     transition-delay: 0s !important;
@@ -1270,12 +1876,11 @@ onMounted(async () => {
 @media (max-width: 820px) {
   .login-card {
     width: min(420px, 94vw);
-    min-height: 0;
     grid-template-columns: 1fr;
-    grid-template-rows: auto auto auto;
+    grid-template-rows: auto auto;
     row-gap: 20px;
-    padding: 30px 22px 20px;
-    border-radius: 22px;
+    padding: 30px 22px 22px;
+    border-radius: 26px;
   }
 
   .login-brand {
@@ -1297,14 +1902,123 @@ onMounted(async () => {
     grid-row: 2;
   }
 
-  .login-foot {
-    grid-column: 1;
-    grid-row: 3;
-    margin-top: 0;
+  .form-pane {
+    gap: 13px;
   }
 
   .brand-text p {
     letter-spacing: 2px;
+  }
+
+  /* 移动端：降低大面积模糊的开销，隐藏跟随鼠标的聚光（触屏无 hover） */
+  .swirl {
+    filter: blur(48px);
+    opacity: 0.36;
+  }
+
+  .blob {
+    filter: blur(34px);
+  }
+
+  .ribbon {
+    filter: blur(20px);
+  }
+
+  .halo-ring {
+    filter: blur(34px);
+  }
+
+  .spotlight {
+    display: none;
+  }
+}
+
+/* 矮视口（Windows 150% 等高缩放、小窗口、手机键盘弹出）：压缩纵向间距，注册按钮保持完整可见；极矮时页面内部可滚动 */
+@media (max-height: 640px) {
+  .login-page {
+    padding: 14px 24px;
+  }
+
+  .login-card {
+    padding-block: 20px 16px;
+    padding-inline: 34px;
+    column-gap: 28px;
+    border-radius: 28px;
+  }
+
+  .login-brand {
+    gap: 8px;
+  }
+
+  .brand-points {
+    display: none;
+  }
+
+  .login-form {
+    gap: 10px;
+  }
+
+  .mode-tabs {
+    padding: 3px;
+    border-radius: 12px;
+  }
+
+  .mode-tab {
+    height: 30px;
+    font-size: 13px;
+  }
+
+  .mode-thumb {
+    top: 3px;
+    left: 3px;
+    width: calc(50% - 3px);
+    height: 30px;
+  }
+
+  .form-pane {
+    gap: 9px;
+  }
+
+  .field {
+    gap: 4px;
+  }
+
+  .field-label {
+    font-size: 11px;
+  }
+
+  .login-card :deep(.el-input__wrapper) {
+    padding: 1px 12px;
+  }
+
+  .login-card :deep(.el-input__inner) {
+    height: 34px;
+    font-size: 13px;
+  }
+
+  .captcha-box {
+    height: 36px;
+  }
+
+  .login-register-tip,
+  .login-error,
+  .login-notice {
+    padding: 6px 10px;
+    line-height: 1.45;
+  }
+
+  .login-submit {
+    height: 38px;
+  }
+
+  .login-foot {
+    padding-top: 8px;
+  }
+}
+
+@media (max-height: 640px) and (max-width: 820px) {
+  .login-card {
+    padding-inline: 22px;
   }
 }
 </style>

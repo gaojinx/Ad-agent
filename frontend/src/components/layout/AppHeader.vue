@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
-import { ArrowDown, Bell, Delete, List, Lock, Menu, Monitor, Moon, Reading, Search, SwitchButton, Sunny, User, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Bell, Delete, Document, List, Lock, Menu, Monitor, Moon, Reading, Search, SwitchButton, Sunny, User, WarningFilled } from '@element-plus/icons-vue'
 
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
@@ -13,6 +13,7 @@ import type { UsageSummary } from '@/api/types'
 import RoleAvatar from '@/components/common/RoleAvatar.vue'
 import BrandMark from '@/components/common/BrandMark.vue'
 import TaskCenterDrawer from '@/components/layout/TaskCenterDrawer.vue'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useHealthStore } from '@/stores/health'
@@ -186,6 +187,36 @@ const NOTICE_FILTER_OPTIONS: Array<{ value: NoticeFilter; label: string }> = [
   { value: 'issue', label: '异常/失败' },
 ]
 const noticeFilter = ref<NoticeFilter>('all')
+const noticeFiltersEl = ref<HTMLElement | null>(null)
+const {
+  indicator: noticeIndicator,
+  pulse: noticePulse,
+  measure: measureNoticeIndicator,
+  pulseIndicator: pulseNoticeIndicator,
+  observe: observeNoticeFilters,
+} = useCapsuleIndicator(noticeFiltersEl, '.notice-filter-btn.active')
+
+function setNoticeFilter(value: NoticeFilter): void {
+  if (noticeFilter.value === value) return
+  noticeFilter.value = value
+  nextTick(() => {
+    measureNoticeIndicator()
+    pulseNoticeIndicator()
+  })
+}
+
+watch(noticeFilter, () => {
+  nextTick(() => measureNoticeIndicator())
+})
+
+watch(noticeOpen, (open) => {
+  if (!open) return
+  nextTick(() => {
+    measureNoticeIndicator()
+    observeNoticeFilters()
+    document.fonts?.ready.then(() => measureNoticeIndicator()).catch(() => {})
+  })
+})
 const noticeCounts = computed(() => {
   const all = chatStore.notices.length
   const unread = chatStore.unreadNotices
@@ -310,7 +341,7 @@ async function handleAccountCommand(command: string): Promise<void> {
     </span>
     <div class="header-status" data-tour="header-status">
       <!-- 全局搜索入口（Ctrl / ⌘ + K） -->
-      <el-tooltip content="全局搜索（Ctrl / ⌘ + K）" placement="bottom">
+      <el-tooltip content="全局搜索（Ctrl / ⌘ + K）" placement="bottom" :enterable="false" :show-after="0" :hide-after="0">
         <button
           type="button"
           class="header-search-btn"
@@ -323,7 +354,7 @@ async function handleAccountCommand(command: string): Promise<void> {
         </button>
       </el-tooltip>
       <!-- 系统使用手册入口 -->
-      <el-tooltip content="系统使用手册（图文）" placement="bottom">
+      <el-tooltip content="系统使用手册（图文）" placement="bottom" :enterable="false" :show-after="0" :hide-after="0">
         <button
           type="button"
           class="header-manual-btn"
@@ -334,7 +365,7 @@ async function handleAccountCommand(command: string): Promise<void> {
           <span>使用手册</span>
         </button>
       </el-tooltip>
-      <el-tooltip content="任务中心：查看运行状态、失败原因与最近报告" placement="bottom">
+      <el-tooltip content="任务中心：查看运行状态、失败原因与最近报告" placement="bottom" :enterable="false" :show-after="0" :hide-after="0">
         <button
           type="button"
           class="header-task-btn"
@@ -416,7 +447,17 @@ async function handleAccountCommand(command: string): Promise<void> {
               </el-link>
             </div>
           </header>
-          <div class="notice-filters" role="tablist" aria-label="通知筛选">
+          <div ref="noticeFiltersEl" class="notice-filters" role="tablist" aria-label="通知筛选">
+            <span
+              class="notice-filter-indicator"
+              :class="{ ready: noticeIndicator.ready, moving: noticePulse }"
+              aria-hidden="true"
+              :style="{
+                width: `${noticeIndicator.width}px`,
+                height: `${noticeIndicator.height}px`,
+                transform: `translate(${noticeIndicator.left}px, ${noticeIndicator.top}px)`,
+              }"
+            ></span>
             <button
               v-for="option in NOTICE_FILTER_OPTIONS"
               :key="option.value"
@@ -425,9 +466,9 @@ async function handleAccountCommand(command: string): Promise<void> {
               :class="{ active: noticeFilter === option.value }"
               role="tab"
               :aria-selected="noticeFilter === option.value"
-              @click="noticeFilter = option.value"
+              @click="setNoticeFilter(option.value)"
             >
-              {{ option.label }}
+              <span class="notice-filter-label">{{ option.label }}</span>
               <span v-if="noticeCounts[option.value]" class="notice-filter-count">
                 {{ noticeCounts[option.value] }}
               </span>
@@ -444,6 +485,7 @@ async function handleAccountCommand(command: string): Promise<void> {
             >
               <el-icon :size="14" class="notice-icon" :class="item.type">
                 <WarningFilled v-if="item.type === 'error'" />
+                <Document v-else-if="item.type === 'digest'" />
                 <Bell v-else />
               </el-icon>
               <div class="notice-body">
@@ -468,20 +510,20 @@ async function handleAccountCommand(command: string): Promise<void> {
               v-if="noticeFilter !== 'all' && chatStore.notices.length"
               type="primary"
               underline="never"
-              @click="noticeFilter = 'all'"
+              @click="setNoticeFilter('all')"
             >
               查看全部通知
             </el-link>
           </div>
         </div>
       </el-popover>
-      <el-tooltip v-if="usage" placement="bottom">
+      <el-tooltip v-if="usage" placement="bottom" :enterable="false" :show-after="0" :hide-after="0">
         <template #content>
           <div style="white-space: pre-line">{{ usageTooltip }}</div>
         </template>
         <span class="usage-capsule" :aria-label="`${usageScopeLabel}LLM 用量（近 7 天）`">⚡ {{ fmtTokens(usage.today_tokens) }}</span>
       </el-tooltip>
-      <el-tooltip :content="statusTooltip" placement="bottom">
+      <el-tooltip :content="statusTooltip" placement="bottom" :enterable="false" :show-after="0" :hide-after="0">
         <span class="health">
           <i class="health-dot" :class="status" />
           {{ statusText }}

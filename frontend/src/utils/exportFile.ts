@@ -2,7 +2,7 @@ import { http } from '@/api/http'
 import type { ColumnMeta } from '@/api/types'
 import { displayLabel } from '@/constants/fieldLabels'
 
-export type ExportFormat = 'xlsx' | 'csv' | 'docx' | 'pdf'
+export type ExportFormat = 'xlsx' | 'csv' | 'json' | 'docx' | 'pdf'
 
 export interface ExportColumn {
   key: string
@@ -28,6 +28,7 @@ export interface ExportTableOptions {
 export const EXPORT_LABELS: Record<ExportFormat, string> = {
   xlsx: 'Excel 表格',
   csv: 'CSV',
+  json: 'JSON',
   docx: 'Word 文档',
   pdf: 'PDF',
 }

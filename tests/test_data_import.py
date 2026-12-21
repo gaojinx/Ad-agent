@@ -558,3 +558,114 @@ def test_purge_orphan_attachment_tables_swallows_query_error():
             raise RuntimeError("db down")
 
     assert di.purge_orphan_attachment_tables(engine=_BrokenEngine(), live_ids=set()) == []
+
+
+def test_preview_import_quality_self_check():
+    content = (
+        "日期,平台,消耗,线索数\n"
+        "2026-12-01,抖音,100,2\n"
+        "2026-12-01,抖音,100,2\n"
+        "2026-12-02,抖音,-5,三\n"
+        "bad-date,抖音,10,1\n"
+        "2099-01-01,抖音,20,1\n"
+    ).encode("utf-8")
+    result = di.preview_import_file("质量检查.csv", content)
+    quality = result["quality"]
+    assert quality["data_rows"] == 5
+    assert quality["date_start"] == "2026-12-01"
+    assert quality["date_end"] == "2099-01-01"
+    assert quality["invalid_date_rows"] == 1
+    assert quality["future_date_rows"] == 1
+    assert quality["duplicate_rows"] == 1
+    assert quality["missing_date_rows"] == 0
+    # 混入 2099 年使日期跨度超过一年，缺天数不做提示，避免出现上万个无意义的缺失天数
+    assert quality["missing_days"] == 0
+    assert any(item["field"] == "leads" and item["count"] == 1 for item in quality["invalid_numeric"])
+    assert any(item["field"] == "cost" and item["count"] == 1 for item in quality["negative_values"])
+    joined = "\n".join(result["warnings"])
+    assert "无法识别" in joined and "晚于今天" in joined and "完全相同" in joined
+    assert "非数值" in joined and "负数" in joined
+
+
+def test_preview_import_quality_clean_data():
+    content = "日期,平台,消耗,线索数\n2026-12-01,抖音,100,2\n2026-12-02,抖音,120,3\n".encode("utf-8")
+    result = di.preview_import_file("干净数据.csv", content)
+    quality = result["quality"]
+    assert quality["duplicate_rows"] == 0
+    assert quality["invalid_date_rows"] == 0
+    assert quality["invalid_numeric"] == [] and quality["negative_values"] == []
+    assert quality["date_start"] == "2026-12-01" and quality["date_end"] == "2026-12-02"
+    assert result["warnings"] == []
+
+
+def test_preview_import_quality_missing_days_window():
+    content = "日期,平台,消耗,线索数\n2026-12-01,抖音,100,2\n2026-12-03,抖音,120,3\n".encode("utf-8")
+    result = di.preview_import_file("缺日期.csv", content)
+    assert result["quality"]["missing_days"] == 1
+    assert result["quality"]["date_start"] == "2026-12-01"
+    assert result["quality"]["date_end"] == "2026-12-03"
+
+
+def test_preview_import_overlap_warning(monkeypatch):
+    monkeypatch.setattr(
+        di,
+        "_preview_overlap",
+        lambda platform, table_name, date_column, dates: {
+            "table_name": "imp_x",
+            "rows": 3,
+            "dates": [day.isoformat() for day in dates],
+        },
+    )
+    content = "日期,平台,消耗,线索数\n2026-12-01,抖音,100,2\n".encode("utf-8")
+    result = di.preview_import_file("覆盖数据.csv", content, platform="抖音", table_name="imp_x")
+    assert result["overlap"]["rows"] == 3
+    assert result["overlap"]["dates"] == ["2026-12-01"]
+    assert any("覆盖" in item and "3 行" in item for item in result["warnings"])
+
+
+def test_preview_overlap_counts_existing_rows(monkeypatch):
+    import datetime as dt
+
+    captured: dict = {}
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params):
+            captured["sql"] = str(sql)
+            captured["params"] = params
+
+            class _Result:
+                def scalar(self):
+                    return 5
+
+            return _Result()
+
+    class _Engine:
+        def connect(self):
+            return _Conn()
+
+    monkeypatch.setattr(di.db, "get_rw_engine", lambda: _Engine())
+    monkeypatch.setattr(di, "_resolve_merge_target", lambda conn, platform, table_name: "imp_douyin_daily")
+    monkeypatch.setattr(di, "_table_exists", lambda conn, table: True)
+    monkeypatch.setattr(
+        di,
+        "_table_columns",
+        lambda conn, table: {"date": "DATETIME", "platform": "VARCHAR(32)"},
+    )
+    overlap = di._preview_overlap("抖音", "", "date", [dt.date(2026, 12, 1), dt.date(2026, 12, 2)])
+    assert overlap == {
+        "table_name": "imp_douyin_daily",
+        "rows": 5,
+        "dates": ["2026-12-01", "2026-12-02"],
+    }
+    assert "DATE(`date`)" in captured["sql"]
+    assert captured["params"] == {"p": "抖音", "dates": ["2026-12-01", "2026-12-02"]}
+
+
+def test_preview_overlap_skips_without_platform():
+    assert di._preview_overlap("", "", "date", []) is None

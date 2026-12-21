@@ -231,17 +231,23 @@ def test_login_lockout_schedule(monkeypatch):
 # ---------- 任务脚本通道仅管理员可用 ----------
 
 
-def test_task_script_channel_is_admin_only():
+def test_task_script_channel_is_admin_only(monkeypatch):
+    # 管理员限制只在账号体系开启时生效；单机模式视为本机管理员，豁免脚本通道
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    get_settings.cache_clear()
     regular = auth.User(id="u_regular", username="friend", role="user", status="active", token_version=1)
-    app.dependency_overrides[__import__("app.main", fromlist=["current_user"]).current_user] = lambda: regular
+    # 用登录中间件解析出的普通用户身份：auth 开启时中间件要求有效令牌
+    monkeypatch.setattr(auth, "user_from_token", lambda token: regular if token else None)
+    headers = {"X-Auth-Token": "test-token"}
     try:
         with TestClient(app) as client:
-            script_resp = client.post("/tasks/t_any/script")
-            mode_resp = client.put("/tasks/t_any/mode", json={"mode": "script"})
+            script_resp = client.post("/tasks/t_any/script", headers=headers)
+            mode_resp = client.put("/tasks/t_any/mode", json={"mode": "script"}, headers=headers)
         assert script_resp.status_code == 403
         assert mode_resp.status_code == 403
     finally:
-        app.dependency_overrides.clear()
+        monkeypatch.delenv("AUTH_ENABLED", raising=False)
+        get_settings.cache_clear()
 
 
 # ---------- 全局并发上限 ----------
@@ -363,3 +369,38 @@ def test_script_runner_audit_hook_blocks_file_and_network():
     assert proc.returncode == 0, proc.stderr
     assert "OPEN_BLOCKED" in proc.stdout, proc.stdout + proc.stderr
     assert "CONNECT_BLOCKED" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_script_runner_audit_hook_allows_runtime_readonly_open_only():
+    """惰性 import 的运行时只读 open 放行；项目业务目录读写仍拦截。"""
+    root = Path(__file__).resolve().parents[1]
+    snippet = (
+        f"import sys, os; sys.path.insert(0, r'{root}')\n"
+        "from app.core import task_script_runner as r\n"
+        "r._RUNTIME_READ_PREFIXES = r._runtime_read_prefixes()\n"
+        "r._install_audit_hook()\n"
+        "try:\n"
+        "    with open(os.__file__, 'rb') as f:\n"
+        "        f.read(1)\n"
+        "    print('RUNTIME_READ_OK')\n"
+        "except PermissionError:\n"
+        "    print('RUNTIME_READ_BLOCKED')\n"
+        f"try:\n"
+        f"    open(r'{root / 'config' / 'runtime_settings.json'}', 'rb')\n"
+        "    print('PROJECT_READ_ALLOWED')\n"
+        "except PermissionError:\n"
+        "    print('PROJECT_READ_BLOCKED')\n"
+    )
+    env = dict(os.environ)
+    env["AD_AGENT_SCRIPT_CHILD"] = "1"
+    env["MYSQL_PORT"] = "3306"
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-I", "-c", snippet],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "RUNTIME_READ_OK" in proc.stdout, proc.stdout + proc.stderr
+    assert "PROJECT_READ_BLOCKED" in proc.stdout, proc.stdout + proc.stderr

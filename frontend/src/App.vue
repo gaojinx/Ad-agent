@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import AppLayout from '@/layouts/AppLayout.vue'
 import { routeLoading } from '@/router/progress'
@@ -9,6 +9,7 @@ import { useHealthStore } from '@/stores/health'
 import { useSkillsStore } from '@/stores/skills'
 
 const route = useRoute()
+const router = useRouter()
 const authStore = useAuthStore()
 const healthStore = useHealthStore()
 const skillsStore = useSkillsStore()
@@ -18,6 +19,15 @@ const skillsStore = useSkillsStore()
 const blank = computed(() => Boolean(route.meta.blank) || route.matched.length === 0)
 const showLayout = computed(
   () => !blank.value && (!authStore.authEnabled || authStore.loggedIn),
+)
+
+// 会话过期（任意接口 401）：跳登录页并带上当前地址，避免停留在白屏。
+watch(
+  () => authStore.loggedIn,
+  (loggedIn) => {
+    if (!authStore.authEnabled || loggedIn || blank.value) return
+    void router.replace({ path: '/login', query: { redirect: route.fullPath } })
+  },
 )
 
 // 标签页标题固定为产品名，不随路由或任务状态变化

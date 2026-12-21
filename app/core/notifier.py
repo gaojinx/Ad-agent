@@ -30,7 +30,13 @@ TIMEOUT_SEC = 8
 # query 里属于密钥的参数名（回显时掩码）
 _SECRET_PARAMS = {"key", "access_token", "token", "sign", "secret", "webhook"}
 
-_KIND_LABEL = {"anomaly": "指标异常", "error": "执行失败", "skill": "技能学习", "test": "测试推送"}
+_KIND_LABEL = {
+    "anomaly": "指标异常",
+    "error": "执行失败",
+    "skill": "技能学习",
+    "digest": "投放简报",
+    "test": "测试推送",
+}
 
 # 同一进程内已推送过的通知 id，避免 ON DUPLICATE KEY 重写导致重复外发
 _sent: set[str] = set()

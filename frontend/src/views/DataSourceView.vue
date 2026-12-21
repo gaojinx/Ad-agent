@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
-import { CircleCheck, Connection, Delete, EditPen, Plus, Refresh, Upload, View, WarningFilled } from '@element-plus/icons-vue'
+import { CircleCheck, Connection, Delete, EditPen, Plus, Refresh, RefreshLeft, Upload, View, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
@@ -9,20 +9,28 @@ import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import {
   checkDataQuality,
   cleanupAttachmentTables,
+  createMetricAlert,
   createTask,
   deleteImportedTable,
+  deleteMetricAlert,
   generateDemoData,
   getDataQuality,
+  getImportHistory,
   getImportedTables,
   getMcpServers,
+  getMetricAlerts,
   getSettings,
   getTasks,
   importData,
+  previewImportFile,
   previewImportedTable,
+  runMetricAlerts,
   setTaskMode,
   testDbConnection,
   testMcpServer,
+  undoImportBatch,
   updateMcpServers,
+  updateMetricAlert,
   updateSettings,
   updateTask,
 } from '@/api'
@@ -32,11 +40,17 @@ import type {
   DataQualityResponse,
   DbTestResult,
   DemoDataResult,
+  ImportBatchItem,
+  ImportFilePreview,
   ImportPreview,
+  ImportPreviewQuality,
   ImportResult,
   ImportedTableItem,
   McpServerProfile,
   McpTestResult,
+  MetricAlertPayload,
+  MetricAlertRule,
+  MetricAlertsOverview,
   ScheduledTask,
   SettingsResponse,
   SettingsUpdate,
@@ -310,6 +324,7 @@ onMounted(() => {
   void loadImported()
   void loadDemoTask()
   void loadDataHealth()
+  void loadMetricAlerts()
 })
 
 /* ---------- 模拟数据（生成 + 每日定时） ---------- */
@@ -429,18 +444,16 @@ function guessPlatformFromFileName(name: string): string {
 }
 
 /** 平台没填时按文件名猜一次，猜不到就让用户在按钮里手选 */
-function onBeforeImport(file: File): boolean {
-  if (importPlatform.value.trim()) return true
-  const guessed = guessPlatformFromFileName(file.name)
+function fillPlatformFromFileName(fileName: string, silent = false): void {
+  if (importPlatform.value.trim()) return
+  const guessed = guessPlatformFromFileName(fileName)
   if (guessed) {
     importPlatform.value = guessed
     importResult.value = null
-    ElMessage.info(`已按文件名识别平台：${guessed}`)
+    if (!silent) ElMessage.info(`已按文件名识别平台：${guessed}`)
   }
-  return true
 }
 
-const importing = ref(false)
 const importDisplayName = ref('')
 const importPlatform = ref('')
 const importTarget = ref('')
@@ -490,36 +503,319 @@ function prepareImport(item: ImportedTableItem): void {
   ElMessage.info(`已选择「${item.display_name || item.table_name}」，请选择要合并的文件`)
 }
 
-/** el-upload 自定义上传：平台 + 文件 -> 按日期合并到平台表；同一天覆盖，新日期追加 */
-async function runImport(options: { file: File }): Promise<void> {
-  const platform = effectiveImportPlatform.value
-  if (!platform) {
+/* ---------- 导入确认向导：多文件队列 / 多 Sheet / 表头行 / 列映射 / 合计行 ---------- */
+
+interface ImportMappingRow {
+  original: string
+  name: string
+  hit: string
+}
+
+interface ImportQueueItem {
+  uid: string
+  file: File
+  preview: ImportFilePreview | null
+  previewLoading: boolean
+  previewError: string
+  sheet: string
+  headerRow: number
+  mapping: ImportMappingRow[]
+  skipTotals: boolean
+  status: 'pending' | 'importing' | 'done' | 'error'
+  result: ImportResult | null
+  error: string
+}
+
+/** 目标字段候选（对应的语义列名与后端列转写词典一致） */
+const FIELD_OPTIONS: { value: string; label: string }[] = [
+  { value: 'stat_date', label: '日期' },
+  { value: 'plan_name', label: '计划名称' },
+  { value: 'plan_id', label: '计划 ID' },
+  { value: 'creative_name', label: '创意名称' },
+  { value: 'channel', label: '渠道' },
+  { value: 'platform', label: '平台' },
+  { value: 'account_id', label: '账号 ID' },
+  { value: 'account_name', label: '账号名称' },
+  { value: 'customer_id', label: '客户 ID' },
+  { value: 'customer_name', label: '客户名称' },
+  { value: 'cost', label: '消耗' },
+  { value: 'impression', label: '曝光量' },
+  { value: 'click', label: '点击量' },
+  { value: 'ctr', label: '点击率' },
+  { value: 'conversion', label: '转化数' },
+  { value: 'cvr', label: '转化率' },
+  { value: 'leads', label: '线索数' },
+  { value: 'revenue', label: '成交金额' },
+  { value: 'roi', label: '投产比' },
+  { value: 'cpl', label: '线索成本' },
+  { value: 'cpm', label: '千次曝光成本' },
+]
+const FIELD_NAME_RE = /^[a-z][a-z0-9_]*$/
+const HIT_LABELS: Record<string, string> = {
+  dict: '词典匹配',
+  existing: '沿用已登记',
+  identifier: '原列名',
+  fallback: '未识别',
+  custom: '手动指定',
+}
+
+const importQueue = ref<ImportQueueItem[]>([])
+const wizardVisible = ref(false)
+const wizardIndex = ref(0)
+let importUidSeed = 0
+
+const currentImportItem = computed<ImportQueueItem | null>(
+  () => importQueue.value[wizardIndex.value] ?? null,
+)
+const importing = computed(() => importQueue.value.some((item) => item.status === 'importing'))
+const nextPendingIndex = computed(() =>
+  importQueue.value.findIndex(
+    (item, index) => index > wizardIndex.value && item.status === 'pending',
+  ),
+)
+const queueDoneCount = computed(
+  () => importQueue.value.filter((item) => item.status === 'done').length,
+)
+
+function hitLabel(hit: string): string {
+  return HIT_LABELS[hit] ?? hit
+}
+
+function hitTagType(hit: string): 'success' | 'info' | 'warning' | 'danger' | 'primary' {
+  if (hit === 'dict' || hit === 'existing') return 'success'
+  if (hit === 'fallback') return 'warning'
+  if (hit === 'custom') return 'primary'
+  return 'info'
+}
+
+function qualityChips(quality: ImportPreviewQuality | undefined): { text: string; warn: boolean }[] {
+  if (!quality) return []
+  const chips: { text: string; warn: boolean }[] = []
+  if (quality.date_start || quality.date_end) {
+    chips.push({ text: `日期 ${quality.date_start || '—'} ~ ${quality.date_end || '—'}`, warn: false })
+  }
+  if (quality.missing_days > 0) {
+    chips.push({ text: `区间内缺 ${quality.missing_days} 天数据`, warn: false })
+  }
+  if (quality.missing_date_rows > 0) {
+    chips.push({ text: `空日期 ${quality.missing_date_rows} 行`, warn: true })
+  }
+  if (quality.invalid_date_rows > 0) {
+    chips.push({ text: `非法日期 ${quality.invalid_date_rows} 行`, warn: true })
+  }
+  if (quality.future_date_rows > 0) {
+    chips.push({ text: `未来日期 ${quality.future_date_rows} 行`, warn: true })
+  }
+  if (quality.duplicate_rows > 0) {
+    chips.push({ text: `完全重复 ${quality.duplicate_rows} 行`, warn: true })
+  }
+  for (const item of quality.invalid_numeric) {
+    chips.push({ text: `${item.label}含非数值 ${item.count} 个`, warn: true })
+  }
+  for (const item of quality.negative_values) {
+    chips.push({ text: `${item.label}含负数 ${item.count} 个`, warn: true })
+  }
+  return chips
+}
+
+function headerRowLabel(item: ImportQueueItem, index: number): string {
+  const row = item.preview?.raw_rows?.[index] ?? []
+  const cells = row
+    .map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()))
+    .filter(Boolean)
+  const joined = cells.slice(0, 5).join(' | ')
+  const text = joined.length > 40 ? `${joined.slice(0, 40)}…` : joined
+  return `第 ${index + 1} 行${text ? `：${text}` : '（空行）'}`
+}
+
+const headerRowOptions = computed(() => {
+  const item = currentImportItem.value
+  if (!item?.preview) return []
+  return item.preview.raw_rows.map((_row, index) => ({
+    value: index,
+    label: headerRowLabel(item, index),
+  }))
+})
+
+function mappingErrors(item: ImportQueueItem): string[] {
+  const errors: string[] = []
+  const counts = new Map<string, number>()
+  for (const row of item.mapping) {
+    const name = row.name.trim()
+    if (!name) {
+      errors.push(`「${row.original}」还没有填写目标字段`)
+      continue
+    }
+    if (!FIELD_NAME_RE.test(name)) {
+      errors.push(`字段名「${name}」不合法：需小写字母开头，只含小写字母、数字与下划线`)
+      continue
+    }
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  for (const [name, count] of counts) {
+    if (count > 1) errors.push(`字段名「${name}」重复出现 ${count} 次，每个字段名只能对应一列`)
+  }
+  return errors
+}
+
+const currentMappingErrors = computed(() =>
+  currentImportItem.value ? mappingErrors(currentImportItem.value) : [],
+)
+
+const wizardPrimaryLabel = computed(() => {
+  const item = currentImportItem.value
+  if (!item) return '确认导入'
+  if (item.status === 'importing') return '导入中…'
+  if (item.status === 'done') return nextPendingIndex.value >= 0 ? '下一个文件' : '完成'
+  if (item.status === 'error') return '重试导入'
+  return '确认导入'
+})
+
+const wizardPrimaryDisabled = computed(() => {
+  const item = currentImportItem.value
+  if (!item) return true
+  if (item.status === 'importing') return true
+  if (item.status === 'done') return false
+  if (item.status === 'error' && !item.preview) return true
+  return !item.preview || item.previewLoading || currentMappingErrors.value.length > 0
+})
+
+function rememberImportedTable(result: ImportResult): void {
+  // 导入后下一条对话自动带入这张表，避免“数据源导入的”仍被旧表/核心表抢走
+  try {
+    sessionStorage.setItem(
+      'ad-agent:pending-imported-table',
+      JSON.stringify({
+        table_name: result.table_name,
+        display_name: result.display_name,
+        row_count: result.row_count,
+      }),
+    )
+  } catch {
+    /* localStorage 不可用时忽略，不阻塞导入 */
+  }
+}
+
+/** 拉取预览：mode=auto 时由后端自动猜表头行；explicit 使用用户当前选中的表头行 */
+async function loadImportPreview(
+  item: ImportQueueItem,
+  mode: 'auto' | 'explicit' = 'explicit',
+): Promise<void> {
+  item.previewLoading = true
+  item.previewError = ''
+  try {
+    const preview = await previewImportFile(item.file, {
+      sheetName: item.sheet || undefined,
+      headerRow: mode === 'explicit' ? item.headerRow : undefined,
+      platform: effectiveImportPlatform.value,
+      tableName: importTarget.value || undefined,
+    })
+    item.preview = preview
+    item.sheet = preview.sheet
+    item.headerRow = preview.header_row
+    item.mapping = preview.mapping.map((entry) => ({
+      original: entry.original,
+      name: entry.name,
+      hit: entry.hit,
+    }))
+  } catch (error) {
+    item.preview = null
+    item.previewError = error instanceof Error ? error.message : '解析预览失败'
+  } finally {
+    item.previewLoading = false
+  }
+}
+
+/** el-upload 自定义上传：不再直接入库，而是先把文件放进确认队列并打开预览向导 */
+async function enqueueImportFile(options: { file: File }): Promise<void> {
+  fillPlatformFromFileName(options.file.name, true)
+  if (!effectiveImportPlatform.value.trim()) {
     ElMessage.warning('请先选择或输入平台，才能按平台合并到一张表')
     return
   }
-  importing.value = true
-  importResult.value = null
+  if (!wizardVisible.value) {
+    importQueue.value = []
+    wizardIndex.value = 0
+  }
+  const item: ImportQueueItem = {
+    uid: `import-${++importUidSeed}`,
+    file: options.file,
+    preview: null,
+    previewLoading: true,
+    previewError: '',
+    sheet: '',
+    headerRow: 0,
+    mapping: [],
+    skipTotals: true,
+    status: 'pending',
+    result: null,
+    error: '',
+  }
+  importQueue.value.push(item)
+  wizardVisible.value = true
+  void loadImportPreview(item, 'auto')
+}
+
+/** 切换工作表：表头行交给后端重新猜一次 */
+function onWizardSheetChange(): void {
+  const item = currentImportItem.value
+  if (item) void loadImportPreview(item, 'auto')
+}
+
+function onWizardHeaderRowChange(): void {
+  const item = currentImportItem.value
+  if (item) void loadImportPreview(item, 'explicit')
+}
+
+function selectWizardFile(index: number): void {
+  if (index === wizardIndex.value) return
+  const target = importQueue.value[index]
+  if (target && target.status === 'importing') return
+  wizardIndex.value = index
+}
+
+function buildColumnMap(item: ImportQueueItem): Record<string, string> {
+  const map: Record<string, string> = {}
+  for (const row of item.mapping) {
+    const name = row.name.trim()
+    if (name) map[row.original] = name
+  }
+  return map
+}
+
+function advanceWizard(): void {
+  if (nextPendingIndex.value >= 0) {
+    wizardIndex.value = nextPendingIndex.value
+    return
+  }
+  wizardVisible.value = false
+}
+
+async function confirmWizardImport(): Promise<void> {
+  const item = currentImportItem.value
+  if (!item || item.status === 'importing' || !item.preview) return
+  const errors = mappingErrors(item)
+  if (errors.length) {
+    ElMessage.warning(errors[0])
+    return
+  }
+  item.status = 'importing'
+  item.error = ''
   try {
-    const result = await importData(options.file, {
-      platform,
+    const result = await importData(item.file, {
+      platform: effectiveImportPlatform.value,
       tableName: importTarget.value || undefined,
       displayName: importDisplayName.value,
       merge: true,
+      sheetName: item.preview.kind === 'excel' ? item.sheet : undefined,
+      headerRow: item.headerRow,
+      columnMap: buildColumnMap(item),
+      skipTotalRows: item.skipTotals,
     })
+    item.result = result
+    item.status = 'done'
     importResult.value = result
-    // 导入后下一条对话自动带入这张表，避免“数据源导入的”仍被旧表/核心表抢走
-    try {
-      sessionStorage.setItem(
-        'ad-agent:pending-imported-table',
-        JSON.stringify({
-          table_name: result.table_name,
-          display_name: result.display_name,
-          row_count: result.row_count,
-        }),
-      )
-    } catch {
-      /* localStorage 不可用时忽略，不阻塞导入 */
-    }
+    rememberImportedTable(result)
     const merged = result.fact && !result.fact.skipped ? result.fact.rows : 0
     const mergedTip = merged > 0 ? `，已并入分析主表 ${merged} 行` : ''
     ElMessage.success(
@@ -530,12 +826,256 @@ async function runImport(options: { file: File }): Promise<void> {
     importDisplayName.value = ''
     await loadImported()
     void loadDataHealth()
+    if (nextPendingIndex.value < 0) {
+      // 全部处理完：留在向导里展示结果，点「完成」关闭
+    }
+  } catch (error) {
+    item.status = 'error'
+    if (!(await handleAuthError(error))) {
+      item.error = error instanceof Error ? error.message : '导入失败，请检查文件格式'
+    }
+  }
+}
+
+function onWizardPrimary(): void {
+  const item = currentImportItem.value
+  if (!item) return
+  if (item.status === 'done') {
+    advanceWizard()
+    return
+  }
+  void confirmWizardImport()
+}
+
+function skipWizardFile(): void {
+  const item = currentImportItem.value
+  if (!item || item.status === 'importing') return
+  advanceWizard()
+}
+
+function onWizardBeforeClose(done: () => void): void {
+  if (importing.value) return
+  done()
+}
+
+function onWizardClosed(): void {
+  importQueue.value = []
+  wizardIndex.value = 0
+}
+
+/* ---------- 指标异常巡检（业务指标主动提醒） ---------- */
+
+const metricAlerts = ref<MetricAlertsOverview | null>(null)
+const metricAlertsLoading = ref(false)
+const metricAlertsRunning = ref(false)
+const metricRuleDialogVisible = ref(false)
+const metricRuleSaving = ref(false)
+const metricRuleEditingId = ref('')
+const metricRuleDraft = reactive({
+  name: '',
+  metric: 'cpl',
+  op: 'gt',
+  threshold: 120,
+  scope_type: 'all',
+  scope_value: '',
+  consecutive_days: 1,
+  enabled: true,
+})
+
+/** 选指标时给出更符合直觉的默认比较方向：成本类看「高于」、效率类看「低于」 */
+const METRIC_ALERT_DEFAULT_OPS: Record<string, string> = {
+  cpl: 'gt',
+  cpm: 'gt',
+  ctr: 'lt',
+  cvr: 'lt',
+  roi: 'lt',
+  cost: 'gt',
+  leads: 'lt',
+  conversion: 'lt',
+  revenue: 'lt',
+}
+
+const metricAlertBadgeText = computed(() => {
+  if (!metricAlerts.value) return ''
+  const last = metricAlerts.value.last_result
+  if (!last) return '尚未巡检'
+  if (last.error) return '巡检异常'
+  return last.breaches.length ? `${last.breaches.length} 项超标` : '指标正常'
+})
+
+const metricAlertBadgeTone = computed(() => {
+  const last = metricAlerts.value?.last_result
+  if (!last) return ''
+  if (last.error) return 'warn'
+  return last.breaches.length ? 'warn' : 'ok'
+})
+
+async function loadMetricAlerts(): Promise<void> {
+  metricAlertsLoading.value = true
+  try {
+    metricAlerts.value = await getMetricAlerts()
   } catch (error) {
     if (!(await handleAuthError(error))) {
-      ElMessage.error(error instanceof Error ? error.message : '导入失败，请检查文件格式')
+      ElMessage.error(error instanceof Error ? error.message : '指标巡检规则加载失败')
     }
   } finally {
-    importing.value = false
+    metricAlertsLoading.value = false
+  }
+}
+
+function openMetricRuleDialog(rule?: MetricAlertRule): void {
+  if (rule) {
+    metricRuleEditingId.value = rule.id
+    metricRuleDraft.name = rule.name
+    metricRuleDraft.metric = rule.metric
+    metricRuleDraft.op = rule.op
+    metricRuleDraft.threshold = rule.threshold
+    metricRuleDraft.scope_type = rule.scope_type
+    metricRuleDraft.scope_value = rule.scope_value
+    metricRuleDraft.consecutive_days = rule.consecutive_days
+    metricRuleDraft.enabled = rule.enabled
+  } else {
+    metricRuleEditingId.value = ''
+    metricRuleDraft.name = ''
+    metricRuleDraft.metric = 'cpl'
+    metricRuleDraft.op = 'gt'
+    metricRuleDraft.threshold = 120
+    metricRuleDraft.scope_type = 'all'
+    metricRuleDraft.scope_value = ''
+    metricRuleDraft.consecutive_days = 1
+    metricRuleDraft.enabled = true
+  }
+  metricRuleDialogVisible.value = true
+}
+
+function onMetricRuleMetricChange(value: string): void {
+  metricRuleDraft.op = METRIC_ALERT_DEFAULT_OPS[value] || 'gt'
+}
+
+function onMetricRuleScopeChange(): void {
+  metricRuleDraft.scope_value = ''
+}
+
+function metricRulePayload(): MetricAlertPayload {
+  return {
+    name: metricRuleDraft.name.trim() || undefined,
+    metric: metricRuleDraft.metric,
+    op: metricRuleDraft.op,
+    threshold: Number(metricRuleDraft.threshold),
+    scope_type: metricRuleDraft.scope_type,
+    scope_value: metricRuleDraft.scope_type === 'all' ? '' : metricRuleDraft.scope_value.trim(),
+    consecutive_days: Number(metricRuleDraft.consecutive_days),
+    enabled: metricRuleDraft.enabled,
+  }
+}
+
+async function saveMetricRule(): Promise<void> {
+  const payload = metricRulePayload()
+  if (!(payload.threshold > 0)) {
+    ElMessage.warning('阈值必须大于 0')
+    return
+  }
+  if (payload.scope_type !== 'all' && !payload.scope_value) {
+    ElMessage.warning(
+      payload.scope_type === 'channel' ? '请选择要监控的渠道' : '请填写要监控的计划名称',
+    )
+    return
+  }
+  metricRuleSaving.value = true
+  try {
+    if (metricRuleEditingId.value) {
+      await updateMetricAlert(metricRuleEditingId.value, payload)
+    } else {
+      await createMetricAlert(payload)
+    }
+    ElMessage.success(metricRuleEditingId.value ? '规则已更新' : '规则已添加')
+    metricRuleDialogVisible.value = false
+    await loadMetricAlerts()
+  } catch (error) {
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '规则保存失败')
+    }
+  } finally {
+    metricRuleSaving.value = false
+  }
+}
+
+function ruleAsPayload(rule: MetricAlertRule, enabled: boolean): MetricAlertPayload {
+  return {
+    name: rule.name,
+    metric: rule.metric,
+    op: rule.op,
+    threshold: rule.threshold,
+    scope_type: rule.scope_type,
+    scope_value: rule.scope_value,
+    consecutive_days: rule.consecutive_days,
+    enabled,
+  }
+}
+
+async function toggleMetricRule(rule: MetricAlertRule, enabled: boolean): Promise<void> {
+  try {
+    await updateMetricAlert(rule.id, ruleAsPayload(rule, enabled))
+    if (metricAlerts.value) {
+      metricAlerts.value = {
+        ...metricAlerts.value,
+        rules: metricAlerts.value.rules.map((item) =>
+          item.id === rule.id ? { ...item, enabled } : item,
+        ),
+      }
+    }
+    ElMessage.success(enabled ? '规则已启用' : '规则已停用')
+  } catch (error) {
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '操作失败')
+    }
+    await loadMetricAlerts()
+  }
+}
+
+async function removeMetricRule(rule: MetricAlertRule): Promise<void> {
+  try {
+    await ElMessageBox.confirm(`删除巡检规则「${rule.name}」？`, '删除规则', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await deleteMetricAlert(rule.id)
+    ElMessage.success('规则已删除')
+    await loadMetricAlerts()
+  } catch (error) {
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '删除失败')
+    }
+  }
+}
+
+async function runMetricAlertCheck(): Promise<void> {
+  if (metricAlertsRunning.value) return
+  metricAlertsRunning.value = true
+  try {
+    const result = await runMetricAlerts()
+    if (metricAlerts.value) {
+      metricAlerts.value = { ...metricAlerts.value, last_result: result }
+    }
+    if (result.error) {
+      ElMessage.error(`巡检失败：${result.error}`)
+    } else if (result.breaches.length) {
+      ElMessage.warning(`巡检完成：发现 ${result.breaches.length} 项指标超标`)
+    } else {
+      ElMessage.success('巡检完成：未发现指标超标')
+    }
+    await loadMetricAlerts()
+  } catch (error) {
+    if (!(await handleAuthError(error))) {
+      ElMessage.error(error instanceof Error ? error.message : '巡检失败')
+    }
+  } finally {
+    metricAlertsRunning.value = false
   }
 }
 
@@ -601,7 +1141,7 @@ async function removeImported(item: ImportedTableItem): Promise<void> {
     await ElMessageBox.confirm(
       item.is_attachment
         ? `删除附件临时表「${name}」（${item.row_count} 行）？原附件不受影响，删除后表内数据不可恢复。`
-        : `删除导入表「${name}」（${item.row_count} 行）？删除后不可恢复。`,
+        : `删除导入表「${name}」（${item.row_count} 行）？表内数据与已并入分析主表的本表数据会一并移除，删除后不可恢复。`,
       item.is_attachment ? '删除附件临时表' : '删除导入表',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )
@@ -616,6 +1156,72 @@ async function removeImported(item: ImportedTableItem): Promise<void> {
     void loadDataHealth()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '删除失败')
+  }
+}
+
+/* ---------- 导入记录与一键撤销 ---------- */
+
+const importHistoryVisible = ref(false)
+const importHistoryLoading = ref(false)
+const importHistory = ref<ImportBatchItem[]>([])
+const undoingBatchId = ref('')
+
+function batchTimeText(value: string): string {
+  return value ? value.slice(0, 16) : '—'
+}
+
+async function loadImportHistory(): Promise<void> {
+  importHistoryLoading.value = true
+  try {
+    importHistory.value = await getImportHistory(30)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '导入记录加载失败')
+  } finally {
+    importHistoryLoading.value = false
+  }
+}
+
+async function openImportHistory(): Promise<void> {
+  importHistoryVisible.value = true
+  await loadImportHistory()
+}
+
+async function undoImport(batch: ImportBatchItem): Promise<void> {
+  if (undoingBatchId.value) return
+  const tableName = batch.display_name || batch.table_name
+  const actionText =
+    batch.mode === 'merge_append'
+      ? batch.replaced_rows > 0
+        ? `将删除表「${tableName}」中 ${batch.dates.join('、') || '本次导入日期'} 的本次导入数据，并还原被替换的旧数据 ${batch.replaced_rows} 行，同时重建分析主表。`
+        : `将删除表「${tableName}」中 ${batch.dates.join('、') || '本次导入日期'} 的数据，并同步从分析主表移除。`
+      : `将删除表「${tableName}」（共 ${batch.total_rows || batch.imported_rows} 行），并同步从分析主表移除。`
+  try {
+    await ElMessageBox.confirm(`撤销这次导入？${actionText}撤销后不可恢复。`, '撤销导入', {
+      type: 'warning',
+      confirmButtonText: '撤销导入',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  undoingBatchId.value = batch.id
+  try {
+    const result = await undoImportBatch(batch.id)
+    ElMessage.success(
+      result.mode === 'merge_append'
+        ? result.restored_rows > 0
+          ? `已撤销：删除 ${result.removed_rows} 行，并还原被替换的旧数据 ${result.restored_rows} 行`
+          : `已撤销：删除 ${result.removed_rows} 行（${result.dates.join('、') || '本次日期'}）`
+        : `已撤销：已删除表 ${result.table_name}`,
+    )
+    if (importResult.value?.table_name === result.table_name) importResult.value = null
+    await Promise.all([loadImported(), loadImportHistory()])
+    void loadDataHealth()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '撤销失败')
+    await loadImportHistory()
+  } finally {
+    undoingBatchId.value = ''
   }
 }
 
@@ -1258,11 +1864,110 @@ async function runAllTests(): Promise<void> {
         </template>
       </section>
 
+      <section class="settings-card metric-alert-card">
+        <div class="settings-card-head">
+          <div class="data-health-title">
+            <h2>指标异常巡检</h2>
+            <span
+              v-if="metricAlertBadgeText"
+              class="data-health-badge"
+              :class="metricAlertBadgeTone"
+              role="status"
+            >
+              {{ metricAlertBadgeText }}
+            </span>
+          </div>
+          <div class="data-health-actions">
+            <span v-if="metricAlerts?.last_result?.checked_at" class="muted data-health-time">
+              最近巡检 {{ healthTimeText(metricAlerts.last_result.checked_at) }}
+            </span>
+            <el-button size="small" type="primary" plain :icon="Plus" @click="openMetricRuleDialog()">
+              添加规则
+            </el-button>
+            <el-button
+              size="small"
+              :loading="metricAlertsRunning"
+              :disabled="metricAlertsLoading && !metricAlerts"
+              @click="runMetricAlertCheck"
+            >
+              立即巡检
+            </el-button>
+          </div>
+        </div>
+        <p class="field-hint metric-alert-hint">
+          <span>
+            每天自动按规则扫描最新数据日：连续超标才提醒，结果写入站内通知并按 webhook 设置外发。例：线索成本 &gt; 120，连续 2 天。也可以直接在对话框说「加一条预警：线索成本连续 3 天超过 120」添加规则，或说「删除抖音 ROI 预警」删除对应规则。
+          </span>
+        </p>
+        <div v-if="metricAlertsLoading && !metricAlerts" class="data-health-skeleton">
+          <el-skeleton :rows="2" animated />
+        </div>
+        <template v-else-if="metricAlerts">
+          <div v-if="!metricAlerts.rules.length" class="data-health-ok">
+            <span>还没有巡检规则，点击右上角「添加规则」创建一条。</span>
+          </div>
+          <div v-else class="metric-rule-list">
+            <div v-for="rule in metricAlerts.rules" :key="rule.id" class="metric-rule-row">
+              <div class="metric-rule-main">
+                <div class="metric-rule-title">
+                  <strong>{{ rule.name }}</strong>
+                  <el-tag size="small" :type="rule.enabled ? 'success' : 'info'" effect="light">
+                    {{ rule.enabled ? '启用中' : '已停用' }}
+                  </el-tag>
+                </div>
+                <span class="muted">{{ rule.description }}</span>
+              </div>
+              <div class="metric-rule-actions">
+                <el-switch
+                  :model-value="rule.enabled"
+                  size="small"
+                  @change="(val: string | number | boolean) => toggleMetricRule(rule, Boolean(val))"
+                />
+                <el-button size="small" :icon="EditPen" @click="openMetricRuleDialog(rule)" />
+                <el-button size="small" type="danger" plain :icon="Delete" @click="removeMetricRule(rule)" />
+              </div>
+            </div>
+          </div>
+
+          <div v-if="metricAlerts.last_result" class="metric-alert-result">
+            <template v-if="metricAlerts.last_result.error">
+              <p class="metric-alert-error">{{ metricAlerts.last_result.error }}</p>
+            </template>
+            <template v-else-if="metricAlerts.last_result.breaches.length">
+              <div class="metric-alert-result-head">
+                <strong>
+                  最近巡检（数据日 {{ metricAlerts.last_result.data_date || '—' }}）发现
+                  {{ metricAlerts.last_result.breaches.length }} 项超标
+                </strong>
+                <span v-if="metricAlerts.last_result.notified" class="muted">
+                  本次新推送 {{ metricAlerts.last_result.notified }} 条通知
+                </span>
+              </div>
+              <ul class="metric-breach-list">
+                <li
+                  v-for="(breach, index) in metricAlerts.last_result.breaches"
+                  :key="`${breach.rule_id}-${breach.object_name}-${index}`"
+                >
+                  <el-icon color="var(--el-color-warning)"><WarningFilled /></el-icon>
+                  <span>{{ breach.message }}</span>
+                </li>
+              </ul>
+            </template>
+            <p v-else class="muted metric-alert-ok">
+              最近巡检（数据日 {{ metricAlerts.last_result.data_date || '—' }}）未发现超标。
+            </p>
+          </div>
+        </template>
+      </section>
+
       <section class="settings-card import-card">
         <div class="settings-card-head">
           <h2>导入真实数据</h2>
           <div class="import-head-actions">
             <span class="muted">同一平台每天导入一次，自动按日期合并到一张表</span>
+            <el-button size="small" plain @click="openImportHistory">
+              <el-icon><RefreshLeft /></el-icon>导入记录
+            </el-button>
             <el-button
               v-if="attachmentTableCount"
               size="small"
@@ -1325,9 +2030,9 @@ async function runAllTests(): Promise<void> {
           <el-upload
             :accept="IMPORT_ACCEPT"
             :show-file-list="false"
-            :http-request="runImport"
-            :before-upload="onBeforeImport"
+            :http-request="enqueueImportFile"
             :disabled="importing"
+            multiple
             class="import-uploader"
           >
             <el-button type="primary" plain :loading="importing">
@@ -1337,7 +2042,7 @@ async function runAllTests(): Promise<void> {
         </div>
         <div class="field-hint">
           <span>
-            按「平台 + 日期」合并：同一天重复导入会覆盖当天数据，新日期自动追加。
+            支持一次选多个 Excel/CSV 文件：先预览确认工作表、表头行与列映射，再导入；按「平台 + 日期」合并，同一天重复导入会覆盖当天数据。
           </span>
         </div>
         <div class="field-hint">
@@ -1393,6 +2098,8 @@ async function runAllTests(): Promise<void> {
                   content="由对话附件转出的临时表，原附件过期或删除后会自动清理"
                   placement="top"
                   :show-after="0"
+                  :enterable="false"
+                  :hide-after="0"
                 >
                   <el-tag size="small" type="warning" effect="plain" round>附件临时表</el-tag>
                 </el-tooltip>
@@ -1427,6 +2134,80 @@ async function runAllTests(): Promise<void> {
         </div>
       </section>
 
+      <el-dialog v-model="importHistoryVisible" title="导入记录" width="760px" append-to-body>
+        <div class="import-history-body">
+          <div class="import-history-head">
+            <span class="muted">
+              每个表只支持撤销最近一次成功导入；覆盖旧数据的追加导入会自动备份被替换旧行（上限 2 万行），撤销时一并还原；整表覆盖导入需重新导入原文件修正。
+            </span>
+            <el-button size="small" :icon="Refresh" :loading="importHistoryLoading" @click="loadImportHistory">
+              刷新
+            </el-button>
+          </div>
+          <div v-if="importHistoryLoading && !importHistory.length" class="import-history-loading">
+            <el-skeleton :rows="4" animated />
+          </div>
+          <el-empty v-else-if="!importHistory.length" :image-size="56" description="还没有导入记录" />
+          <div v-else class="import-history-list">
+            <div
+              v-for="batch in importHistory"
+              :key="batch.id"
+              class="import-history-row"
+              :class="{ 'is-undone': batch.undone }"
+            >
+              <div class="import-history-main">
+                <div class="import-history-title">
+                  <strong>
+                    {{ batch.filename || '导入文件' }}<template v-if="batch.sheet_name"> · {{ batch.sheet_name }}</template>
+                  </strong>
+                  <el-tag size="small" effect="plain">{{ batch.mode_label || batch.mode }}</el-tag>
+                  <el-tag v-if="batch.undone" size="small" type="info" effect="plain">已撤销</el-tag>
+                </div>
+                <span class="muted">
+                  {{ batch.display_name || batch.table_name }} · {{ batch.table_name }}
+                  <template v-if="batch.platform"> · {{ batch.platform }}</template>
+                  · 本次 {{ batch.imported_rows }} 行<template v-if="batch.replaced_rows">（替换旧数据 {{ batch.replaced_rows }} 行）</template>
+                  · 表内共 {{ batch.total_rows }} 行
+                </span>
+                <span class="muted">
+                  {{ batchTimeText(batch.created_at) }}<template v-if="batch.operator"> · {{ batch.operator }}</template>
+                  <template v-if="batch.dates.length"> · 日期 {{ batch.dates.join('、') }}</template>
+                </span>
+              </div>
+              <div class="import-history-actions">
+                <el-button
+                  v-if="!batch.undone && batch.can_undo"
+                  size="small"
+                  type="danger"
+                  plain
+                  :icon="RefreshLeft"
+                  :loading="undoingBatchId === batch.id"
+                  :disabled="Boolean(undoingBatchId) && undoingBatchId !== batch.id"
+                  @click="undoImport(batch)"
+                >
+                  撤销
+                </el-button>
+                <el-tooltip
+                  v-else-if="!batch.undone"
+                  :content="batch.undo_reason || '该批次不可撤销'"
+                  placement="top"
+                  :show-after="0"
+                  :enterable="false"
+                  :hide-after="0"
+                >
+                  <span class="import-history-locked">
+                    <el-button size="small" disabled>撤销</el-button>
+                  </span>
+                </el-tooltip>
+                <span v-else class="muted import-history-undone-at">
+                  {{ batchTimeText(batch.undone_at) }} 撤销
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-dialog>
+
       <el-dialog
         v-model="previewVisible"
         :title="previewData ? `预览 ${previewData.display_name || previewData.table_name}` : '预览'"
@@ -1456,6 +2237,367 @@ async function runAllTests(): Promise<void> {
             共 {{ previewData.row_count }} 行，预览前 {{ previewData.rows.length }} 行
           </p>
         </div>
+      </el-dialog>
+
+      <el-dialog
+        v-model="wizardVisible"
+        title="确认导入设置"
+        width="860px"
+        top="5vh"
+        :close-on-click-modal="false"
+        :before-close="onWizardBeforeClose"
+        @closed="onWizardClosed"
+        append-to-body
+      >
+        <div class="import-wizard">
+          <div v-if="importQueue.length > 1" class="wizard-files">
+            <button
+              v-for="(entry, index) in importQueue"
+              :key="entry.uid"
+              type="button"
+              class="wizard-file-chip"
+              :class="{
+                active: index === wizardIndex,
+                done: entry.status === 'done',
+                failed: entry.status === 'error',
+              }"
+              @click="selectWizardFile(index)"
+            >
+              <span class="wizard-file-name">{{ entry.file.name }}</span>
+              <span class="wizard-file-state">
+                {{
+                  entry.status === 'done'
+                    ? '已导入'
+                    : entry.status === 'error'
+                      ? '失败'
+                      : entry.status === 'importing'
+                        ? '导入中'
+                        : '待导入'
+                }}
+              </span>
+            </button>
+          </div>
+
+          <template v-if="currentImportItem">
+            <div v-if="currentImportItem.error" class="wizard-error" role="alert">
+              <span>{{ currentImportItem.error }}</span>
+            </div>
+            <div v-if="currentImportItem.previewLoading" class="wizard-loading">
+              <el-skeleton :rows="4" animated />
+            </div>
+            <div v-else-if="currentImportItem.previewError" class="wizard-error" role="alert">
+              <span>{{ currentImportItem.previewError }}</span>
+              <el-button
+                size="small"
+                text
+                type="primary"
+                @click="loadImportPreview(currentImportItem, 'auto')"
+              >
+                重试
+              </el-button>
+            </div>
+            <template v-else-if="currentImportItem.preview">
+              <div class="wizard-toolbar">
+                <div class="wizard-field wizard-field-file">
+                  <span class="wizard-label">文件</span>
+                  <span class="wizard-file-title" :title="currentImportItem.file.name">
+                    {{ currentImportItem.file.name }}
+                  </span>
+                </div>
+                <div v-if="currentImportItem.preview.sheets.length > 1" class="wizard-field">
+                  <span class="wizard-label">工作表</span>
+                  <el-select
+                    v-model="currentImportItem.sheet"
+                    size="small"
+                    class="wizard-sheet-select"
+                    @change="onWizardSheetChange"
+                  >
+                    <el-option
+                      v-for="sheet in currentImportItem.preview.sheets"
+                      :key="sheet.name"
+                      :label="sheet.name"
+                      :value="sheet.name"
+                    />
+                  </el-select>
+                </div>
+                <div class="wizard-field">
+                  <span class="wizard-label">表头行</span>
+                  <el-select
+                    v-model="currentImportItem.headerRow"
+                    size="small"
+                    class="wizard-header-select"
+                    @change="onWizardHeaderRowChange"
+                  >
+                    <el-option
+                      v-for="opt in headerRowOptions"
+                      :key="opt.value"
+                      :label="opt.label"
+                      :value="opt.value"
+                    />
+                  </el-select>
+                </div>
+              </div>
+
+              <div class="wizard-summary">
+                <span>数据行 <strong>{{ currentImportItem.preview.data_rows }}</strong> 行</span>
+                <span v-if="currentImportItem.preview.total_rows" class="wizard-total">
+                  检测到 {{ currentImportItem.preview.total_rows }} 行合计/汇总行
+                  <el-checkbox v-model="currentImportItem.skipTotals" size="small">
+                    导入时跳过
+                  </el-checkbox>
+                </span>
+                <span v-if="currentImportItem.preview.date_column">
+                  日期列：<code>{{ currentImportItem.preview.date_column }}</code>
+                </span>
+              </div>
+              <div v-if="currentImportItem.preview.quality" class="wizard-quality">
+                <span class="wizard-quality-title">数据质量自检</span>
+                <template v-if="qualityChips(currentImportItem.preview.quality).length">
+                  <span
+                    v-for="(chip, qIndex) in qualityChips(currentImportItem.preview.quality)"
+                    :key="qIndex"
+                    class="wizard-quality-chip"
+                    :class="{ 'is-warn': chip.warn }"
+                  >
+                    {{ chip.text }}
+                  </span>
+                </template>
+                <span v-else class="wizard-quality-chip is-ok">未发现重复行、异常日期或非数值</span>
+                <span
+                  v-if="currentImportItem.preview.overlap && currentImportItem.preview.overlap.rows > 0"
+                  class="wizard-quality-chip is-warn"
+                >
+                  将覆盖 {{ currentImportItem.preview.overlap.table_name }} 已有
+                  {{ currentImportItem.preview.overlap.rows }} 行旧数据（可在导入记录撤销）
+                </span>
+              </div>
+              <el-alert
+                v-for="(warning, wIndex) in currentImportItem.preview.warnings"
+                :key="wIndex"
+                :title="warning"
+                type="warning"
+                :closable="false"
+                show-icon
+                class="wizard-warn"
+              />
+
+              <div class="wizard-section-title">
+                列映射
+                <span class="muted">把原始列名对应到语义字段，未识别的列可直接下拉选择或输入</span>
+              </div>
+              <div class="wizard-map">
+                <div class="wizard-map-row wizard-map-head">
+                  <span>原始列名</span>
+                  <span>目标字段</span>
+                  <span>识别</span>
+                </div>
+                <div
+                  v-for="row in currentImportItem.mapping"
+                  :key="row.original"
+                  class="wizard-map-row"
+                >
+                  <span class="wizard-map-original" :title="row.original">{{ row.original }}</span>
+                  <el-select
+                    v-model="row.name"
+                    size="small"
+                    filterable
+                    allow-create
+                    default-first-option
+                    class="wizard-map-select"
+                    @change="row.hit = 'custom'"
+                  >
+                    <el-option
+                      v-for="opt in FIELD_OPTIONS"
+                      :key="opt.value"
+                      :label="`${opt.label}（${opt.value}）`"
+                      :value="opt.value"
+                    />
+                  </el-select>
+                  <el-tag size="small" :type="hitTagType(row.hit)" effect="plain">
+                    {{ hitLabel(row.hit) }}
+                  </el-tag>
+                </div>
+              </div>
+              <p v-if="currentMappingErrors.length" class="wizard-map-error" role="alert">
+                {{ currentMappingErrors[0] }}
+              </p>
+
+              <div class="wizard-section-title">
+                数据预览
+                <span class="muted">前 {{ currentImportItem.preview.sample_rows.length }} 行</span>
+              </div>
+              <div class="wizard-sample">
+                <table>
+                  <thead>
+                    <tr>
+                      <th v-for="(col, cIndex) in currentImportItem.preview.columns" :key="cIndex">
+                        {{ col }}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="(row, rIndex) in currentImportItem.preview.sample_rows"
+                      :key="rIndex"
+                    >
+                      <td v-for="(cell, cIndex) in row" :key="cIndex">
+                        {{ cell === null || cell === undefined ? '' : cell }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div
+                v-if="currentImportItem.status === 'done' && currentImportItem.result"
+                class="callout wizard-result"
+              >
+                <strong>
+                  已导入到 {{ currentImportItem.result.table_name }}：本次
+                  {{ currentImportItem.result.imported_rows }} 行<template
+                    v-if="currentImportItem.result.replaced_rows"
+                  >，替换旧数据 {{ currentImportItem.result.replaced_rows }} 行</template>
+                </strong>
+              </div>
+            </template>
+          </template>
+        </div>
+        <template #footer>
+          <div class="wizard-footer">
+            <span class="muted wizard-progress">
+              <template v-if="importQueue.length > 1">
+                已完成 {{ queueDoneCount }} / {{ importQueue.length }} 个文件
+              </template>
+            </span>
+            <div class="wizard-footer-actions">
+              <el-button :disabled="importing" @click="wizardVisible = false">关闭</el-button>
+              <el-button
+                v-if="currentImportItem && currentImportItem.status !== 'done' && nextPendingIndex >= 0"
+                :disabled="importing"
+                @click="skipWizardFile"
+              >
+                跳过此文件
+              </el-button>
+              <el-button
+                type="primary"
+                :loading="currentImportItem?.status === 'importing'"
+                :disabled="wizardPrimaryDisabled"
+                @click="onWizardPrimary"
+              >
+                {{ wizardPrimaryLabel }}
+              </el-button>
+            </div>
+          </div>
+        </template>
+      </el-dialog>
+
+      <el-dialog
+        v-model="metricRuleDialogVisible"
+        :title="metricRuleEditingId ? '编辑巡检规则' : '添加巡检规则'"
+        width="580px"
+        append-to-body
+      >
+        <el-form label-position="top" class="metric-rule-form">
+          <el-form-item label="规则名称（可选，留空自动生成）">
+            <el-input v-model="metricRuleDraft.name" maxlength="80" placeholder="如：线索成本连续超标" />
+          </el-form-item>
+          <div class="form-grid">
+            <el-form-item label="监控指标">
+              <el-select
+                v-model="metricRuleDraft.metric"
+                class="full-width"
+                @change="onMetricRuleMetricChange"
+              >
+                <el-option
+                  v-for="item in metricAlerts?.metrics || []"
+                  :key="item.value"
+                  :label="`${item.label}（${item.value}）`"
+                  :value="item.value"
+                />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="触发条件（阈值）">
+              <div class="metric-rule-condition">
+                <el-select v-model="metricRuleDraft.op" class="metric-rule-op">
+                  <el-option
+                    v-for="item in metricAlerts?.ops || []"
+                    :key="item.value"
+                    :label="item.label"
+                    :value="item.value"
+                  />
+                </el-select>
+                <el-input-number
+                  v-model="metricRuleDraft.threshold"
+                  :min="0"
+                  :step="1"
+                  :precision="4"
+                  controls-position="right"
+                  class="metric-rule-threshold"
+                />
+              </div>
+            </el-form-item>
+          </div>
+          <p class="field-hint">
+            <span>点击率 / 转化率请填小数（0.015 表示 1.5%）；阈值单位与指标一致（元 / % / 条）。</span>
+          </p>
+          <div class="form-grid">
+            <el-form-item label="连续超标天数">
+              <el-input-number
+                v-model="metricRuleDraft.consecutive_days"
+                :min="1"
+                :max="14"
+                controls-position="right"
+                class="full-width"
+              />
+            </el-form-item>
+            <el-form-item label="监控范围">
+              <el-select
+                v-model="metricRuleDraft.scope_type"
+                class="full-width"
+                @change="onMetricRuleScopeChange"
+              >
+                <el-option
+                  v-for="item in metricAlerts?.scopes || []"
+                  :key="item.value"
+                  :label="item.label"
+                  :value="item.value"
+                />
+              </el-select>
+            </el-form-item>
+          </div>
+          <el-form-item v-if="metricRuleDraft.scope_type === 'channel'" label="渠道">
+            <el-select
+              v-model="metricRuleDraft.scope_value"
+              class="full-width"
+              filterable
+              allow-create
+              default-first-option
+              placeholder="选择渠道"
+            >
+              <el-option
+                v-for="item in metricAlerts?.channels || []"
+                :key="item.value"
+                :label="`${item.label}（${item.value}）`"
+                :value="item.value"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item
+            v-else-if="metricRuleDraft.scope_type === 'plan'"
+            label="计划名称（需与 ad_plan.plan_name 完全一致）"
+          >
+            <el-input v-model="metricRuleDraft.scope_value" maxlength="128" placeholder="如：抖音-计划3" />
+          </el-form-item>
+          <el-form-item label="启用状态">
+            <el-switch v-model="metricRuleDraft.enabled" active-text="启用" />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="metricRuleDialogVisible = false">取消</el-button>
+          <el-button type="primary" :loading="metricRuleSaving" @click="saveMetricRule">
+            {{ metricRuleEditingId ? '保存' : '添加' }}
+          </el-button>
+        </template>
       </el-dialog>
 
       <section class="settings-card demo-card">

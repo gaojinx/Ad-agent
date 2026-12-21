@@ -2,6 +2,7 @@ from datetime import date, timedelta
 
 from app.core.time_range import (
     find_reversed_date_range,
+    resolve_compare_periods,
     resolve_date_range,
     resolve_date_range_detail,
     to_sql_filter,
@@ -160,3 +161,30 @@ def test_unmatched_expression_is_marked():
     assert matched is False
     assert (start, end) == (date(2026, 12, 3), date(2026, 12, 9))
     assert resolve_date_range_detail("最近7天消耗", date(2026, 12, 9))[2] is True
+
+
+def test_compare_periods_parse_this_week_and_last_week():
+    periods = resolve_compare_periods("本周和上周的消耗对比", date(2026, 12, 21))
+    assert periods == [
+        {"label": "本周", "start": date(2026, 12, 21), "end": date(2026, 12, 21)},
+        {"label": "上周", "start": date(2026, 12, 14), "end": date(2026, 12, 20)},
+    ]
+    # 顺序按问句原样保留
+    reversed_periods = resolve_compare_periods("上周和本周消耗对比", date(2026, 12, 21))
+    assert [item["label"] for item in reversed_periods] == ["上周", "本周"]
+
+
+def test_compare_periods_parse_recent_days_and_previous_days():
+    periods = resolve_compare_periods("最近7天和前7天消耗对比", date(2026, 12, 21))
+    assert periods == [
+        {"label": "最近7天", "start": date(2026, 12, 15), "end": date(2026, 12, 21)},
+        {"label": "前7天", "start": date(2026, 12, 8), "end": date(2026, 12, 14)},
+    ]
+
+
+def test_compare_periods_requires_compare_cue_and_two_periods():
+    assert resolve_compare_periods("本周消耗", date(2026, 12, 21)) == []
+    assert resolve_compare_periods("昨天和今天的消耗对比", date(2026, 12, 9)) == [
+        {"label": "昨天", "start": date(2026, 12, 8), "end": date(2026, 12, 8)},
+        {"label": "今天", "start": date(2026, 12, 9), "end": date(2026, 12, 9)},
+    ]

@@ -213,10 +213,37 @@ def test_config_answer_node_falls_back_without_llm(monkeypatch):
 
     assert result["general_answer"] is True
     assert result["reply_title"] == "项目配置指引"
-    assert "/settings/model" in result["report"]
-    assert "config/runtime_settings.json" in result["report"]
-    assert "步骤" in result["report"]
+    assert "设置 → AI 模型 → 添加模型" in result["report"]
+    assert "OpenAI 兼容" in result["report"]
+    assert "保存设置" in result["report"]
+    assert "http://127.0.0.1" not in result["report"]
     assert result["trace"][-1]["node"] == "config_answer"
+    assert result["trace"][-1]["source"] == "rule"
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["怎么配置新的api", "配置目前系统的 API", "LLM 的 API Key 在哪配置", "如何换成别的模型"],
+)
+def test_model_api_guide_is_deterministic_and_does_not_call_llm(question, monkeypatch):
+    class ExplodingLLM:
+        available = True
+        last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+        def chat(self, *args, **kwargs):
+            raise AssertionError("模型 API 配置指引不应调用 LLM")
+
+    monkeypatch.setattr(nodes, "llm_client", ExplodingLLM())
+    result = nodes.config_answer_node({"question": question, "trace": []})
+
+    assert "设置 → AI 模型 → 添加模型" in result["report"]
+    assert "保存设置" in result["report"]
+    assert result["trace"][-1]["source"] == "rule"
+
+
+@pytest.mark.parametrize("question", ["embedding 模型在哪配", "MCP 外部工具怎么配置", "数据源在哪"])
+def test_non_model_config_not_routed_to_model_api_guide(question):
+    assert not project_guide.is_model_api_guide_question(question)
 
 
 def test_route_sends_config_question_to_config_answer():
@@ -231,5 +258,5 @@ def test_run_agent_answers_config_question_with_addresses(monkeypatch):
 
     assert result["general_answer"] is True
     assert result["reply_title"] == "项目配置指引"
-    assert "/settings/model" in result["report"]
-    assert ".env" in result["report"]
+    assert "设置 → AI 模型 → 添加模型" in result["report"]
+    assert "保存设置" in result["report"]
