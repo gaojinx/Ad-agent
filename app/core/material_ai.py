@@ -452,6 +452,180 @@ def review_compliance(
     }
 
 
+# ---------------------------------------------------------------- AI 内容质量评估
+QUALITY_DIMENSIONS: tuple[tuple[str, str], ...] = (
+    ("hook", "开头钩子"),
+    ("selling", "卖点清晰"),
+    ("copy", "文案字幕"),
+    ("visual", "视觉呈现"),
+    ("rhythm", "内容节奏"),
+    ("cta", "转化引导"),
+)
+_QUALITY_GRADE_BANDS = ((85, "A"), (70, "B"), (55, "C"), (0, "D"))
+_QUALITY_GRADE_LABELS = {"A": "优秀", "B": "良好", "C": "一般", "D": "待改进"}
+
+
+def _quality_prompt(
+    *,
+    probe: dict[str, Any],
+    duration: float,
+    storyboard_text: str,
+    shots: dict[str, Any],
+    audio: dict[str, Any],
+    frames: list[tuple[int, float]],
+) -> str:
+    copy_block = storyboard_text.strip()[:1200] or "（无源分镜文案，请以上屏文字与画面内容为准）"
+    return (
+        "你是短视频信息流广告的内容评审专家。请按时间顺序逐帧评估这条素材的「内容质量」——"
+        "不是清晰度/编码等技术规格，而是内容本身能不能留住人、讲清卖点、促成行动。\n"
+        f"视频信息：{int(probe.get('width') or 0)}×{int(probe.get('height') or 0)}，时长 {duration:.1f}s，"
+        f"共 {len(frames)} 张关键帧：{', '.join(f'{t:.1f}s' for _idx, t in frames)}；"
+        f"检测到 {int(shots.get('count') or 0)} 个镜头，平均单镜 {float(shots.get('avg_duration') or 0):.1f}s；"
+        f"音轨：{'有' if audio.get('has_audio') else '无'}"
+        f"（平均音量 {audio.get('mean_db')} dB）。\n"
+        f"源分镜文案（仅作对照，画面以上屏文字为准）：\n{copy_block}\n\n"
+        "六个内容维度逐一打分（0-100，附一句话依据，指向具体帧/时间点）：\n"
+        "1. hook 开头钩子：前 3 秒是否有悬念/痛点/数字/提问/强视觉冲击，能否让人停下；\n"
+        "2. selling 卖点清晰：核心卖点是否前置且具体可感（对比空泛形容词堆砌），卖点数量是否克制；\n"
+        "3. copy 文案字幕：上屏文字是否易读、口语化、无错别字，字号是否在安全区，信息是否分层；\n"
+        "4. visual 视觉呈现：画面信息量、构图稳定性、产品露出充分度、场景/景别变化；\n"
+        "5. rhythm 内容节奏：信息推进是否有层次，有无冗余空镜，节奏与时长是否匹配；\n"
+        "6. cta 转化引导：行动号召是否明确（点哪里/为什么现在点），出现时机与形式是否自然。\n"
+        "要求：只依据画面与文案真实可见的内容判断，看不清的不编造；结论面向投放优化师，可直接执行。\n"
+        "只输出一个 JSON 对象，不要 Markdown 代码块，格式：\n"
+        '{"summary":"一句话总评","content_score":0-100,"grade":"A|B|C|D",'
+        '"dimensions":[{"key":"hook","score":0-100,"comment":"一句话依据"}],'
+        '"strengths":["内容上做得好的点"],"improvements":[{"priority":"high|medium|low",'
+        '"title":"改进点","detail":"具体怎么改"}]}'
+    )
+
+
+def _quality_grade(score: float) -> str:
+    for floor, grade in _QUALITY_GRADE_BANDS:
+        if score >= floor:
+            return grade
+    return "D"
+
+
+def normalize_quality(
+    parsed: Any, *, frame_count: int = 0, model: str = ""
+) -> dict[str, Any]:
+    """把视觉模型返回的内容质量 JSON 归一化：钳制分数、补齐维度、限量建议。"""
+    data = parsed if isinstance(parsed, dict) else {}
+
+    def _clamp(value: Any) -> int:
+        try:
+            return max(0, min(100, int(round(float(value)))))
+        except (TypeError, ValueError):
+            return 0
+
+    raw_dims = data.get("dimensions") if isinstance(data.get("dimensions"), list) else []
+    dims_by_key: dict[str, dict[str, Any]] = {}
+    for item in raw_dims:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip().lower()
+        if key not in dict(QUALITY_DIMENSIONS):
+            continue
+        dims_by_key[key] = {
+            "key": key,
+            "label": dict(QUALITY_DIMENSIONS)[key],
+            "score": _clamp(item.get("score")),
+            "comment": _clip(item.get("comment"), 160),
+        }
+    filled = sum(item["score"] for item in dims_by_key.values())
+    score = _clamp(data.get("content_score"))
+    if score <= 0 and dims_by_key:
+        score = int(round(filled / len(dims_by_key)))
+    # 缺失维度按总分兜底补齐，保证前端维度条完整
+    for key, label in QUALITY_DIMENSIONS:
+        if key not in dims_by_key:
+            dims_by_key[key] = {"key": key, "label": label, "score": score, "comment": ""}
+
+    grade = str(data.get("grade") or "").strip().upper()
+    if grade not in _QUALITY_GRADE_LABELS:
+        grade = _quality_grade(score)
+
+    strengths = [
+        _clip(item, 80) for item in (data.get("strengths") or []) if _clip(item, 80)
+    ][:5]
+    improvements_raw = data.get("improvements") if isinstance(data.get("improvements"), list) else []
+    improvements = []
+    for item in improvements_raw[:6]:
+        if not isinstance(item, dict):
+            continue
+        title = _clip(item.get("title"), 40)
+        if not title:
+            continue
+        priority = str(item.get("priority") or "medium").lower()
+        if priority not in {"high", "medium", "low"}:
+            priority = "medium"
+        improvements.append(
+            {"priority": priority, "title": title, "detail": _clip(item.get("detail"), 160)}
+        )
+
+    return {
+        "reviewed_at": datetime.now().isoformat(timespec="seconds"),
+        "model": model,
+        "summary": _clip(data.get("summary"), 200),
+        "content_score": score,
+        "grade": grade,
+        "grade_label": _QUALITY_GRADE_LABELS[grade],
+        "dimensions": [dims_by_key[key] for key, _label in QUALITY_DIMENSIONS],
+        "strengths": strengths,
+        "improvements": improvements,
+        "frame_count": int(frame_count or 0),
+    }
+
+
+def review_content_quality(material_id: str, *, owner: str = "") -> dict[str, Any]:
+    """用视觉模型按时间轴评估素材内容质量（钩子/卖点/文案/视觉/节奏/CTA），写回分析缓存。"""
+    desc = material_analysis._resolve_material(material_id)  # noqa: SLF001 - 同包内部工具
+    if desc is None:
+        raise MaterialAIError("素材不存在或已删除")
+    if desc.get("kind") != "video":
+        raise MaterialAIError("内容质量评估目前仅支持视频素材")
+    analyzed = material_analysis.analyze_material(material_id)
+    analysis = analyzed.get("analysis") or {}
+    keyframes = (analysis.get("visual") or {}).get("keyframes") or []
+    frames: list[tuple[int, float, Path]] = []
+    for frame in keyframes[:MAX_REVIEW_FRAMES]:
+        if not isinstance(frame, dict):
+            continue
+        index = int(frame.get("index") or 0)
+        path = material_analysis.FRAME_DIR / material_id / f"k{index}.jpg"
+        if path.is_file():
+            frames.append((index, float(frame.get("t") or 0), path))
+    if not frames:
+        raise MaterialAIError("当前素材没有可用关键帧，请先重新分析素材")
+
+    prompt_text = _quality_prompt(
+        probe=analysis.get("probe") or {},
+        duration=float((analysis.get("probe") or {}).get("duration") or 0),
+        storyboard_text=_storyboard_copy_text(analysis.get("storyboard_draft")),
+        shots=analysis.get("shots") or {},
+        audio=analysis.get("audio") or {},
+        frames=[(index, ts) for index, ts, _path in frames],
+    )
+    raw_text, usage, model_label = _call_vision_review(frames, prompt_text, owner=owner)
+    try:
+        parsed = extract_json(raw_text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AI 内容质量评估输出非 JSON：%s", str(raw_text)[:300])
+        raise MaterialAIError("AI 内容质量评估返回格式异常，请重试") from exc
+
+    quality = normalize_quality(parsed, frame_count=len(frames), model=model_label)
+    analysis["ai_quality"] = quality
+    material_analysis._store_cached_analysis(desc["id"], desc, analysis)  # noqa: SLF001
+    return {
+        "ok": True,
+        "ai_quality": quality,
+        "detail": material_analysis.get_material(material_id),
+        "usage": usage,
+        "model": model_label,
+    }
+
+
 # ---------------------------------------------------------------- AI 自动修复
 def _rescale_scene_durations(storyboard: dict[str, Any], target_duration: float) -> bool:
     scenes = [scene for scene in (storyboard.get("scenes") or []) if isinstance(scene, dict)]

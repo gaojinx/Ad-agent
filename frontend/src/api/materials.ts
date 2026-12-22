@@ -179,6 +179,28 @@ export interface MaterialAIFixResult {
   detail: MaterialDetailResult
 }
 
+/** AI 内容质量评估：钩子/卖点/文案/视觉/节奏/CTA 六维（视觉模型按关键帧评估） */
+export interface MaterialAIQuality {
+  reviewed_at: string
+  model: string
+  summary: string
+  content_score: number
+  grade: string
+  grade_label: string
+  dimensions: Array<{ key: string; label: string; score: number; comment: string }>
+  strengths: string[]
+  improvements: Array<{ priority: 'high' | 'medium' | 'low' | string; title: string; detail: string }>
+  frame_count: number
+}
+
+export interface MaterialQualityResult {
+  ok: boolean
+  ai_quality: MaterialAIQuality
+  detail: MaterialDetailResult
+  usage?: Record<string, number>
+  model?: string
+}
+
 export interface MaterialAnalysis {
   source: string
   kind: 'video' | 'image' | string
@@ -219,6 +241,7 @@ export interface MaterialAnalysis {
   has_thumbnail: boolean
   upload_check?: MaterialUploadCheck | null
   ai_compliance?: MaterialAICompliance | null
+  ai_quality?: MaterialAIQuality | null
   render?: {
     job_id: string
     storyboard_name: string
@@ -242,6 +265,9 @@ export interface MaterialItem {
   analyzed: boolean
   score: number | null
   grade: string
+  /** AI 内容质量分（未评估为 null） */
+  content_score?: number | null
+  content_grade?: string
   download_url: string
   thumbnail_url: string
   job_id: string
@@ -313,6 +339,10 @@ export interface PerformanceOverviewItem {
   material_name: string
   score: number | null
   grade: string
+  content_score?: number | null
+  content_grade?: string
+  /** 四象限横轴：内容分优先，未评估回退技术体检分 */
+  quality_score?: number | null
   thumbnail_url: string
   linked: boolean
 }
@@ -489,6 +519,16 @@ export async function deleteMaterial(
 ): Promise<{ ok: boolean; deleted: string; assets_kept?: string[] }> {
   const { data } = await http.delete<{ ok: boolean; deleted: string; assets_kept?: string[] }>(
     `/materials/${encodeURIComponent(materialId)}`,
+  )
+  return data
+}
+
+/** AI 内容质量评估：钩子/卖点/文案/视觉/节奏/CTA 六维打分与改进建议（会消耗模型额度） */
+export async function runQualityReview(materialId: string): Promise<MaterialQualityResult> {
+  const { data } = await http.post<MaterialQualityResult>(
+    `/materials/${encodeURIComponent(materialId)}/ai-quality`,
+    undefined,
+    { timeout: 180_000 },
   )
   return data
 }

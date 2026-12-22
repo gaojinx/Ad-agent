@@ -230,9 +230,12 @@ def _linked_materials() -> dict[int, dict[str, Any]]:
         creative_id = item.get("creative_id")
         if not creative_id:
             continue
-        # 同一创意绑定多条素材时保留体检分更高的一条（代表素材）
+        # 同一创意绑定多条素材时保留质量代表分更高的一条（内容分优先，无则技术体检分）
+        def _quality_of(entry: dict[str, Any]) -> int:
+            return int(entry.get("content_score") or entry.get("score") or 0)
+
         existing = linked.get(int(creative_id))
-        if existing is not None and (existing.get("score") or 0) >= (item.get("score") or 0):
+        if existing is not None and _quality_of(existing) >= _quality_of(item):
             continue
         linked[int(creative_id)] = item
     return linked
@@ -280,6 +283,8 @@ def overview(days: int = 7) -> dict[str, Any]:
                 "material_name": (material or {}).get("name") or "",
                 "score": (material or {}).get("score"),
                 "grade": (material or {}).get("grade") or "",
+                "content_score": (material or {}).get("content_score"),
+                "content_grade": (material or {}).get("content_grade") or "",
                 "thumbnail_url": (material or {}).get("thumbnail_url") or "",
                 "linked": material is not None,
             }
@@ -305,9 +310,14 @@ def overview(days: int = 7) -> dict[str, Any]:
 
     quadrants: dict[str, list[dict[str, Any]]] = {key: [] for key in QUADRANT_LABELS}
     for item in ranked:
-        if not item["linked"] or item.get("score") is None:
+        # 内容分优先（素材分析主口径），未做过 AI 内容评估的回退技术体检分
+        quality_score = item.get("content_score")
+        if quality_score is None:
+            quality_score = item.get("score")
+        if not item["linked"] or quality_score is None:
             continue
-        high_quality = int(item["score"]) >= SCORE_FLOOR
+        item["quality_score"] = quality_score
+        high_quality = int(quality_score) >= SCORE_FLOOR
         high_roi = _num(item.get("roi")) >= roi_floor
         key = (
             ("high_quality" if high_quality else "low_quality")
@@ -327,7 +337,11 @@ def overview(days: int = 7) -> dict[str, Any]:
             "creatives_with_cost": len(items),
             "ranked": len(ranked),
             "linked": sum(1 for item in items if item["linked"]),
-            "linked_with_score": sum(1 for item in items if item["linked"] and item.get("score") is not None),
+            "linked_with_score": sum(
+                1
+                for item in items
+                if item["linked"] and (item.get("content_score") is not None or item.get("score") is not None)
+            ),
         },
         "items": items[:100],
         "top": ranked[:5],

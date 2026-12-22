@@ -1762,6 +1762,12 @@ def _public_basic(
         "analyzed": analysis is not None,
         "score": int(analysis["score"]) if analysis else None,
         "grade": str(analysis.get("grade") or "") if analysis else "",
+        "content_score": int((analysis.get("ai_quality") or {}).get("content_score"))
+        if analysis and isinstance(analysis.get("ai_quality"), dict)
+        else None,
+        "content_grade": str((analysis.get("ai_quality") or {}).get("grade") or "")
+        if analysis and isinstance(analysis.get("ai_quality"), dict)
+        else "",
         "download_url": f"/materials/{material_id}/file",
         "thumbnail_url": f"/materials/{material_id}/frames/thumb" if has_thumb else "",
         "job_id": desc.get("job_id") or "",

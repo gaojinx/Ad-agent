@@ -35,6 +35,7 @@ import {
   getWinningPatterns,
   listMaterials,
   renderMaterialStoryboard,
+  runQualityReview,
   saveMaterialStoryboard,
   searchCreatives,
   uploadMaterial,
@@ -46,6 +47,7 @@ import {
   type MaterialRenderResult,
   type MaterialSummary,
   type MaterialUploadItem,
+  type MaterialAIQuality,
   type PerformanceOverview,
   type WinningPatterns,
 } from '@/api'
@@ -145,9 +147,11 @@ const QUADRANT_META: Record<string, { label: string; tone: string; action: strin
 /** 四象限散点图：X 体检分 · Y ROI，中线为及格线 */
 const quadrantOption = computed(() => {
   const data = overview.value?.items
-    .filter((item) => item.linked && item.score !== null && item.roi !== null)
+    .filter(
+      (item) => item.linked && (item.quality_score ?? item.score) !== null && item.roi !== null,
+    )
     .map((item) => ({
-      value: [item.score, Number(item.roi), item.cost, item.cpl ?? 0],
+      value: [Number(item.quality_score ?? item.score), Number(item.roi), item.cost, item.cpl ?? 0],
       name: item.creative_title || item.title,
       materialId: item.material_id,
     })) || []
@@ -163,7 +167,7 @@ const quadrantOption = computed(() => {
     },
     xAxis: {
       type: 'value' as const,
-      name: '体检分',
+      name: '内容分*',
       min: 0,
       max: 100,
       splitLine: { show: false },
@@ -413,6 +417,37 @@ const currentPlatformCheck = computed(() => {
   return list.find((entry) => entry.id === selectedPlatform.value) || list[0] || null
 })
 const aiCompliance = computed(() => detail.value?.analysis?.ai_compliance || null)
+const aiQuality = computed<MaterialAIQuality | null>(
+  () => detail.value?.analysis?.ai_quality || null,
+)
+const qualityReviewing = ref(false)
+
+async function runQualityReviewAction(): Promise<void> {
+  const id = activeId.value
+  if (!id || qualityReviewing.value) return
+  if (detail.value?.material.kind !== 'video') {
+    ElMessage.info('内容质量评估目前仅支持视频素材')
+    return
+  }
+  qualityReviewing.value = true
+  try {
+    const res = await runQualityReview(id)
+    if (activeId.value !== id) return
+    const preservedDraft = draftText.value
+    detail.value = res.detail
+    draftText.value = preservedDraft
+    syncDraftScenes()
+    prefetchDetailMedia(res.detail)
+    ElMessage.success(
+      `内容质量评估完成：${res.ai_quality.content_score} 分（${res.ai_quality.grade_label}）`,
+    )
+    await loadList(true)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'AI 内容质量评估失败')
+  } finally {
+    qualityReviewing.value = false
+  }
+}
 const fixableCount = computed(() => {
   const check = currentPlatformCheck.value
   if (!check) return 0
@@ -1454,7 +1489,7 @@ onBeforeUnmount(() => {
               <div class="overview-card overview-quadrant">
                 <h3 class="overview-title">
                   素材四象限
-                  <span class="md-section-hint">X 体检分 · Y ROI · 气泡=消耗</span>
+                  <span class="md-section-hint">X 内容分（未评估回退体检分）· Y ROI · 气泡=消耗</span>
                 </h3>
                 <EChart :option="quadrantOption" height="300px" />
                 <div class="quadrant-legend">
@@ -1515,7 +1550,12 @@ onBeforeUnmount(() => {
                   <span class="rank-metrics">
                     ROI <b>{{ entry.roi ?? '—' }}</b> · CPL ¥{{ entry.cpl ?? '—' }} · 消耗 ¥{{ Math.round(entry.cost) }}
                   </span>
-                  <span v-if="entry.score !== null" class="rank-score" :class="gradeClass(entry.grade)">{{ entry.score }}</span>
+                  <span
+                    v-if="entry.quality_score ?? entry.score"
+                    class="rank-score"
+                    :class="gradeClass(entry.content_grade || entry.grade)"
+                    :title="entry.content_score !== null && entry.content_score !== undefined ? `内容分 ${entry.content_score}（技术体检 ${entry.score ?? '—'}）` : `技术体检 ${entry.score}`"
+                  >{{ entry.quality_score ?? entry.score }}</span>
                   <span v-else class="rank-score pending">未关联</span>
                 </div>
                 <p v-if="!overview.top.length" class="md-muted">窗口内没有满足消耗门槛的创意</p>
@@ -1539,7 +1579,12 @@ onBeforeUnmount(() => {
                   <span class="rank-metrics">
                     ROI <b>{{ entry.roi ?? '—' }}</b> · CPL ¥{{ entry.cpl ?? '—' }} · 消耗 ¥{{ Math.round(entry.cost) }}
                   </span>
-                  <span v-if="entry.score !== null" class="rank-score" :class="gradeClass(entry.grade)">{{ entry.score }}</span>
+                  <span
+                    v-if="entry.quality_score ?? entry.score"
+                    class="rank-score"
+                    :class="gradeClass(entry.content_grade || entry.grade)"
+                    :title="entry.content_score !== null && entry.content_score !== undefined ? `内容分 ${entry.content_score}（技术体检 ${entry.score ?? '—'}）` : `技术体检 ${entry.score}`"
+                  >{{ entry.quality_score ?? entry.score }}</span>
                   <span v-else class="rank-score pending">未关联</span>
                 </div>
                 <p v-if="!overview.bottom.length" class="md-muted">窗口内没有满足消耗门槛的创意</p>
@@ -1578,7 +1623,7 @@ onBeforeUnmount(() => {
             </div>
 
             <p class="overview-note muted">
-              统计口径：{{ overview.summary.creatives_with_cost }} 个在投创意，其中
+              分数口径：优先使用 AI 内容质量分（钩子/卖点/文案/视觉/节奏/CTA），未评估的素材回退技术体检分。统计口径：{{ overview.summary.creatives_with_cost }} 个在投创意，其中
               {{ overview.summary.linked }} 个已关联素材（绑定后参与四象限与对比）。
               未关联的创意可在「素材库 → 素材详情 → 投放效果」中绑定。
             </p>
@@ -1703,6 +1748,13 @@ onBeforeUnmount(() => {
                   {{ item.score }}<small>{{ item.grade }}</small>
                 </span>
                 <span v-else class="material-score pending">未分析</span>
+                <span
+                  v-if="item.content_score !== null && item.content_score !== undefined"
+                  class="material-score content"
+                  :title="`AI 内容质量 ${item.content_score} 分（${item.content_grade || '—'}）：钩子/卖点/文案/视觉/节奏/CTA`"
+                >
+                  内{{ item.content_score }}<small>{{ item.content_grade || '' }}</small>
+                </span>
               </div>
               <p class="material-meta">
                 {{ item.width && item.height ? `${item.width}×${item.height}` : '规格待分析' }}
@@ -1837,7 +1889,144 @@ onBeforeUnmount(() => {
           />
         </div>
         <template v-else-if="detail && detail.analysis">
-          <!-- 投放效果：素材分析的主菜，放在体检之前 -->
+          <section class="md-section md-overview">
+            <div class="md-preview" :class="detail.material.kind">
+              <video
+                v-if="detail.material.kind === 'video' && mediaUrls[detail.material.download_url]"
+                :src="mediaUrls[detail.material.download_url]"
+                controls
+                playsinline
+                preload="metadata"
+              ></video>
+              <img
+                v-else-if="detail.material.kind === 'image' && mediaUrls[detail.material.download_url]"
+                :src="mediaUrls[detail.material.download_url]"
+                :alt="detail.material.name"
+              >
+              <div v-else class="md-preview-placeholder">
+                <el-icon :size="28"><VideoCamera v-if="detail.material.kind === 'video'" /><Picture v-else /></el-icon>
+                <span>正在加载预览…</span>
+              </div>
+            </div>
+
+            <div class="md-score-card">
+              <div class="md-score-ring" :style="ringStyle">
+                <div class="md-score-inner">
+                  <strong>{{ detail.analysis.score }}</strong>
+                  <span>{{ detail.analysis.grade }}</span>
+                </div>
+              </div>
+              <div class="md-score-side">
+                <p class="md-score-headline">{{ scoreHeadline }}</p>
+                <p class="md-score-sub">
+                  分析于 {{ formatTime(detail.analysis.analyzed_at) }} · 耗时
+                  {{ detail.analysis.elapsed_sec.toFixed(1) }}s
+                </p>
+                <div class="md-overview-actions">
+                  <el-button size="small" :loading="analyzing" @click="retryAnalyze(true)">
+                    <el-icon><Refresh /></el-icon>重新分析
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :icon="Download"
+                    @click="downloadAsset(detail.material.download_url, detail.material.name)"
+                  >
+                    下载原文件
+                  </el-button>
+                  <el-button size="small" :icon="DocumentCopy" @click="copyReport">
+                    复制报告
+                  </el-button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 内容质量：素材分析的主口径（AI 六维评估） -->
+          <section class="md-section md-quality">
+            <h3 class="md-section-title">
+              内容质量
+              <span class="md-section-hint">
+                {{
+                  aiQuality
+                    ? `AI 六维评估 · 抽检 ${aiQuality.frame_count} 帧 · ${aiQuality.grade_label}`
+                    : '钩子 / 卖点 / 文案 / 视觉 / 节奏 / CTA——内容本身能不能留住人、促成行动'
+                }}
+              </span>
+              <el-button
+                class="md-title-action"
+                size="small"
+                type="primary"
+                plain
+                :icon="MagicStick"
+                :loading="qualityReviewing"
+                :disabled="detail.material.kind !== 'video'"
+                @click="runQualityReviewAction"
+              >
+                {{ qualityReviewing ? 'AI 评估中…' : aiQuality ? '重新评估内容质量' : 'AI 评估内容质量' }}
+              </el-button>
+            </h3>
+
+            <template v-if="aiQuality">
+              <div class="quality-headline">
+                <div class="quality-score-ring" :class="`grade-${aiQuality.grade}`">
+                  <strong><RollingNumber :text="String(aiQuality.content_score)" :duration="800" /></strong>
+                  <span>{{ aiQuality.grade }} · {{ aiQuality.grade_label }}</span>
+                </div>
+                <div class="quality-headline-main">
+                  <p class="quality-summary">{{ aiQuality.summary || '—' }}</p>
+                  <div v-if="aiQuality.strengths.length" class="quality-strengths">
+                    <span v-for="(item, index) in aiQuality.strengths" :key="index" class="quality-chip">
+                      ✓ {{ item }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="md-dims quality-dims">
+                <div v-for="dim in aiQuality.dimensions" :key="dim.key" class="md-dim">
+                  <div class="md-dim-head">
+                    <span>{{ dim.label }}</span>
+                    <strong :class="scoreLevel(dim.score)">{{ dim.score }}</strong>
+                  </div>
+                  <div class="md-dim-bar">
+                    <i :class="scoreLevel(dim.score)" :style="{ width: `${dim.score}%` }"></i>
+                  </div>
+                  <p v-if="dim.comment" class="md-dim-detail">{{ dim.comment }}</p>
+                </div>
+              </div>
+
+              <div v-if="aiQuality.improvements.length" class="quality-improvements">
+                <p class="quality-improvements-title">优先改进</p>
+                <div
+                  v-for="(item, index) in aiQuality.improvements"
+                  :key="index"
+                  class="quality-improvement"
+                >
+                  <span class="quality-priority" :class="item.priority">
+                    {{ item.priority === 'high' ? '高' : item.priority === 'medium' ? '中' : '低' }}
+                  </span>
+                  <div class="quality-improvement-body">
+                    <strong>{{ item.title }}</strong>
+                    <p v-if="item.detail">{{ item.detail }}</p>
+                  </div>
+                </div>
+              </div>
+              <p class="quality-meta muted">
+                评估于 {{ formatTime(aiQuality.reviewed_at) }} · 模型 {{ aiQuality.model || '—' }} ·
+                会消耗视觉模型额度，内容未变时无需重复评估
+              </p>
+            </template>
+
+            <div v-else class="quality-empty">
+              <p class="md-muted">
+                还没有做过内容质量评估。点击右上「AI 评估内容质量」，视觉模型会按时间轴逐帧评估
+                开头钩子、卖点清晰度、文案字幕、视觉呈现、内容节奏与转化引导六个维度，
+                并给出可直接执行的改进建议（需在设置中配置视觉模型）。
+              </p>
+            </div>
+          </section>
+
+          <!-- 投放效果：内容质量的投放验证（辅助） -->
           <section class="md-section md-performance">
             <h3 class="md-section-title">
               投放效果
@@ -1952,58 +2141,6 @@ onBeforeUnmount(() => {
                 </p>
               </div>
             </template>
-          </section>
-
-          <section class="md-section md-overview">
-            <div class="md-preview" :class="detail.material.kind">
-              <video
-                v-if="detail.material.kind === 'video' && mediaUrls[detail.material.download_url]"
-                :src="mediaUrls[detail.material.download_url]"
-                controls
-                playsinline
-                preload="metadata"
-              ></video>
-              <img
-                v-else-if="detail.material.kind === 'image' && mediaUrls[detail.material.download_url]"
-                :src="mediaUrls[detail.material.download_url]"
-                :alt="detail.material.name"
-              >
-              <div v-else class="md-preview-placeholder">
-                <el-icon :size="28"><VideoCamera v-if="detail.material.kind === 'video'" /><Picture v-else /></el-icon>
-                <span>正在加载预览…</span>
-              </div>
-            </div>
-
-            <div class="md-score-card">
-              <div class="md-score-ring" :style="ringStyle">
-                <div class="md-score-inner">
-                  <strong>{{ detail.analysis.score }}</strong>
-                  <span>{{ detail.analysis.grade }}</span>
-                </div>
-              </div>
-              <div class="md-score-side">
-                <p class="md-score-headline">{{ scoreHeadline }}</p>
-                <p class="md-score-sub">
-                  分析于 {{ formatTime(detail.analysis.analyzed_at) }} · 耗时
-                  {{ detail.analysis.elapsed_sec.toFixed(1) }}s
-                </p>
-                <div class="md-overview-actions">
-                  <el-button size="small" :loading="analyzing" @click="retryAnalyze(true)">
-                    <el-icon><Refresh /></el-icon>重新分析
-                  </el-button>
-                  <el-button
-                    size="small"
-                    :icon="Download"
-                    @click="downloadAsset(detail.material.download_url, detail.material.name)"
-                  >
-                    下载原文件
-                  </el-button>
-                  <el-button size="small" :icon="DocumentCopy" @click="copyReport">
-                    复制报告
-                  </el-button>
-                </div>
-              </div>
-            </div>
           </section>
 
           <section v-if="detail.analysis.kind === 'video'" class="md-section md-gate">
@@ -4188,6 +4325,143 @@ onBeforeUnmount(() => {
 .overview-note {
   font-size: 12px;
   margin-top: 4px;
+}
+
+/* ================= 抽屉 · 内容质量（主口径） ================= */
+.md-quality {
+  border-left: 3px solid var(--warning, #d29922);
+}
+
+.quality-headline {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  margin-bottom: 12px;
+}
+
+.quality-score-ring {
+  width: 86px;
+  height: 86px;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 1px;
+}
+
+.quality-score-ring strong {
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quality-score-ring span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.quality-score-ring.grade-A { border-color: var(--success); }
+.quality-score-ring.grade-B { border-color: var(--brand); }
+.quality-score-ring.grade-C { border-color: var(--warning); }
+.quality-score-ring.grade-D { border-color: var(--danger); }
+
+.quality-headline-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.quality-summary {
+  margin: 2px 0 8px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.quality-strengths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.quality-chip {
+  font-size: 12px;
+  border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
+  color: var(--success);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.quality-dims {
+  margin-bottom: 10px;
+}
+
+.quality-improvements-title {
+  font-size: 12px;
+  font-weight: 700;
+  margin: 0 0 6px;
+}
+
+.quality-improvement {
+  display: flex;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 6px;
+  align-items: flex-start;
+}
+
+.quality-priority {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 6px;
+  padding: 2px 7px;
+  margin-top: 1px;
+}
+
+.quality-priority.high {
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.quality-priority.medium {
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+}
+
+.quality-priority.low {
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.quality-improvement-body strong {
+  font-size: 13px;
+}
+
+.quality-improvement-body p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.quality-meta {
+  font-size: 12px;
+  margin: 6px 0 0;
+}
+
+.quality-empty {
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.material-score.content {
+  border: 1px solid color-mix(in srgb, var(--brand) 40%, transparent);
+  color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 8%, transparent);
 }
 
 /* ================= 抽屉 · 投放效果 ================= */

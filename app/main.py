@@ -3498,6 +3498,21 @@ def review_material_compliance(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/materials/{material_id}/ai-quality", dependencies=[Depends(require_api_token)])
+def review_material_quality(material_id: str, request: Request) -> dict[str, Any]:
+    """AI 内容质量评估：钩子/卖点/文案/视觉/节奏/CTA 六维打分与改进建议（消耗视觉模型额度）。"""
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    request.state.audit_action = "material_manage"
+    request.state.audit_detail = {"action": "ai_quality", "material_id": material_id}
+    try:
+        return material_ai.review_content_quality(material_id, owner=owner)
+    except (material_ai.MaterialAIError, material_analysis.MaterialError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/materials/{material_id}/ai-fix", dependencies=[Depends(require_api_token)])
 def fix_material_with_ai(
     material_id: str,
