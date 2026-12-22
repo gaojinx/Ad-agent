@@ -117,6 +117,13 @@ _attachment_memory: dict[str, tuple[float, list[str]]] = {}
 # 与附件解析结果的有效期保持一致：会话在，附件追问就能续上，不再半小时失效
 _ATTACHMENT_MEMORY_TTL = 7 * 24 * 3600
 _lock = threading.RLock()
+# 单会话写入锁：同一会话的轮次追加串行，不同会话的 DB 写互不阻塞全局锁。
+# 固定 256 个分段锁：不随 session_id 增长，也避免清空锁表时让同会话并发写入穿透。
+_SESSION_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(256))
+
+
+def _session_lock(session_id: str) -> threading.Lock:
+    return _SESSION_LOCKS[hash(session_id) % len(_SESSION_LOCKS)]
 
 
 def _ro_engine():
@@ -642,18 +649,25 @@ def _apply_summary(context: SessionContext, summary: str, cutoff: int) -> None:
 def compact_context(
     session_id: str | None, *, keep: int = 4, owner_id: str = ""
 ) -> bool:
-    """同步压缩一个会话的旧轮次；返回是否产生了新摘要。"""
-    context = load(session_id)
-    if context is None:
+    """同步压缩一个会话的旧轮次；返回是否产生了新摘要。
+
+    与 record_turn 用同一把会话锁串行：_apply_summary 会改写 summary/turn 计数，
+    不加锁时可能把 record_turn 刚写入的轮次覆盖成旧快照。
+    """
+    if not session_id:
         return False
-    aged = _aged_turns(context, max(2, keep))
-    if not aged:
-        return False
-    summary, _source = _summarize_turns(context, aged, owner_id)
-    if not summary:
-        return False
-    _apply_summary(context, summary, aged[-1].seq)
-    return True
+    with _session_lock(session_id):
+        context = load(session_id)
+        if context is None:
+            return False
+        aged = _aged_turns(context, max(2, keep))
+        if not aged:
+            return False
+        summary, _source = _summarize_turns(context, aged, owner_id)
+        if not summary:
+            return False
+        _apply_summary(context, summary, aged[-1].seq)
+        return True
 
 
 _compacting: set[str] = set()
@@ -677,12 +691,17 @@ def _compact_async(context: SessionContext, *, owner_id: str = "") -> bool:
             current = load(session_id)
             if current is None:
                 return
+            # 摘要生成（可能调 LLM）在会话锁外做，只在回写时短暂持锁，避免长时间阻塞该会话的 record_turn
             batch = _aged_turns(current, 4)
             if not batch:
                 return
             summary, _source = _summarize_turns(current, batch, owner_id)
             if summary:
-                _apply_summary(current, summary, batch[-1].seq)
+                with _session_lock(session_id):
+                    refreshed = load(session_id)
+                    if refreshed is None:
+                        return
+                    _apply_summary(refreshed, summary, batch[-1].seq)
         finally:
             with _lock:
                 _compacting.discard(session_id)
@@ -1506,7 +1525,9 @@ def record_turn(
     if not session_id or not get_settings().context_enabled:
         return
     owner = (owner_id or "").strip()[:64]
-    with _lock:
+    # 只有同一会话的追加需要串行（保 seq 递增）；DB 写放在会话锁内、全局锁外，
+    # 避免慢 DB 拖住其他会话的上下文读写。
+    with _session_lock(session_id):
         context = _memory_get(session_id) or _db_load(session_id, owner_id=owner or None)
         if context is None:
             context = SessionContext(
@@ -1536,12 +1557,13 @@ def record_turn(
         # 通用问答 / 闲聊不携带投放槽位，也不应清掉上一轮的投放上下文
         if not preserve_slots:
             context.slots = slots or {}
-        remembered = _attachment_memory.get(session_id)
-        if remembered and time.time() - remembered[0] <= _ATTACHMENT_MEMORY_TTL:
-            context.slots = {
-                **(context.slots or {}),
-                "_attachments": {"ids": remembered[1], "ts": remembered[0]},
-            }
+        with _lock:
+            remembered = _attachment_memory.get(session_id)
+            if remembered and time.time() - remembered[0] <= _ATTACHMENT_MEMORY_TTL:
+                context.slots = {
+                    **(context.slots or {}),
+                    "_attachments": {"ids": remembered[1], "ts": remembered[0]},
+                }
         context.turn_count = seq
         try:
             _db_upsert_session(context)
@@ -1552,8 +1574,13 @@ def record_turn(
                 request_id=request_id,
                 response=response,
             )
-        except Exception:  # 数据库不可用：降级为纯内存，下次请求仍可续上下文
-            pass
+        except Exception as exc:  # 数据库不可用：降级为纯内存，下次请求仍可续上下文
+            logger.warning(
+                "轮次落库失败，降级纯内存 session_id=%s request_id=%s：%s",
+                session_id,
+                request_id or "-",
+                exc,
+            )
         _summarize_maybe(context)
         _memory_put(session_id, context)
 

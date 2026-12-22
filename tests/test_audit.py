@@ -110,3 +110,41 @@ def test_ensure_table_creates_audit_ddl(monkeypatch):
     audit._ensure_table()
     ddl = next(sql for sql, _p in engine.statements if "CREATE TABLE" in sql)
     assert "audit_log" in ddl and "request_id" in ddl
+
+
+def test_knowledge_action_mapping_and_override(monkeypatch):
+    assert audit._action_for("/knowledge/web-learn/run") == "knowledge_learn"
+    assert audit._action_for("/knowledge/web-learn/cancel") == "knowledge_learn_pause"
+    assert audit._action_for("/knowledge/web-learn/mode") == "knowledge_learn_mode"
+    assert audit._action_for("/knowledge/consolidate/apply") == "knowledge_consolidate"
+    assert audit._action_for("/knowledge/pending/a/approve") == "knowledge_manage"
+    engine = _setup(monkeypatch)
+    audit.record(
+        method="POST",
+        path="/knowledge/web-learn/run",
+        status_code=200,
+        detail={"summary": "AI 学习完成：新增 1 条已启用知识"},
+        action="knowledge_learn",
+    )
+    params = next(p for sql, p in engine.statements if "INSERT INTO audit_log" in sql)
+    assert params["a"] == "knowledge_learn"
+    assert "新增 1 条" in params["d"]
+
+
+def test_query_keyword_searches_detail(monkeypatch):
+    engine = _setup(monkeypatch)
+    audit.query_logs(limit=10, keyword="超时")
+    query = next(sql for sql, _p in engine.statements if "SELECT" in sql and "audit_log" in sql)
+    assert "CAST(detail AS CHAR) LIKE :k" in query
+
+
+def test_detail_json_bounded_and_valid():
+    import json
+
+    small = audit._detail_json({"summary": "短详情"})
+    assert json.loads(small)["summary"] == "短详情"
+    huge = audit._detail_json({"summary": "很长的摘要" * 20, "links": ["https://e.com/" + "a" * 300] * 10})
+    assert len(huge) <= audit._MAX_DETAIL_CHARS
+    parsed = json.loads(huge)
+    assert parsed["truncated"] is True
+    assert "很长的摘要" in parsed["summary"]

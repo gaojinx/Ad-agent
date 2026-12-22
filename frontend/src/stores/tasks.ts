@@ -98,7 +98,17 @@ export const useTasksStore = defineStore('tasks', () => {
     }
     saving.value = true
     try {
-      tasks.value = [await createTask({ ...draft }), ...tasks.value]
+      const created = await createTask({ ...draft })
+      if (created.duplicate) {
+        // 后端按同名同频去重返回了已有任务：按 id 去重放入列表，并如实提示
+        if (!tasks.value.some((item) => item.id === created.id)) {
+          tasks.value = [created, ...tasks.value]
+        }
+        loaded.value = true
+        ElMessage.info('同名同频任务已存在，已复用该任务')
+        return true
+      }
+      tasks.value = [created, ...tasks.value]
       loaded.value = true
       loadError.value = ''
       ElMessage.success('定时任务已创建')

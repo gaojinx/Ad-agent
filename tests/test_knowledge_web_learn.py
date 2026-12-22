@@ -24,6 +24,8 @@ def _state(monkeypatch, tmp_path: Path, name: str = "state.json") -> Path:
 def _model_available(monkeypatch):
     """默认模型可用；验证前置失败时再单独覆盖为不可用。"""
     monkeypatch.setattr(type(kwl.llm_client), "available", property(lambda self: True))
+    yield
+    knowledge.reload_knowledge()
 
 
 def test_weekly_and_monthly_click_limits(tmp_path: Path, monkeypatch):
@@ -106,10 +108,13 @@ def test_status_reports_running_when_lock_held(tmp_path: Path, monkeypatch):
 
 
 def _learning_stub(monkeypatch, tmp_path: Path, *, items: list[dict] | None = None):
+    active = tmp_path / "knowledge"
+    active.mkdir(parents=True, exist_ok=True)
     pending = tmp_path / "pending"
     pending.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(knowledge, "PENDING_DIR", pending)
-    monkeypatch.setattr(knowledge, "KNOWLEDGE_DIR", tmp_path / "knowledge")
+    monkeypatch.setattr(knowledge, "KNOWLEDGE_DIR", active)
+    knowledge.reload_knowledge()
     monkeypatch.setattr(kwl, "_existing_docs", lambda: ())
 
     links_urls = [
@@ -184,12 +189,12 @@ def _learning_stub(monkeypatch, tmp_path: Path, *, items: list[dict] | None = No
         return json.dumps({"items": knowledge_items}, ensure_ascii=False)
 
     monkeypatch.setattr(kwl.llm_client, "chat", fake_chat)
-    return pending, fetch_calls, prompts, links_urls
+    return active, fetch_calls, prompts, links_urls
 
 
-def test_learn_reads_ai_recommended_links_and_writes_pending(tmp_path: Path, monkeypatch):
+def test_learn_reads_ai_recommended_links_and_enables_knowledge(tmp_path: Path, monkeypatch):
     _state(monkeypatch, tmp_path)
-    pending, fetch_calls, prompts, links_urls = _learning_stub(monkeypatch, tmp_path)
+    active, fetch_calls, prompts, links_urls = _learning_stub(monkeypatch, tmp_path)
     now = datetime(2026, 12, 21, 10, 0)
 
     result = kwl.learn(now=now)
@@ -200,17 +205,25 @@ def test_learn_reads_ai_recommended_links_and_writes_pending(tmp_path: Path, mon
     assert result["sources_found"] == 2
     assert result["links"] == links_urls
     assert fetch_calls == [links_urls]
+    assert "已自动启用" in result["message"]
+    assert "后续 AI 回答" in result["message"]
     assert any("现有知识库主题" in prompt for prompt in prompts)
     assert any("不可信外部文本" in prompt for prompt in prompts)
 
-    files = list(pending.glob("auto_*.md"))
+    files = list(active.glob("auto_*.md"))
     assert [path.name for path in files] == ["auto_douyin_ad_rule_2026.md"]
     raw = files[0].read_text(encoding="utf-8")
     meta = yaml.safe_load(raw.split("---", 2)[1])
     assert meta["name"] == "auto_douyin_ad_rule_2026"
     assert meta["auto"] is True
+    assert meta["learned_by"] == "web_learn"
     assert meta["sources"] == ["新媒体投放数据分析开源项目 - https://github.com/example/newmedia-agent"]
-    assert knowledge.list_pending()[0].title == "抖音电商投放新规"
+    docs = knowledge.load_knowledge()
+    assert [doc.title for doc in docs] == ["抖音电商投放新规"]
+    assert knowledge.list_pending() == ()
+    # 学习结果立即进入检索索引，可直接被回答引用
+    selected = knowledge.select_knowledge("抖音电商投放有什么新规")
+    assert selected and selected[0].name == "auto_douyin_ad_rule_2026"
     assert result["quota"]["weekly_remaining"] == 0
     assert result["quota"]["monthly_remaining"] == 2
 
@@ -284,10 +297,13 @@ def test_set_online_persists_mode_and_does_not_consume_quota(tmp_path: Path, mon
 def test_online_mode_searches_web_then_reads_pages(tmp_path: Path, monkeypatch):
     _state(monkeypatch, tmp_path)
     kwl.set_online(True)
+    active = tmp_path / "knowledge"
+    active.mkdir(parents=True)
     pending = tmp_path / "pending"
     pending.mkdir(parents=True)
     monkeypatch.setattr(knowledge, "PENDING_DIR", pending)
-    monkeypatch.setattr(knowledge, "KNOWLEDGE_DIR", tmp_path / "knowledge")
+    monkeypatch.setattr(knowledge, "KNOWLEDGE_DIR", active)
+    knowledge.reload_knowledge()
     monkeypatch.setattr(kwl, "_existing_docs", lambda: ())
     monkeypatch.setattr(
         kwl,
@@ -382,7 +398,9 @@ def test_online_mode_searches_web_then_reads_pages(tmp_path: Path, monkeypatch):
     assert search_calls == ["2026 抖音电商 投放新规"]
     assert fetch_calls == [["https://example.com/news/a"]]
     assert any("搜索词" in prompt for prompt in prompts)
-    assert knowledge.list_pending()[0].name == "auto_douyin_ad_rule_2026"
+    assert [doc.name for doc in knowledge.load_knowledge()] == ["auto_douyin_ad_rule_2026"]
+    assert knowledge.list_pending() == ()
+    assert knowledge.select_knowledge("巨量千川素材审核有什么新规")[0].name == "auto_douyin_ad_rule_2026"
 
 
 def test_online_mode_missing_web_config_does_not_consume_quota(tmp_path: Path, monkeypatch):

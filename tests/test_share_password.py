@@ -83,3 +83,32 @@ def test_share_auto_cleanup_old_expired_and_revoked(monkeypatch, tmp_path):
     assert old_expired["token"] not in tokens
     assert old_revoked["token"] not in tokens
     assert len(listed) == 2
+
+
+def test_share_password_scrypt_and_legacy_upgrade(monkeypatch, tmp_path):
+    """分享密码用 scrypt 慢哈希；旧版 sha256 记录仍可验证，并在验证通过后升级。"""
+    import hashlib
+
+    share_file = tmp_path / "shares.json"
+    monkeypatch.setattr(shares, "SHARES_FILE", share_file)
+    meta = shares.create_share(
+        owner_id="u1",
+        owner_name="alice",
+        session_id="s1",
+        title="scrypt 校验",
+        turns=_turns(),
+        expires_days=7,
+        password="pass999",
+    )
+    items = json.loads(share_file.read_text(encoding="utf-8"))["items"]
+    stored = items[0]["password_hash"]
+    assert stored.startswith("scrypt$16384$8$1$")
+    # 旧版 sha256 记录兼容：手工改成老格式后仍能验证通过，并自动升级
+    token = meta["token"]
+    legacy = hashlib.sha256(f"{token}:pass999".encode("utf-8")).hexdigest()
+    items[0]["password_hash"] = legacy
+    share_file.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
+    public = shares.get_public_share(token, password="pass999")
+    assert public["title"] == "scrypt 校验"
+    upgraded = json.loads(share_file.read_text(encoding="utf-8"))["items"][0]["password_hash"]
+    assert upgraded.startswith("scrypt$")

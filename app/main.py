@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -14,12 +15,14 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -54,9 +57,13 @@ from app.core import (
     im_bot,
     knowledge,
     llm_budget,
+    material_ai,
+    material_analysis,
+    material_performance,
     mcp_hub,
     meta_store,
     metric_alerts,
+    playbooks,
     report_digest,
     scheduler,
     security,
@@ -64,6 +71,15 @@ from app.core import (
     stream_bus,
     targets,
     task_repair,
+    video_auto,
+    video_brand,
+    video_delivery,
+    video_edit,
+    video_quality,
+    video_render,
+    video_review,
+    video_script,
+    video_studio,
     web_search,
 )
 from app.core import live_chat as live_chat_store
@@ -260,6 +276,8 @@ _RATE_LIMIT_PREFIXES = (
     "/data/",
     "/demo-data",
     "/mcp/",
+    "/video-render",
+    "/materials",
 )
 # 登录与验证码：按 IP 独立限速，防爆破与刷验证码
 _LOGIN_RATE_PATHS = {"/auth/login", "/auth/captcha", "/auth/register"}
@@ -361,17 +379,28 @@ async def request_context_middleware(request: Request, call_next):
     except Exception:
         pass  # 指标不能阻断请求
 
-    # 审计：只记写操作且成功（<400）的请求；失败已有错误包络与日志
-    if audit_store.should_audit(request.method, request.url.path) and response.status_code < 400:
+    # 审计：只记写操作且成功（<400）的请求；知识库操作额外记录失败请求（额度不足/并发/参数错误等）。
+    # 审计写库是同步 I/O，放到线程池执行，避免阻塞事件循环（SSE 流与并发请求会卡顿）
+    path = request.url.path
+    is_knowledge_op = path.startswith("/knowledge")
+    if audit_store.should_audit(request.method, path) and (
+        response.status_code < 400 or is_knowledge_op
+    ):
         user = getattr(request.state, "user", None)
-        audit_store.record(
-            user_id=str(getattr(user, "id", "") or ""),
-            username=str(getattr(user, "username", "") or ""),
-            method=request.method,
-            path=request.url.path,
-            status_code=response.status_code,
-            request_id=request_id,
-        )
+        audit_args = {
+            "user_id": str(getattr(user, "id", "") or ""),
+            "username": str(getattr(user, "username", "") or ""),
+            "method": request.method,
+            "path": path,
+            "status_code": response.status_code,
+            "request_id": request_id,
+            "action": str(getattr(request.state, "audit_action", "") or ""),
+            "detail": getattr(request.state, "audit_detail", None),
+        }
+        try:
+            await asyncio.to_thread(audit_store.record, **audit_args)
+        except Exception:
+            pass  # 审计失败不能影响业务响应
     return response
 
 
@@ -437,7 +466,8 @@ async def rate_limit_middleware(request: Request, call_next):
         limit = int(settings.write_rate_limit_per_min)
         bucket = f"write:ip:{client}"
     if limit > 0:
-        allowed, retry_after = rate_limiter.hit(bucket, limit)
+        # 限流计数可能走同步 Redis / 进程锁：放线程池执行，避免阻塞事件循环
+        allowed, retry_after = await asyncio.to_thread(rate_limiter.hit, bucket, limit)
         if not allowed:
             logger.warning("rate limited path=%s client=%s", path, client)
             retry_message = f"请求过于频繁，请 {retry_after} 秒后再试"
@@ -457,6 +487,9 @@ async def rate_limit_middleware(request: Request, call_next):
 async def body_size_middleware(request: Request, call_next):
     """拦截超大请求体：只按声明的 Content-Length 判断，不额外读取请求流。"""
     limit = int(get_settings().max_request_bytes)
+    # 素材上传按素材自身限制（视频 200MB / 图片 20MB）在接口内流式校验，不受全局请求体上限约束
+    if request.url.path.startswith("/materials/upload"):
+        limit = material_analysis.MAX_VIDEO_BYTES + 1024 * 1024
     declared = request.headers.get("content-length")
     if limit > 0 and declared:
         try:
@@ -499,7 +532,7 @@ _PUBLIC_PATHS = {
 }
 if _DOCS_ENABLED:
     _PUBLIC_PATHS |= {"/docs", "/redoc", "/openapi.json"}
-_PUBLIC_PREFIXES = ("/assets/", "/static/", "/share/", "/im/webhook/")
+_PUBLIC_PREFIXES = ("/assets/", "/static/", "/share/", "/review/", "/im/webhook/")
 
 # 登录态用的 HttpOnly Cookie：令牌不再必须落在 localStorage，降低 XSS 窃取风险
 _AUTH_COOKIE = "ad_agent_token"
@@ -544,7 +577,8 @@ async def auth_guard_middleware(request: Request, call_next):
         or _bearer_token(request.headers.get("Authorization"))
         or request.cookies.get(_AUTH_COOKIE, "").strip()
     )
-    user = auth_store.user_from_token(token)
+    # 令牌校验会查库/查 Redis 缓存（同步 I/O）：放线程池，避免阻塞事件循环
+    user = await asyncio.to_thread(auth_store.user_from_token, token)
     if user is None:
         # Prometheus 抓取：不允许匿名，但可用 API_TOKEN / SETTINGS_TOKEN 作为 Bearer
         if path == "/prometheus/metrics":
@@ -828,6 +862,8 @@ class FollowupClickRequest(BaseModel):
 
 class ModelProfileUpdate(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
+    # 改名前的配置名：用于按旧名称找回已保存的 API Key，避免改名保存时密钥丢失
+    original_name: str | None = Field(default=None, max_length=64)
     base_url: str = Field(..., max_length=255)
     model: str = Field(..., max_length=128)
     api_key: str | None = Field(default=None, max_length=255, description="留空表示不修改")
@@ -837,6 +873,20 @@ class ModelProfileUpdate(BaseModel):
     credit_weight: float = Field(default=1.0, ge=0.1, le=20.0)
     # 支持能力：text 文本对话 / vision 图片视觉 / video 视频理解；不传沿用已保存值或默认 text
     capabilities: list[str] | None = Field(default=None, max_length=3)
+
+
+class ModelKeyUpdate(BaseModel):
+    """填写模型 API Key 后立即保存，不需要等整页设置保存。"""
+
+    name: str = Field(..., min_length=1, max_length=64)
+    api_key: str = Field(..., min_length=1, max_length=255)
+
+
+class WebSearchKeyUpdate(BaseModel):
+    """填写联网搜索 API Key 后立即保存（不下发、不回显完整密钥）。"""
+
+    provider: str = Field(default="", max_length=32)
+    api_key: str = Field(..., min_length=1, max_length=255)
 
 
 class ModelListRequest(BaseModel):
@@ -1281,6 +1331,130 @@ def root() -> dict[str, Any]:
     }
 
 
+@app.get("/examples")
+def read_examples() -> dict[str, Any]:
+    """首页推荐问题示例（与前端 FALLBACK_EXAMPLES 保持一致，供无前端构建/外部调用方使用）。"""
+    return {
+        "items": [
+            {
+                "label": "上周计划消耗与线索成本",
+                "question": "上周各计划的消耗和线索成本是多少",
+                "category": "normal",
+            },
+            {
+                "label": "找出线索成本异常",
+                "question": "最近 7 天有没有线索成本异常的计划",
+                "category": "anomaly",
+            },
+            {
+                "label": "渠道点击率对比",
+                "question": "最近 7 天各渠道的点击率对比怎么样",
+                "category": "normal",
+            },
+            {
+                "label": "投产比最差的计划",
+                "question": "上周投产比最差的三个计划是哪些",
+                "category": "normal",
+            },
+        ]
+    }
+
+
+# ---------------------------------------------------------------- 自定义流程（Playbook）
+class PlaybookCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=40)
+    steps: list[str] = Field(..., min_length=1, max_length=10)
+    keywords: list[str] | None = Field(default=None, max_length=12)
+
+
+class PlaybookUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=40)
+    steps: list[str] | None = Field(default=None, min_length=1, max_length=10)
+    keywords: list[str] | None = Field(default=None, max_length=12)
+    enabled: bool | None = None
+
+
+@app.get("/playbooks", dependencies=[Depends(require_api_token)])
+def read_playbooks(
+    scope: Literal["mine", "all"] = Query(default="mine"),
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """流程列表；管理员传 scope=all 可查看全部账号的流程。"""
+    include_all = scope == "all" and (
+        not get_settings().auth_enabled or auth_store.is_admin_role(user.role)
+    )
+    return {"items": playbooks.list_playbooks(user.id, include_all=include_all)}
+
+
+@app.post("/playbooks", dependencies=[Depends(require_api_token)], status_code=201)
+def create_playbook_route(
+    payload: PlaybookCreateRequest, user_id: str = Depends(memory_user)
+) -> dict[str, Any]:
+    """新建/同名覆盖一个自定义流程。"""
+    try:
+        item = playbooks.create_playbook(
+            payload.name,
+            payload.steps,
+            keywords=payload.keywords or [],
+            owner_id=user_id,
+            source="api",
+        )
+    except playbooks.PlaybookError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item}
+
+
+@app.put("/playbooks/{playbook_id}", dependencies=[Depends(require_api_token)])
+def update_playbook_route(
+    playbook_id: str,
+    payload: PlaybookUpdateRequest,
+    user_id: str = Depends(memory_user),
+) -> dict[str, Any]:
+    try:
+        item = playbooks.update_playbook(
+            playbook_id,
+            name=payload.name,
+            steps=payload.steps,
+            keywords=payload.keywords,
+            enabled=payload.enabled,
+            owner_id=user_id,
+        )
+    except playbooks.PlaybookError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(status_code=404, detail="流程不存在")
+    return {"item": item}
+
+
+@app.delete("/playbooks/{playbook_id}", dependencies=[Depends(require_api_token)])
+def delete_playbook_route(
+    playbook_id: str, user_id: str = Depends(memory_user)
+) -> dict[str, Any]:
+    if not playbooks.delete_playbook(playbook_id, owner_id=user_id):
+        raise HTTPException(status_code=404, detail="流程不存在")
+    return {"ok": True, "id": playbook_id}
+
+
+@app.post("/playbooks/{playbook_id}/run", dependencies=[Depends(require_api_token)])
+def run_playbook_route(
+    playbook_id: str, user_id: str = Depends(memory_user)
+) -> dict[str, Any]:
+    """手动执行一个流程：逐步跑完并返回合成报告（同步接口，耗时随步骤数增长）。"""
+    _require_credits(user_id)
+    item = playbooks.get_playbook(playbook_id, owner_id=user_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="流程不存在")
+    if not item.get("enabled", True):
+        raise HTTPException(status_code=400, detail="流程已停用")
+    try:
+        result = playbooks.run_playbook(item, user_id=user_id)
+    except InsufficientCreditsError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+    except CreditStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return public_response(result)
+
+
 @app.get("/usage/summary")
 def usage_summary(
     days: int = Query(default=7, ge=1, le=30),
@@ -1716,7 +1890,8 @@ def digest_send(frequency: str = Query(default="")) -> dict[str, Any]:
     try:
         return report_digest.run_digest(frequency or None)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=f"简报发送失败：{exc}") from exc
+        logger.exception("report digest send failed")
+        raise HTTPException(status_code=503, detail="简报发送失败，请稍后重试") from exc
 
 
 @app.get("/metrics", dependencies=[Depends(require_api_token)])
@@ -1742,7 +1917,8 @@ def dashboard_summary(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"看板数据查询失败：{exc}") from exc
+        logger.exception("dashboard summary failed")
+        raise HTTPException(status_code=503, detail="看板数据查询失败，请稍后重试") from exc
 
 
 @app.get("/eval/summary", dependencies=[Depends(require_api_token), Depends(require_admin)])
@@ -1751,7 +1927,8 @@ def eval_summary() -> dict[str, Any]:
     try:
         return eval_report.load_summary()
     except Exception as exc:  # pragma: no cover - 兜底
-        raise HTTPException(status_code=500, detail=f"评估报告读取失败：{exc}") from exc
+        logger.exception("eval summary load failed")
+        raise HTTPException(status_code=500, detail="评估报告读取失败，请稍后重试") from exc
 
 
 @app.get("/eval/cases/suggestion", dependencies=[Depends(require_api_token)])
@@ -1905,12 +2082,25 @@ def read_pending_knowledge() -> dict[str, Any]:
     return {"items": [_knowledge_payload(doc) for doc in knowledge.list_pending()]}
 
 
+def _audit_knowledge(request: Request, action: str, detail: dict[str, Any]) -> None:
+    """给知识库写操作挂上审计动作与详情，响应结束后由中间件统一落库。"""
+    request.state.audit_action = action
+    request.state.audit_detail = detail
+
+
 @app.post("/knowledge/pending/{name}/approve", dependencies=[Depends(require_settings_token)])
-def approve_pending_knowledge(name: str) -> dict[str, Any]:
+def approve_pending_knowledge(name: str, request: Request) -> dict[str, Any]:
     """审核通过：移入正式知识库，之后才会被 select_knowledge 选中。"""
     from app.core import knowledge_consolidate
 
+    detail: dict[str, Any] = {
+        "operation": "通过待审核知识",
+        "name": name,
+        "summary": f"通过待审核知识「{name}」",
+    }
+    _audit_knowledge(request, "knowledge_manage", detail)
     if knowledge_consolidate.is_running():
+        detail["summary"] = f"通过待审核知识「{name}」失败：AI 整合进行中"
         raise HTTPException(
             status_code=409,
             detail="AI 整合进行中，暂不能通过待审核知识，请等待整合完成后再试",
@@ -1918,34 +2108,59 @@ def approve_pending_knowledge(name: str) -> dict[str, Any]:
     try:
         doc = knowledge.approve_pending(name)
     except FileNotFoundError as exc:
+        detail["summary"] = f"通过待审核知识「{name}」失败：{exc}"
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except FileExistsError as exc:
+        detail["summary"] = f"通过待审核知识「{name}」失败：{exc}"
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
+        detail["summary"] = f"通过待审核知识「{name}」失败：{exc}"
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    detail.update({"title": doc.title, "auto": bool(doc.auto), "summary": f"通过待审核知识「{doc.title}」"})
     return {"ok": True, "item": _knowledge_payload(doc)}
 
 
 @app.delete("/knowledge/pending/{name}", dependencies=[Depends(require_settings_token)])
-def reject_pending_knowledge(name: str) -> dict[str, Any]:
+def reject_pending_knowledge(name: str, request: Request) -> dict[str, Any]:
     """丢弃待审核知识，不进入正式库。"""
+    detail: dict[str, Any] = {
+        "operation": "丢弃待审核知识",
+        "name": name,
+        "summary": f"丢弃待审核知识「{name}」",
+    }
+    _audit_knowledge(request, "knowledge_manage", detail)
     try:
         knowledge.delete_pending(name)
     except FileNotFoundError as exc:
+        detail["summary"] = f"丢弃待审核知识「{name}」失败：{exc}"
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
+        detail["summary"] = f"丢弃待审核知识「{name}」失败：{exc}"
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @app.delete("/knowledge/{name}", dependencies=[Depends(require_settings_token)])
-def delete_auto_knowledge(name: str) -> dict[str, Any]:
+def delete_auto_knowledge(name: str, request: Request) -> dict[str, Any]:
     """删除已启用的自动知识；静态行业知识不可通过接口删除。"""
+    title = next(
+        (doc.title for doc in knowledge.load_knowledge() if doc.name == name),
+        name,
+    )
+    detail: dict[str, Any] = {
+        "operation": "删除自动知识",
+        "name": name,
+        "title": title,
+        "summary": f"删除自动知识「{title}」",
+    }
+    _audit_knowledge(request, "knowledge_manage", detail)
     try:
         knowledge.delete_auto(name)
     except FileNotFoundError as exc:
+        detail["summary"] = f"删除自动知识「{title}」失败：{exc}"
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
+        detail["summary"] = f"删除自动知识「{title}」失败：{exc}"
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
@@ -1963,35 +2178,152 @@ class KnowledgeWebLearnMode(BaseModel):
 
 
 @app.post("/knowledge/web-learn/mode", dependencies=[Depends(require_settings_token)])
-def set_knowledge_web_learn_mode(payload: KnowledgeWebLearnMode) -> dict[str, Any]:
+def set_knowledge_web_learn_mode(payload: KnowledgeWebLearnMode, request: Request) -> dict[str, Any]:
     """切换 AI 学习获取外部数据的方式：联网检索 / AI 自身推荐链接（不消耗学习次数）。"""
     from app.core import knowledge_web_learn
 
-    return knowledge_web_learn.set_online(payload.online)
+    mode_label = "联网检索" if payload.online else "AI 能力推荐链接"
+    detail: dict[str, Any] = {
+        "operation": "切换 AI 学习方式",
+        "online": bool(payload.online),
+        "mode": mode_label,
+        "summary": f"AI 学习方式切换为「{mode_label}」",
+    }
+    _audit_knowledge(request, "knowledge_learn_mode", detail)
+    result = knowledge_web_learn.set_online(payload.online)
+    detail["ready"] = bool(result.get("ready", False)) if isinstance(result, dict) else False
+    return result
 
 
 @app.post("/knowledge/web-learn/run", dependencies=[Depends(require_settings_token)])
 def run_knowledge_web_learn(request: Request) -> dict[str, Any]:
-    """触发一次 AI 外部学习：AI 自动检索网站、筛选较新的新媒体电商知识并写入待审核区。"""
+    """触发一次 AI 外部学习：AI 自动检索网站、筛选较新的新媒体电商知识并写入已启用知识库。"""
     from app.core import knowledge_web_learn
 
     actor = _request_user(request)
     owner = actor.id if actor is not None else ""
+    before = knowledge_web_learn.status()
+    mode_label = "联网检索" if before.get("online") else "AI 能力推荐链接"
+    detail: dict[str, Any] = {
+        "operation": "触发 AI 学习",
+        "mode": mode_label,
+        "status": "running",
+        "summary": f"触发 AI 学习（{mode_label}）",
+    }
+    _audit_knowledge(request, "knowledge_learn", detail)
     if owner:
-        _require_credits(owner)
+        try:
+            _require_credits(owner)
+        except HTTPException as exc:
+            detail.update(
+                {
+                    "status": "failed",
+                    "code": "insufficient_credits",
+                    "error": str(exc.detail),
+                    "summary": f"触发 AI 学习失败：{exc.detail}",
+                }
+            )
+            raise
     try:
-        return knowledge_web_learn.learn(owner=owner)
+        result = knowledge_web_learn.learn(owner=owner)
     except knowledge_web_learn.WebLearnError as exc:
+        detail.update(
+            {
+                "status": "failed",
+                "code": exc.code,
+                "error": str(exc),
+                "summary": f"触发 AI 学习失败：{exc}",
+            }
+        )
         status_code = {"rate_limited": 429, "busy": 409}.get(exc.code, 400)
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
+    quota = result.get("quota") if isinstance(result.get("quota"), dict) else {}
+    items = result.get("items") if isinstance(result.get("items"), list) else []
+    titles = [str(item.get("title") or "").strip() for item in items if isinstance(item, dict)]
+    titles = [title for title in titles if title]
+    learned = int(result.get("learned") or 0)
+    if result.get("cancelled"):
+        cancelled_reason = str(result.get("cancelled_reason") or "")
+        if cancelled_reason == "timeout":
+            status_text = "timeout"
+            summary = "AI 学习超过 1 小时，已强制退出暂停（本次未写入知识，点击额度已消耗）"
+        else:
+            status_text = "cancelled"
+            summary = "AI 学习已手动暂停（本次未写入知识，点击额度已消耗）"
+    elif learned > 0:
+        status_text = "success"
+        summary = f"AI 学习完成：新增 {learned} 条已启用知识（{'、'.join(titles)}）"
+    else:
+        status_text = "no_result"
+        summary = f"AI 学习完成：未新增知识（{result.get('message') or '无可用新资料'}）"
+    remaining_bits = []
+    if quota:
+        remaining_bits.append(
+            f"本周剩余 {quota.get('weekly_remaining', quota.get('weekly_remaining_after', '—'))} 次"
+        )
+        remaining_bits.append(
+            f"本月剩余 {quota.get('monthly_remaining', quota.get('monthly_remaining_after', '—'))} 次"
+        )
+    if remaining_bits:
+        summary += "；" + "，".join(remaining_bits)
+    detail.update(
+        {
+            "status": status_text,
+            "result": "cancelled" if result.get("cancelled") else ("learned" if learned else "no_result"),
+            "cancelled": bool(result.get("cancelled")),
+            "cancelled_reason": str(result.get("cancelled_reason") or ""),
+            "learned": learned,
+            "titles": titles,
+            "items": [
+                {"name": str(item.get("name") or ""), "title": str(item.get("title") or "")}
+                for item in items
+                if isinstance(item, dict)
+            ],
+            "mode": mode_label,
+            "queries": [str(q) for q in (result.get("queries") or [])][:5]
+            if isinstance(result.get("queries"), list)
+            else [],
+            "links": [str(u) for u in (result.get("links") or [])][:5]
+            if isinstance(result.get("links"), list)
+            else [],
+            "sources_found": int(result.get("sources_found") or 0),
+            "pages_read": int(result.get("pages_read") or 0),
+            "message": str(result.get("message") or ""),
+            "weekly_remaining": quota.get("weekly_remaining"),
+            "monthly_remaining": quota.get("monthly_remaining"),
+            "summary": summary,
+        }
+    )
+    return result
+
 
 @app.post("/knowledge/web-learn/cancel", dependencies=[Depends(require_settings_token)])
-def cancel_knowledge_web_learn() -> dict[str, Any]:
+def cancel_knowledge_web_learn(request: Request) -> dict[str, Any]:
     """手动暂停正在执行的 AI 学习；已消耗的点击额度不退回。"""
     from app.core import knowledge_web_learn
 
-    return knowledge_web_learn.request_cancel()
+    before = knowledge_web_learn.status()
+    detail: dict[str, Any] = {
+        "operation": "手动暂停 AI 学习",
+        "running_before": bool(before.get("running")),
+        "summary": "请求手动暂停 AI 学习",
+    }
+    _audit_knowledge(request, "knowledge_learn_pause", detail)
+    result = knowledge_web_learn.request_cancel()
+    paused = bool(result.get("ok"))
+    detail.update(
+        {
+            "paused": paused,
+            "message": str(result.get("message") or ""),
+            "summary": (
+                f"已发出手动暂停请求：{result.get('message')}"
+                if paused
+                else f"暂停请求未生效：{result.get('message')}"
+            ),
+        }
+    )
+    return result
 
 
 class KnowledgeConsolidateItem(BaseModel):
@@ -2011,25 +2343,63 @@ def preview_knowledge_consolidate(request: Request) -> dict[str, Any]:
     """调用大模型生成自动知识整合方案（只预览，不改动知识库）。"""
     from app.core import knowledge_consolidate
 
+    detail: dict[str, Any] = {
+        "operation": "AI 整合知识预览",
+        "summary": "发起 AI 整合知识预览",
+    }
+    _audit_knowledge(request, "knowledge_consolidate", detail)
     actor = _request_user(request)
     owner = actor.id if actor is not None else ""
     if owner:
         _require_credits(owner)
     try:
-        return knowledge_consolidate.preview(owner=owner)
+        result = knowledge_consolidate.preview(owner=owner)
     except knowledge_consolidate.ConsolidateError as exc:
+        detail["summary"] = f"AI 整合知识预览失败：{exc}"
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    before = result.get("before_count") if isinstance(result, dict) else None
+    after = result.get("after_count") if isinstance(result, dict) else None
+    detail.update(
+        {
+            "before_count": before,
+            "after_count": after,
+            "summary": f"AI 整合知识预览完成：{before} 条合并为 {after} 条（仅预览，未改动）",
+        }
+    )
+    return result
 
 
 @app.post("/knowledge/consolidate/apply", dependencies=[Depends(require_settings_token)])
-def apply_knowledge_consolidate(payload: KnowledgeConsolidateApply) -> dict[str, Any]:
+def apply_knowledge_consolidate(payload: KnowledgeConsolidateApply, request: Request) -> dict[str, Any]:
     """应用确认后的整合方案：改写合并后的自动知识并删除被合并的冗余条目（改动前自动备份）。"""
     from app.core import knowledge_consolidate
 
+    names = [item.name for item in payload.items]
+    detail: dict[str, Any] = {
+        "operation": "应用 AI 整合方案",
+        "items": names[:30],
+        "summary": f"应用 AI 整合方案：{len(names)} 条",
+    }
+    _audit_knowledge(request, "knowledge_consolidate", detail)
     try:
-        return knowledge_consolidate.apply([item.model_dump() for item in payload.items])
+        result = knowledge_consolidate.apply([item.model_dump() for item in payload.items])
     except knowledge_consolidate.ConsolidateError as exc:
+        detail["summary"] = f"应用 AI 整合方案失败：{exc}"
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if isinstance(result, dict):
+        detail.update(
+            {
+                "removed": result.get("removed"),
+                "updated": result.get("updated"),
+                "unchanged": result.get("unchanged"),
+                "backup": result.get("backup"),
+                "summary": (
+                    f"应用 AI 整合方案完成：更新 {result.get('updated', 0)} 条、"
+                    f"删除 {result.get('removed', 0)} 条、未变 {result.get('unchanged', 0)} 条"
+                ),
+            }
+        )
+    return result
 
 
 @app.post("/skills", dependencies=[Depends(require_settings_token)])
@@ -2138,6 +2508,1080 @@ def delete_skill(name: str) -> dict[str, Any]:
     if not trash_skill(name):
         raise HTTPException(status_code=404, detail="技能不存在")
     return {"items": list_skills()}
+
+
+# ---------------------------------------------------------------- 视频渲染（分镜 JSON → 渲染 → 校验）
+class VideoRenderStoryboardRequest(BaseModel):
+    storyboard: dict[str, Any]
+    # 素材目录（相对 config/video_render，留空使用默认 assets 目录）
+    asset_dir: str = ""
+    # 多尺寸套件：可选 ["9:16", "4:5", "1:1", "16:9"]，留空按分镜原画幅渲染
+    aspects: list[str] = Field(default_factory=list)
+
+
+class VideoRenderPreflightRequest(BaseModel):
+    storyboard: dict[str, Any] | None = None
+    template: str = ""
+    asset_dir: str = ""
+    platform: str = "douyin"
+
+
+class VideoRenderSaveRequest(BaseModel):
+    storyboard: dict[str, Any]
+    name: str = ""
+
+
+class VideoStoryboardGenerateRequest(BaseModel):
+    product: str
+    selling_points: Any = ""
+    audience: str = ""
+    brand_name: str = ""
+    platform: str = "douyin"
+    aspect: str = "9:16"
+    duration: int = 30
+    scene_count: int = 5
+    tone: str = "高能种草"
+    offer: str = ""
+    cta: str = ""
+    extra: str = ""
+
+
+class VideoBrandSaveRequest(BaseModel):
+    id: str = ""
+    name: str
+    logo: str = ""
+    logo_position: str = "top-left"
+    logo_scale: float = 0.12
+    logo_opacity: float = 1.0
+    watermark_text: str = ""
+    watermark_opacity: float = 0.22
+    brand_color: str = "#2563EB"
+    disclaimer: str = ""
+    outro: dict[str, Any] = Field(default_factory=dict)
+
+
+class VideoStoryboardOptimizeRequest(BaseModel):
+    storyboard: dict[str, Any]
+    instruction: str = ""
+    mode: str = "optimize"
+
+
+class VideoAutoProduceRequest(BaseModel):
+    prompt: str = ""
+    product: str = ""
+    selling_points: Any = ""
+    audience: str = ""
+    brand_name: str = ""
+    platform: str = "auto"
+    aspect: str = ""
+    duration: int | None = None
+    scene_count: int | None = None
+    tone: str = ""
+    offer: str = ""
+    cta: str = ""
+    extra: str = ""
+    brand_id: str = "auto"
+    use_brand: bool = True
+    voice: str = "auto"
+    polish: bool = True
+    auto_render: bool = True
+
+
+class VideoAutoEditRequest(BaseModel):
+    storyboard: dict[str, Any]
+    materials: list[str] = Field(default_factory=list)
+    platform: str = "douyin"
+    transition: str = "fade"
+    source_volume: float | None = None
+    brand_id: str = "auto"
+    voice: str = "auto"
+    bgm: str = "auto"
+    bgm_keyword: str = ""
+    tone: str = "高能种草"
+    auto_render: bool = False
+
+
+class VideoQualityCheckRequest(BaseModel):
+    storyboard: dict[str, Any] | None = None
+    template: str = ""
+    asset_dir: str = ""
+    platform: str = "douyin"
+    job_id: str = ""
+    file: str = ""
+
+
+class VideoRenderMatrixRequest(BaseModel):
+    storyboard: dict[str, Any] | None = None
+    template: str = ""
+    variables: list[dict[str, Any]] = Field(default_factory=list)
+    aspects: list[str] = Field(default_factory=list)
+    asset_dir: str = ""
+
+
+class VideoRenderBatchRequest(BaseModel):
+    storyboards: list[dict[str, Any]] = Field(default_factory=list)
+    # 也可以指定 config/video_render 内的分镜目录，批量读取其中的 *.json
+    directory: str = ""
+    asset_dir: str = ""
+    names: list[str] = Field(default_factory=list)
+
+
+class VideoReviewShareRequest(BaseModel):
+    title: str = ""
+    note: str = ""
+    expires_days: int = 7
+    password: str = ""
+
+
+class VideoPerformanceRequest(BaseModel):
+    job_id: str
+    file: str = ""
+    platform: str = "douyin"
+    date_start: str = ""
+    date_end: str = ""
+    note: str = ""
+    impressions: Any = 0
+    clicks: Any = 0
+    conversions: Any = 0
+    spend: Any = 0
+    revenue: Any = 0
+
+
+class VideoReviewFeedbackRequest(BaseModel):
+    reviewer: str = ""
+    decision: str = "approve"
+    comment: str = ""
+
+
+def _video_render_base_dir(asset_dir: str) -> Path | None:
+    try:
+        return video_render.resolve_asset_dir(asset_dir)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _video_render_manifest_payload(manifest: dict[str, Any]) -> dict[str, Any]:
+    """把 manifest 补上下载地址与对外输出目录，统一单条/批量/查询接口的返回结构。"""
+    job_id = str(manifest.get("job_id") or "")
+    output_dir = str(manifest.get("output_dir") or job_id)
+    items: list[dict[str, Any]] = []
+    for item in manifest.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        payload = dict(item)
+        file_name = str(item.get("file") or "")
+        payload["download_url"] = (
+            f"/video-render/jobs/{job_id}/videos/{quote(file_name)}" if file_name else ""
+        )
+        items.append(payload)
+    return {
+        "ok": bool(items) and all(bool(item.get("ok")) for item in items),
+        "job_id": job_id,
+        "created_at": manifest.get("created_at", ""),
+        "schema_version": manifest.get("schema_version", video_render.SCHEMA_VERSION),
+        "summary": manifest.get("summary") or {"total": 0, "ok": 0, "failed": 0},
+        "output_dir": f"config/video_render/output/{output_dir}",
+        "items": items,
+    }
+
+
+@app.get("/video-render/status", dependencies=[Depends(require_api_token)])
+def read_video_render_status() -> dict[str, Any]:
+    """视频渲染能力状态：ffmpeg / 字体 / TTS 可用性、投放平台预设与限制说明。"""
+    video_render.ensure_dirs()
+    payload = video_render.status()
+    payload["platforms"] = video_studio.list_platforms()
+    payload["compliance_word_count"] = len(video_studio.COMPLIANCE_TERMS)
+    payload["storyboard_tones"] = video_script.TONE_OPTIONS
+    return payload
+
+
+@app.get("/video-render/platforms", dependencies=[Depends(require_api_token)])
+def read_video_render_platforms() -> dict[str, Any]:
+    """投放平台预设（画幅、时长、体积、安全区）与可选多尺寸画幅。"""
+    return {
+        "platforms": video_studio.list_platforms(),
+        "aspects": [
+            {"value": key, "width": size[0], "height": size[1], "tag": video_render.ASPECT_TAGS[key]}
+            for key, size in video_render.ASPECT_SIZES.items()
+        ],
+    }
+
+
+@app.post("/video-render/storyboard/generate", dependencies=[Depends(require_api_token)])
+def generate_video_storyboard(
+    payload: VideoStoryboardGenerateRequest, request: Request
+) -> dict[str, Any]:
+    """AI 生成分镜：按商品简报调用当前模型生成可编辑、可渲染的分镜草稿。"""
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "AI 生成分镜",
+        "product": payload.product[:80],
+        "platform": payload.platform,
+        "aspect": payload.aspect,
+        "duration": payload.duration,
+    }
+    try:
+        return video_script.generate_storyboard(payload.model_dump(), owner=owner)
+    except video_script.VideoScriptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/video-render/storyboard/optimize", dependencies=[Depends(require_api_token)])
+def optimize_video_storyboard(
+    payload: VideoStoryboardOptimizeRequest, request: Request
+) -> dict[str, Any]:
+    """AI 优化分镜文案 / 一键合规修复：保留镜头结构、时长、素材与品牌/配音配置。"""
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "AI 优化分镜" if payload.mode != "fix" else "AI 合规修复",
+        "mode": payload.mode,
+        "scenes": len(payload.storyboard.get("scenes") or []),
+    }
+    try:
+        return video_script.optimize_storyboard(payload.model_dump(), owner=owner)
+    except video_script.VideoScriptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/video-render/auto-produce", dependencies=[Depends(require_api_token)])
+def auto_produce_video(payload: VideoAutoProduceRequest, request: Request) -> dict[str, Any]:
+    """AI 一键成片：一句话需求自动规划、生成/润色分镜、套品牌包、配音、配乐、修复预检并渲染。"""
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "AI 一键成片",
+        "prompt": (payload.prompt or payload.product or "")[:80],
+        "platform": payload.platform,
+        "brand_id": payload.brand_id,
+        "auto_render": payload.auto_render,
+    }
+    try:
+        return video_auto.auto_produce(payload.model_dump(), owner=owner)
+    except video_script.VideoScriptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/video-render/auto-edit", dependencies=[Depends(require_api_token)])
+def auto_edit_video_storyboard(
+    payload: VideoAutoEditRequest, request: Request
+) -> dict[str, Any]:
+    """按拍摄脚本从公司自拍素材自动粗剪（选段/起点/倍速/原声/配乐），可选自动渲染。"""
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "按脚本素材粗剪",
+        "scenes": len(payload.storyboard.get("scenes") or []),
+        "materials": len(payload.materials),
+        "platform": payload.platform,
+        "auto_render": payload.auto_render,
+    }
+    try:
+        return video_edit.auto_edit(payload.model_dump())
+    except (video_edit.VideoEditError, video_render.VideoRenderError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/video-render/quality-check", dependencies=[Depends(require_api_token)])
+def check_video_quality(payload: VideoQualityCheckRequest, request: Request) -> dict[str, Any]:
+    """视频质量检测：对分镜做渲染前评估，或对已渲染成片做实测检测 + 脚本综合评估。"""
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "视频质量检测",
+        "job_id": payload.job_id,
+        "platform": payload.platform,
+    }
+    if payload.job_id.strip():
+        try:
+            return video_quality.evaluate_rendered_job(
+                payload.job_id, file=payload.file, platform=payload.platform
+            )
+        except video_quality.QualityError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    base_dir: Path | None = None
+    try:
+        if payload.template.strip():
+            storyboard: dict[str, Any] | None = video_studio.load_template(payload.template)
+            base_dir = _video_render_base_dir(payload.asset_dir) or video_render.STORYBOARD_DIR
+        else:
+            storyboard = payload.storyboard
+        if not isinstance(storyboard, dict):
+            raise HTTPException(status_code=400, detail="请提供 storyboard、template 或 job_id")
+        if payload.asset_dir:
+            base_dir = _video_render_base_dir(payload.asset_dir)
+        preflight = video_studio.preflight_storyboard(
+            storyboard, platform=payload.platform, base_dir=base_dir
+        )
+        quality = preflight.get("quality") or {}
+        return {
+            **quality,
+            "mode": "storyboard",
+            "preflight": {
+                key: preflight.get(key)
+                for key in (
+                    "ok",
+                    "publishable",
+                    "verdict",
+                    "score",
+                    "errors",
+                    "warnings",
+                    "checks",
+                    "platform",
+                    "compliance",
+                )
+            },
+        }
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/video-render/assets", dependencies=[Depends(require_api_token)])
+def read_video_render_assets(kind: str = "all", keyword: str = "") -> dict[str, Any]:
+    """视频工坊素材库：列出 assets 下的图片 / 视频 / 音频及体积上限。"""
+    try:
+        return video_studio.list_assets(kind=kind, keyword=keyword)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/video-render/assets", dependencies=[Depends(require_api_token)])
+def upload_video_render_asset(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    """上传图片 / 视频 / 音频到工坊素材库（图片≤20MB、视频≤120MB、音频≤30MB）。"""
+    try:
+        item = video_studio.save_asset_stream(file.filename or "asset", file.file)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        try:
+            file.file.close()
+        except Exception:  # noqa: BLE001
+            pass
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "上传工坊素材",
+        "name": item.get("name"),
+        "kind": item.get("kind"),
+        "size_bytes": item.get("size_bytes"),
+    }
+    return {"item": item}
+
+
+@app.get("/video-render/assets/{filename}", dependencies=[Depends(require_api_token)])
+def read_video_render_asset(filename: str) -> FileResponse:
+    """读取 / 下载工坊素材库文件。"""
+    try:
+        path, media_type = video_studio.resolve_asset_file(filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="素材不存在") from exc
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, max-age=60"})
+
+
+@app.delete("/video-render/assets/{filename}", dependencies=[Depends(require_api_token)])
+def delete_video_render_asset(filename: str, request: Request) -> dict[str, Any]:
+    """删除工坊素材库中的素材（不影响已渲染成片）。"""
+    try:
+        result = video_studio.delete_asset(filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="素材不存在") from exc
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {"operation": "删除工坊素材", "name": result.get("name")}
+    return result
+
+
+@app.get("/video-render/brands", dependencies=[Depends(require_api_token)])
+def read_video_brand_presets() -> dict[str, Any]:
+    """品牌包预设列表（Logo / 水印 / 主色 / 免责声明 / 片尾）。"""
+    items = video_brand.list_brands()
+    return {"items": items, "count": len(items)}
+
+
+@app.post("/video-render/brands", dependencies=[Depends(require_api_token)])
+def save_video_brand_preset(payload: VideoBrandSaveRequest, request: Request) -> dict[str, Any]:
+    """新增或更新品牌包预设。"""
+    try:
+        item = video_brand.save_brand(payload.model_dump())
+    except video_brand.BrandNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except video_brand.BrandError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "operation": "保存品牌预设",
+        "id": item.get("id"),
+        "name": item.get("name"),
+    }
+    return {"item": item, "items": video_brand.list_brands()}
+
+
+@app.delete("/video-render/brands/{brand_id}", dependencies=[Depends(require_api_token)])
+def delete_video_brand_preset(brand_id: str, request: Request) -> dict[str, Any]:
+    """删除品牌包预设。"""
+    try:
+        video_brand.delete_brand(brand_id)
+    except video_brand.BrandNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except video_brand.BrandError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {"operation": "删除品牌预设", "id": brand_id}
+    return {"ok": True, "items": video_brand.list_brands()}
+
+
+@app.post("/video-render/preflight", dependencies=[Depends(require_api_token)])
+def preflight_video_render_storyboard(payload: VideoRenderPreflightRequest) -> dict[str, Any]:
+    """渲染前预检：平台规格、文字安全区、广告法高风险词、口播/BGM 与首镜钩子。"""
+    base_dir: Path | None = None
+    try:
+        if payload.template.strip():
+            storyboard: dict[str, Any] | None = video_studio.load_template(payload.template)
+            base_dir = _video_render_base_dir(payload.asset_dir) or video_render.STORYBOARD_DIR
+        else:
+            storyboard = payload.storyboard
+        if not isinstance(storyboard, dict):
+            raise HTTPException(status_code=400, detail="请提供 storyboard 或 template")
+        if payload.asset_dir:
+            base_dir = _video_render_base_dir(payload.asset_dir)
+        return video_studio.preflight_storyboard(
+            storyboard, platform=payload.platform, base_dir=base_dir
+        )
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/video-render/templates", dependencies=[Depends(require_api_token)])
+def read_video_render_templates() -> dict[str, Any]:
+    """分镜模板列表（config/video_render/storyboards/ 下的 *.json，含占位符与时长摘要）。"""
+    return {"items": video_studio.list_templates()}
+
+
+@app.get("/video-render/templates/{name}", dependencies=[Depends(require_api_token)])
+def read_video_render_template(name: str) -> dict[str, Any]:
+    """读取单个分镜模板原文（用于可视化编辑）。"""
+    try:
+        storyboard = video_studio.load_template(name)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "name": str(storyboard.get("name") or name),
+        "storyboard": storyboard,
+        "asset_dir": "storyboards",
+        "placeholders": video_studio.find_placeholders(storyboard),
+    }
+
+
+@app.post("/video-render/storyboards/save", dependencies=[Depends(require_api_token)])
+def save_video_render_storyboard(payload: VideoRenderSaveRequest, request: Request) -> dict[str, Any]:
+    """把可视化编辑器里的分镜校验后保存到 config/video_render/storyboards/（同名自动追加序号）。"""
+    try:
+        saved = video_studio.save_storyboard_file(payload.storyboard, payload.name)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {"mode": "save_storyboard", "name": saved["name"]}
+    return saved
+
+
+@app.post("/video-render/render-matrix", dependencies=[Depends(require_api_token)])
+def render_video_matrix(payload: VideoRenderMatrixRequest, request: Request) -> dict[str, Any]:
+    """模板变量批量：{{占位符}} 按变量表逐行替换后批量渲染，可叠加多尺寸画幅。"""
+    base_dir = _video_render_base_dir(payload.asset_dir)
+    try:
+        if payload.template.strip():
+            template = video_studio.load_template(payload.template)
+            if base_dir is None:
+                base_dir = video_render.STORYBOARD_DIR
+        elif isinstance(payload.storyboard, dict):
+            template = payload.storyboard
+        else:
+            raise HTTPException(status_code=400, detail="请提供 storyboard 或 template")
+        video_render.ensure_dirs()
+        manifest = video_studio.render_matrix(
+            template, payload.variables, aspects=payload.aspects, base_dir=base_dir
+        )
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "matrix",
+        "job_id": manifest.get("job_id"),
+        "rows": len(payload.variables),
+        "summary": manifest.get("summary") or {},
+    }
+    return _video_render_manifest_payload(manifest)
+
+
+@app.post("/video-render/storyboards/validate", dependencies=[Depends(require_api_token)])
+def validate_video_render_storyboard(payload: VideoRenderStoryboardRequest) -> dict[str, Any]:
+    """只校验分镜 JSON，不渲染。返回逐条中文错误与规范化摘要。"""
+    base_dir = _video_render_base_dir(payload.asset_dir)
+    checked = video_render.validate_storyboard(payload.storyboard, base_dir=base_dir)
+    return {
+        "ok": checked["ok"],
+        "errors": checked["errors"],
+        "warnings": checked["warnings"],
+        "storyboard": video_render.storyboard_summary(checked["storyboard"]),
+    }
+
+
+@app.post("/video-render/render", dependencies=[Depends(require_api_token)])
+def render_video_storyboard(payload: VideoRenderStoryboardRequest, request: Request) -> dict[str, Any]:
+    """渲染单条分镜并校验成片；分镜校验失败返回 400，成片校验失败在 items[0].validation 里给出。"""
+    base_dir = _video_render_base_dir(payload.asset_dir)
+    checked = video_render.validate_storyboard(payload.storyboard, base_dir=base_dir)
+    if not checked["ok"]:
+        raise HTTPException(
+            status_code=400, detail="分镜校验失败：" + "；".join(checked["errors"][:5])
+        )
+    video_render.ensure_dirs()
+    try:
+        aspects = video_render.validate_aspects(payload.aspects)
+        if aspects:
+            manifest = video_render.render_variants(payload.storyboard, aspects, base_dir=base_dir)
+        else:
+            manifest = video_render.render_single(payload.storyboard, base_dir=base_dir)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "variants" if payload.aspects else "single",
+        "job_id": manifest.get("job_id"),
+        "aspects": list(payload.aspects or []),
+        "summary": manifest.get("summary") or {},
+    }
+    return _video_render_manifest_payload(manifest)
+
+
+@app.post("/video-render/batch", dependencies=[Depends(require_api_token)])
+def render_video_batch(payload: VideoRenderBatchRequest, request: Request) -> dict[str, Any]:
+    """批量渲染分镜（storyboards 列表或 config/video_render 内的 directory），单条失败不影响其他分镜。"""
+    base_dir = _video_render_base_dir(payload.asset_dir)
+    entries: list[dict[str, Any]] = []
+    if payload.directory.strip():
+        try:
+            folder = video_render.resolve_storyboard_dir(payload.directory)
+        except video_render.VideoRenderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        entries = video_render.load_storyboards_dir(folder)
+        if not entries:
+            raise HTTPException(status_code=400, detail="分镜目录下没有可用的分镜 JSON")
+    elif payload.storyboards:
+        for index, storyboard in enumerate(payload.storyboards):
+            label = ""
+            if index < len(payload.names) and str(payload.names[index]).strip():
+                label = str(payload.names[index]).strip()
+            entries.append({"label": label, "storyboard": storyboard, "base_dir": base_dir})
+    else:
+        raise HTTPException(status_code=400, detail="请提供 storyboards 列表或 directory")
+    if len(entries) > video_render.MAX_BATCH_ITEMS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"单次批量最多 {video_render.MAX_BATCH_ITEMS} 条分镜，当前 {len(entries)} 条",
+        )
+    video_render.ensure_dirs()
+    try:
+        manifest = video_render.render_batch(entries, max_workers=2)
+    except video_render.VideoRenderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "batch",
+        "job_id": manifest.get("job_id"),
+        "summary": manifest.get("summary") or {},
+    }
+    return _video_render_manifest_payload(manifest)
+
+
+@app.get("/video-render/jobs", dependencies=[Depends(require_api_token)])
+def read_video_render_jobs(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+    """最近渲染任务列表（按创建时间倒序）。"""
+    return {"items": video_render.list_jobs(limit)}
+
+
+@app.get("/video-render/jobs/{job_id}", dependencies=[Depends(require_api_token)])
+def read_video_render_job(job_id: str) -> dict[str, Any]:
+    """单个渲染任务的完整结果（含每条分镜的校验明细与下载地址）。"""
+    manifest = video_render.get_job(job_id)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail="渲染任务不存在")
+    return _video_render_manifest_payload(manifest)
+
+
+@app.post("/video-render/jobs/{job_id}/validate", dependencies=[Depends(require_api_token)])
+def revalidate_video_render_job(job_id: str, request: Request) -> dict[str, Any]:
+    """对已有任务重新做一次成片校验并回写 manifest。"""
+    manifest = video_render.revalidate_job(job_id)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail="渲染任务不存在")
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "revalidate",
+        "job_id": job_id,
+        "summary": manifest.get("summary") or {},
+    }
+    return _video_render_manifest_payload(manifest)
+
+
+@app.get("/video-render/jobs/{job_id}/videos/{filename}", dependencies=[Depends(require_api_token)])
+def download_video_render_video(job_id: str, filename: str) -> FileResponse:
+    """下载/预览任务内的成片（仅允许 manifest 中登记的文件名）。"""
+    path = video_render.job_video_path(job_id, filename)
+    if path is None:
+        raise HTTPException(status_code=404, detail="成片不存在")
+    return FileResponse(path, media_type="video/mp4")
+
+
+@app.post("/video-render/jobs/{job_id}/review-share", dependencies=[Depends(require_api_token)])
+def create_video_review_share(
+    job_id: str,
+    request: Request,
+    payload: VideoReviewShareRequest | None = None,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """为渲染任务生成免登录审片链接（默认 7 天有效，可选访问密码）。"""
+    body = payload or VideoReviewShareRequest()
+    owner_name = _user_names().get(user.id, user.username)
+    try:
+        meta = video_review.create_review_share(
+            job_id,
+            owner_id=user.id,
+            owner_name=owner_name,
+            title=body.title,
+            note=body.note,
+            expires_days=body.expires_days,
+            password=body.password,
+        )
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "review_share",
+        "job_id": job_id,
+        "title": meta.get("title"),
+        "expires_at": meta.get("expires_at"),
+    }
+    return {"share": meta}
+
+
+@app.get("/video-render/reviews", dependencies=[Depends(require_api_token)])
+def read_video_review_shares(
+    job_id: str = Query(default="", max_length=80),
+) -> dict[str, Any]:
+    """审片分享列表（带评审意见与访问次数），可按渲染任务过滤。"""
+    return {"items": video_review.list_review_shares(job_id)}
+
+
+@app.delete("/video-render/reviews/{token}", dependencies=[Depends(require_api_token)])
+def revoke_video_review_share(
+    token: str,
+    request: Request,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """撤销审片链接（创建人或管理员）。"""
+    auth_on = get_settings().auth_enabled
+    global_admin = (not auth_on) or auth_store.is_super_admin(user.role)
+    allowed_owner_ids: set[str] | None = None
+    if auth_on and not global_admin and auth_store.is_admin_role(user.role):
+        allowed_owner_ids = _org_scope_ids(user)
+    try:
+        ok = video_review.revoke_review_share(
+            token,
+            owner_id=user.id,
+            is_admin=global_admin,
+            allowed_owner_ids=allowed_owner_ids,
+        )
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="审片链接不存在")
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {"mode": "review_revoke", "token_prefix": token[:8]}
+    return {"ok": True}
+
+
+@app.get("/video-render/jobs/{base_job_id}/compare/{target_job_id}", dependencies=[Depends(require_api_token)])
+def compare_video_render_jobs(base_job_id: str, target_job_id: str) -> dict[str, Any]:
+    """版本对比：成片参数、分镜文本/镜头差异与投放回流指标变化。"""
+    try:
+        return video_review.compare_jobs(base_job_id, target_job_id)
+    except video_review.ReviewError as exc:
+        status_code = 404 if "不存在" in str(exc) else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+
+@app.get("/video-render/jobs/{job_id}/package", dependencies=[Depends(require_api_token)])
+def package_video_render_job(job_id: str, request: Request) -> FileResponse:
+    """打包下载渲染任务交付 ZIP（成片 / 分镜 / SRT 字幕 / 清单 / 投放数据 / 审片意见）。"""
+    try:
+        package = video_delivery.build_delivery_package(job_id)
+    except video_delivery.DeliveryError as exc:
+        status_code = 404 if "不存在" in str(exc) else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "package",
+        "job_id": job_id,
+        "size_bytes": package.get("size_bytes"),
+        "summary": package.get("summary"),
+    }
+    path = package["path"]
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=package["filename"],
+        headers={"Cache-Control": "no-store"},
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
+
+
+@app.get("/video-render/jobs/{job_id}/storyboard", dependencies=[Depends(require_api_token)])
+def read_video_render_job_storyboard(
+    job_id: str,
+    file: str = Query(default="", max_length=255),
+) -> dict[str, Any]:
+    """读取渲染任务的源分镜（用于按审片意见修订后重新渲染）。"""
+    try:
+        return video_delivery.editable_storyboard(job_id, file)
+    except video_delivery.DeliveryError as exc:
+        status_code = 404 if "不存在" in str(exc) else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+
+@app.get("/video-render/performance/insights", dependencies=[Depends(require_api_token)])
+def read_video_performance_insights() -> dict[str, Any]:
+    """投放复盘洞察：成片排名、画幅/平台分组与优化建议。"""
+    return video_review.performance_insights()
+
+
+@app.get("/video-render/performance", dependencies=[Depends(require_api_token)])
+def read_video_performance(
+    job_id: str = Query(default="", max_length=80),
+) -> dict[str, Any]:
+    """投放数据回流列表与汇总（CTR / CVR / CPC / CPA / ROI / CPM）。"""
+    return video_review.list_performance(job_id)
+
+
+@app.post("/video-render/performance", dependencies=[Depends(require_api_token)])
+def save_video_performance(
+    payload: VideoPerformanceRequest,
+    request: Request,
+    user: auth_store.User = Depends(current_user),
+) -> dict[str, Any]:
+    """按渲染任务 + 成片文件录入/更新投放数据，自动计算投放指标。"""
+    updated_by = _user_names().get(user.id, user.username)
+    try:
+        item = video_review.upsert_performance(payload.model_dump(), updated_by=updated_by)
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {
+        "mode": "performance",
+        "job_id": item.get("job_id"),
+        "file": item.get("file"),
+        "roi": (item.get("metrics") or {}).get("roi"),
+    }
+    return {"ok": True, "item": item}
+
+
+@app.delete("/video-render/performance/{record_id}", dependencies=[Depends(require_api_token)])
+def delete_video_performance(record_id: str, request: Request) -> dict[str, Any]:
+    """删除一条投放回流记录。"""
+    if not video_review.delete_performance(record_id):
+        raise HTTPException(status_code=404, detail="投放数据记录不存在")
+    request.state.audit_action = "video_render"
+    request.state.audit_detail = {"mode": "performance_delete", "record_id": record_id}
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 素材分析（投流视频/图片素材体检，衔接视频渲染）
+class MaterialStoryboardSaveRequest(BaseModel):
+    # 可选：保存到 config/video_render/storyboards/<name>.json，留空使用草稿自带名称
+    name: str = ""
+    # 可选：页面编辑后的分镜 JSON；留空保存素材还原草稿
+    storyboard: dict[str, Any] | None = None
+
+
+class MaterialAIReviewRequest(BaseModel):
+    # 目标投放平台（douyin / qianchuan / tencent / kuaishou）
+    platform: str = "douyin"
+
+
+class MaterialAIFixRequest(BaseModel):
+    # 目标投放平台；修复画幅/时长/文案时按该平台预设
+    platform: str = "douyin"
+    # 可选：针对单条阻断项的修复指令（由前端按问题项拼装）
+    instruction: str = ""
+    # 可选：指定 AI 视觉审查问题 id，仅标记对应问题为已改写
+    issue_ids: list[str] = Field(default_factory=list)
+
+
+@app.get("/materials/status", dependencies=[Depends(require_api_token)])
+def read_materials_status() -> dict[str, Any]:
+    """素材分析能力状态：ffmpeg 可用性与上传限制。"""
+    return material_analysis.status()
+
+
+@app.get("/materials", dependencies=[Depends(require_api_token)])
+def read_materials(
+    keyword: str = Query(default="", max_length=100),
+    source: str = Query(default="all"),
+    kind: str = Query(default="all"),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    """素材库列表：视频渲染成片 + 上传素材，带汇总统计与已缓存分析摘要。"""
+    if source not in {"all", "render", "upload"}:
+        raise HTTPException(status_code=400, detail="source 仅支持 all / render / upload")
+    if kind not in {"all", "video", "image"}:
+        raise HTTPException(status_code=400, detail="kind 仅支持 all / video / image")
+    return material_analysis.list_materials(keyword=keyword, source=source, kind=kind, limit=limit)
+
+
+class MaterialCreativeBind(BaseModel):
+    """素材 ↔ 投放创意绑定。creative_id 为空表示解绑。"""
+
+    creative_id: int | None = Field(default=None, ge=1)
+
+
+@app.get("/materials/creatives/search", dependencies=[Depends(require_api_token)])
+def search_material_creatives(
+    q: str = Query(default="", max_length=64),
+    limit: int = Query(default=20, ge=1, le=50),
+    days: int = Query(default=7),
+) -> dict[str, Any]:
+    """按标题检索投放创意（ad_creative），附带近 N 天消耗，供素材绑定选择。"""
+    try:
+        return {"items": material_performance.creative_options(q, limit=limit, days=days)}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"创意检索失败：{exc}") from exc
+
+
+@app.get("/materials/performance/overview", dependencies=[Depends(require_api_token)])
+def read_material_performance_overview(days: int = Query(default=7)) -> dict[str, Any]:
+    """素材效果总览：在投创意效果榜 + 已绑定素材的体检分 × ROI 四象限。"""
+    try:
+        return material_performance.overview(days)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"素材效果总览查询失败：{exc}") from exc
+
+
+@app.get("/materials/performance/winning-patterns", dependencies=[Depends(require_api_token)])
+def read_material_winning_patterns(
+    days: int = Query(default=7), top_n: int = Query(default=8, ge=1, le=20)
+) -> dict[str, Any]:
+    """高效素材共性提炼：类型/时长/节奏特征 + 可注入 AI 生成分镜的一句话需求。"""
+    try:
+        return material_performance.winning_patterns(days, top_n=top_n)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"高效素材特征提炼失败：{exc}") from exc
+
+
+@app.post("/materials/upload", dependencies=[Depends(require_api_token)])
+def upload_material_file(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    """上传视频/图片素材到素材库并立即分析（视频≤200MB/180s，图片≤20MB）。"""
+    try:
+        result = material_analysis.upload_material(file.filename or "material", file.file)
+    except material_analysis.MaterialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        try:
+            file.file.close()
+        except Exception:  # noqa: BLE001
+            pass
+    material = result.get("material") or {}
+    request.state.audit_action = "material_upload"
+    request.state.audit_detail = {
+        "material_id": material.get("id"),
+        "name": material.get("name"),
+        "kind": material.get("kind"),
+        "size_bytes": material.get("size_bytes"),
+    }
+    return result
+
+
+@app.get("/materials/{material_id}", dependencies=[Depends(require_api_token)])
+def read_material(material_id: str) -> dict[str, Any]:
+    """素材详情（基础信息 + 已缓存的分析结果；未分析时 analysis 为 null）。"""
+    try:
+        return material_analysis.get_material(material_id)
+    except material_analysis.MaterialError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/materials/{material_id}/performance", dependencies=[Depends(require_api_token)])
+def read_material_performance(
+    material_id: str, days: int = Query(default=7)
+) -> dict[str, Any]:
+    """素材关联创意的投放效果：当前 vs 上一等长周期 + 阈值异常 + 每日趋势。"""
+    binding = material_analysis.get_creative_binding(material_id)
+    if binding is None:
+        raise HTTPException(status_code=400, detail="该素材尚未关联投放创意，请先绑定")
+    try:
+        result = material_performance.creative_performance(binding["creative_id"], days)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"投放效果查询失败：{exc}") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="关联的投放创意不存在")
+    return result
+
+
+@app.put("/materials/{material_id}/creative", dependencies=[Depends(require_api_token)])
+def bind_material_creative(material_id: str, payload: MaterialCreativeBind) -> dict[str, Any]:
+    """绑定/解绑素材与投放创意；绑定成功返回素材摘要与该创意投放效果。"""
+    if material_analysis._resolve_material(material_id) is None:
+        raise HTTPException(status_code=404, detail="素材不存在或已删除")
+    if payload.creative_id is None:
+        material_analysis.set_creative_binding(material_id, None)
+        return {"ok": True, "binding": None, "performance": None}
+    try:
+        info = material_performance.creative_info(payload.creative_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"创意查询失败：{exc}") from exc
+    if info is None:
+        raise HTTPException(status_code=404, detail=f"投放创意 {payload.creative_id} 不存在")
+    binding = material_analysis.set_creative_binding(
+        material_id, payload.creative_id, title=info["title"]
+    )
+    return {"ok": True, "binding": binding, "creative": info, "performance": None}
+
+
+@app.post("/materials/{material_id}/analyze", dependencies=[Depends(require_api_token)])
+def analyze_material(
+    material_id: str,
+    request: Request,
+    force: bool = Query(default=False),
+) -> dict[str, Any]:
+    """执行素材分析（规格/画面/音频/节奏评分、关键帧、镜头切分与分镜还原），force=true 强制重算。"""
+    try:
+        result = material_analysis.analyze_material(material_id, force=force)
+    except material_analysis.MaterialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "material_manage"
+    request.state.audit_detail = {
+        "action": "analyze",
+        "material_id": material_id,
+        "force": bool(force),
+        "score": (result.get("analysis") or {}).get("score"),
+    }
+    return result
+
+
+@app.post("/materials/{material_id}/ai-review", dependencies=[Depends(require_api_token)])
+def review_material_compliance(
+    material_id: str,
+    request: Request,
+    payload: MaterialAIReviewRequest | None = None,
+) -> dict[str, Any]:
+    """AI 画面合规审查：抽检关键帧识别广告法/站外引流/违禁内容风险，并重算上传准入。"""
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    platform = (payload.platform if payload else "douyin") or "douyin"
+    request.state.audit_action = "material_manage"
+    request.state.audit_detail = {"action": "ai_review", "material_id": material_id, "platform": platform}
+    try:
+        return material_ai.review_compliance(material_id, owner=owner, platform=platform)
+    except (material_ai.MaterialAIError, material_analysis.MaterialError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/materials/{material_id}/ai-fix", dependencies=[Depends(require_api_token)])
+def fix_material_with_ai(
+    material_id: str,
+    request: Request,
+    payload: MaterialAIFixRequest | None = None,
+) -> dict[str, Any]:
+    """AI 自动修复：按平台修正画幅/帧率/时长并改写分镜合规文案，写回分镜草稿。"""
+    actor = _request_user(request)
+    owner = actor.id if actor is not None else ""
+    if owner:
+        _require_credits(owner)
+    data = payload or MaterialAIFixRequest()
+    request.state.audit_action = "material_manage"
+    request.state.audit_detail = {
+        "action": "ai_fix",
+        "material_id": material_id,
+        "platform": data.platform,
+        "issue_ids": data.issue_ids[:6],
+    }
+    try:
+        return material_ai.fix_material(
+            material_id,
+            owner=owner,
+            platform=data.platform or "douyin",
+            instruction=data.instruction or "",
+            issue_ids=data.issue_ids,
+        )
+    except (material_ai.MaterialAIError, material_analysis.MaterialError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/materials/{material_id}", dependencies=[Depends(require_api_token)])
+def delete_material(material_id: str, request: Request) -> dict[str, Any]:
+    """删除上传素材（原文件+抽帧+分析缓存）；渲染成片只读不可删除。"""
+    try:
+        result = material_analysis.delete_material(material_id)
+    except material_analysis.MaterialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "material_manage"
+    request.state.audit_detail = {"action": "delete", "material_id": material_id}
+    return result
+
+
+@app.post("/materials/{material_id}/storyboard/save", dependencies=[Depends(require_api_token)])
+def save_material_storyboard(
+    material_id: str,
+    request: Request,
+    payload: MaterialStoryboardSaveRequest | None = None,
+) -> dict[str, Any]:
+    """把素材还原的分镜草稿保存到 config/video_render/storyboards/，供视频渲染批量出片。"""
+    try:
+        result = material_analysis.save_storyboard(
+            material_id,
+            (payload.name if payload else "") or "",
+            storyboard=payload.storyboard if payload else None,
+        )
+    except material_analysis.MaterialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_action = "material_manage"
+    request.state.audit_detail = {
+        "action": "save_storyboard",
+        "material_id": material_id,
+        "storyboard": result.get("name"),
+    }
+    return result
+
+
+@app.get("/materials/{material_id}/file", dependencies=[Depends(require_api_token)])
+def download_material_file(material_id: str) -> FileResponse:
+    """预览/下载素材原文件（上传素材或渲染成片）。"""
+    resolved = material_analysis.material_file_path(material_id)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="素材文件不存在")
+    path, media_type = resolved
+    return FileResponse(path, media_type=media_type)
+
+
+@app.get("/materials/{material_id}/frames/{frame_name}", dependencies=[Depends(require_api_token)])
+def read_material_frame(material_id: str, frame_name: str) -> FileResponse:
+    """读取素材抽帧图（thumb 缩略图 / k0..k5 关键帧 / s0..s11 镜头画面）。"""
+    path = material_analysis.material_frame_path(material_id, frame_name)
+    if path is None:
+        raise HTTPException(status_code=404, detail="素材抽帧不存在")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/settings", dependencies=[Depends(require_settings_super_admin)])
@@ -2314,18 +3758,21 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
             name = str(item.get("name") or "").strip()
             if not name:
                 continue
+            original_name = str(item.get("original_name") or "").strip()
+            # 优先按当前名称找旧配置；模型在弹窗里改过名时按 original_name 找回，避免密钥/参数丢失
+            old = existing.get(name) or (existing.get(original_name) if original_name else None) or {}
             key = str(item.get("api_key") or "").strip()
             if not key:
-                key = str(existing.get(name, {}).get("api_key") or "")
+                key = str(old.get("api_key") or "")
             context_window = int(
                 item.get("context_window")
-                or existing.get(name, {}).get("context_window")
+                or old.get("context_window")
                 or get_settings().llm_context_window
                 or 128000
             )
             raw_weight = item.get("credit_weight")
             if raw_weight is None:
-                raw_weight = existing.get(name, {}).get("credit_weight", 1.0)
+                raw_weight = old.get("credit_weight", 1.0)
             try:
                 credit_weight = float(raw_weight)
             except (TypeError, ValueError):
@@ -2333,7 +3780,7 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
             credit_weight = max(0.1, min(credit_weight, 20.0))
             raw_capabilities = item.get("capabilities")
             if raw_capabilities is None:
-                raw_capabilities = existing.get(name, {}).get("capabilities")
+                raw_capabilities = old.get("capabilities")
             profile_base = str(item.get("base_url") or "").strip().rstrip("/")
             try:
                 profile_base = security.validate_outbound_url(
@@ -2448,6 +3895,52 @@ def write_settings(payload: SettingsUpdate) -> dict[str, Any]:
         if any(key in values for key in MYSQL_KEYS):
             db.reset_engines()
     return _settings_payload()
+
+
+@app.post("/settings/model-key", dependencies=[Depends(require_settings_super_admin)])
+def save_model_api_key(payload: ModelKeyUpdate, request: Request) -> dict[str, Any]:
+    """填写模型 API Key 后立即保存；只更新该配置的密钥，不依赖整页设置提交。"""
+    name = payload.name.strip()
+    key = payload.api_key.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="API Key 不能为空")
+    settings = get_settings()
+    profiles = model_profiles(settings)
+    target = next((item for item in profiles if str(item.get("name") or "") == name), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"模型配置「{name}」不存在，请先保存模型配置")
+    target["api_key"] = key
+    update_runtime_settings({"llm_models": profiles})
+    llm_client.reset()
+    masked = _mask_secret(key)
+    request.state.audit_detail = {
+        "operation": "自动保存模型 API Key",
+        "model": name,
+        "summary": f"自动保存模型「{name}」的 API Key（{masked}）",
+    }
+    return {"ok": True, "name": name, "api_key_masked": masked, "configured": True}
+
+
+@app.post("/settings/web-search-key", dependencies=[Depends(require_settings_super_admin)])
+def save_web_search_api_key(payload: WebSearchKeyUpdate, request: Request) -> dict[str, Any]:
+    """填写联网搜索 API Key 后立即保存到对应搜索源；只更新密钥，不影响其他未保存修改。"""
+    key = payload.api_key.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="API Key 不能为空")
+    settings = get_settings()
+    provider = (payload.provider or settings.web_search_provider or "bocha").strip().lower()
+    if provider not in {"bocha", "doubao"}:
+        raise HTTPException(status_code=400, detail=f"不支持的搜索源：{provider}")
+    merged = dict(settings.web_search_keys or {})
+    merged[provider] = key
+    update_runtime_settings({"web_search_keys": merged})
+    masked = _mask_secret(key)
+    request.state.audit_detail = {
+        "operation": "自动保存联网搜索 API Key",
+        "provider": provider,
+        "summary": f"自动保存联网搜索源「{provider}」的 API Key（{masked}）",
+    }
+    return {"ok": True, "provider": provider, "api_key_masked": masked, "configured": True}
 
 
 @app.post("/settings/test", dependencies=[Depends(require_settings_super_admin)])
@@ -3222,8 +4715,18 @@ def chat_stream(
     客户端重连时带上 ``Last-Event-ID``，只补发缺失事件；执行本身不会重跑。
     """
     stream_id = (request.request_id or "").strip() or uuid.uuid4().hex
-    # 积分余额为 0 直接 402 拦截：不进入流式队列、不发起任何 LLM 调用
-    _require_credits(user_id)
+    # 断线重连：同 request_id 的会话已存在时不重复扣积分检查——首轮预扣可能已把
+    # 余额扣到 0，重连若再走 402 拦截会让用户永远接不上已经在跑的回答
+    existing_session = stream_registry.get(stream_id)
+    existing_owner = str(getattr(existing_session, "owner_id", "") or "") if existing_session else ""
+    is_resume = bool(
+        existing_session is not None
+        and not existing_session.done
+        and (not existing_owner or existing_owner == user_id)
+    )
+    if not is_resume:
+        # 积分余额为 0 直接 402 拦截：不进入流式队列、不发起任何 LLM 调用
+        _require_credits(user_id)
     # 先落一条入口日志：即使请求在 trace_log 节点前失败，也能用追踪码反查会话；
     # 不再打印问句原文（日志文件可能被运维或第三方看到，问句属业务敏感内容）
     logger.info(
@@ -3784,7 +5287,7 @@ def promote_file(file_id: str, user_id: str = Depends(memory_user)) -> dict[str,
         raise HTTPException(status_code=status, detail=detail) from exc
     except Exception as exc:  # noqa: BLE001 - 导入失败返回中文提示
         logger.exception("promote attachment failed file_id=%s", file_id)
-        raise HTTPException(status_code=400, detail=f"导入为数据表失败：{exc}") from exc
+        raise HTTPException(status_code=400, detail="导入为数据表失败，请稍后重试") from exc
 
 
 @app.post("/data/import/preview", dependencies=[Depends(require_settings_super_admin)])
@@ -3949,7 +5452,8 @@ def list_notices(
     try:
         return {"items": notice_store.list_notices(user_id, limit)}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"通知读取失败：{exc}") from exc
+        logger.exception("notices list failed")
+        raise HTTPException(status_code=503, detail="通知读取失败，请稍后重试") from exc
 
 
 @app.post("/notices", dependencies=[Depends(require_api_token)], status_code=201)
@@ -3960,7 +5464,8 @@ def create_notice(payload: NoticeCreate, user_id: str = Depends(memory_user)) ->
             user_id, payload.type, payload.title, payload.detail, payload.id, payload.ts
         )
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"通知写入失败：{exc}") from exc
+        logger.exception("notice create failed")
+        raise HTTPException(status_code=503, detail="通知写入失败，请稍后重试") from exc
     return {"item": item}
 
 
@@ -4007,7 +5512,8 @@ def list_sessions(
         else:
             items = context_store.list_sessions(limit, owner_id=owner, offset=offset)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"会话列表读取失败：{exc}") from exc
+        logger.exception("sessions list failed")
+        raise HTTPException(status_code=503, detail="会话列表读取失败，请稍后重试") from exc
     if scope == "all":
         names = _user_names()
         roles = _user_roles()
@@ -4027,7 +5533,8 @@ def list_session_trash(
     try:
         return {"items": context_store.list_trash_sessions(limit, owner_id=user_id)}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"回收站读取失败：{exc}") from exc
+        logger.exception("session trash list failed")
+        raise HTTPException(status_code=503, detail="回收站读取失败，请稍后重试") from exc
 
 
 @app.delete("/sessions/trash", dependencies=[Depends(require_api_token)])
@@ -4036,7 +5543,8 @@ def clear_session_trash(user_id: str = Depends(memory_user)) -> dict[str, Any]:
     try:
         return {"removed": context_store.empty_trash_sessions(owner_id=user_id)}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"清空回收站失败：{exc}") from exc
+        logger.exception("session trash clear failed")
+        raise HTTPException(status_code=503, detail="清空回收站失败，请稍后重试") from exc
 
 
 @app.delete("/sessions/trash/{session_id}", dependencies=[Depends(require_api_token)])
@@ -4047,7 +5555,8 @@ def purge_session_permanently(
     try:
         return {"ok": context_store.purge_session(session_id, owner_id=user_id)}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"删除会话失败：{exc}") from exc
+        logger.exception("session delete failed")
+        raise HTTPException(status_code=503, detail="删除会话失败，请稍后重试") from exc
 
 
 @app.patch("/sessions/{session_id}", dependencies=[Depends(require_api_token)])
@@ -4065,7 +5574,8 @@ def patch_session(
             owner_id=user_id,
         )
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"会话更新失败：{exc}") from exc
+        logger.exception("session patch failed")
+        raise HTTPException(status_code=503, detail="会话更新失败，请稍后重试") from exc
     if not ok:
         raise HTTPException(status_code=404, detail="会话不存在或没有可更新字段")
     return {"ok": True}
@@ -4077,7 +5587,8 @@ def delete_session(session_id: str, user_id: str = Depends(memory_user)) -> dict
     try:
         ok = context_store.soft_delete_session(session_id, owner_id=user_id)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"删除会话失败：{exc}") from exc
+        logger.exception("session delete failed")
+        raise HTTPException(status_code=503, detail="删除会话失败，请稍后重试") from exc
     if not ok:
         raise HTTPException(status_code=404, detail="会话不存在或已在回收站")
     return {"ok": True}
@@ -4089,7 +5600,8 @@ def restore_session(session_id: str, user_id: str = Depends(memory_user)) -> dic
     try:
         ok = context_store.restore_session(session_id, owner_id=user_id)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"恢复会话失败：{exc}") from exc
+        logger.exception("session restore failed")
+        raise HTTPException(status_code=503, detail="恢复会话失败，请稍后重试") from exc
     if not ok:
         raise HTTPException(status_code=404, detail="会话不在回收站")
     return {"ok": True}
@@ -4108,7 +5620,8 @@ def search_sessions(
     try:
         return {"items": context_store.search_turns(keyword, limit, owner_id=user_id)}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"会话搜索失败：{exc}") from exc
+        logger.exception("session search failed")
+        raise HTTPException(status_code=503, detail="会话搜索失败，请稍后重试") from exc
 
 
 @app.get("/sessions/{session_id}/turns", dependencies=[Depends(require_api_token)])
@@ -4133,7 +5646,8 @@ def session_turns(
     try:
         turns = context_store.load_turns(session_id, limit, owner_id=owner)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"会话记录读取失败：{exc}") from exc
+        logger.exception("session turns load failed")
+        raise HTTPException(status_code=503, detail="会话记录读取失败，请稍后重试") from exc
     if turns is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     if scope == "all":
@@ -4190,7 +5704,8 @@ def delete_session_turns(
             owner_id=user_id,
         )
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"删除对话记录失败：{exc}") from exc
+        logger.exception("session turns delete failed")
+        raise HTTPException(status_code=503, detail="删除对话记录失败，请稍后重试") from exc
     if not removed:
         raise HTTPException(status_code=404, detail="会话或对应问答记录不存在")
     return {"removed": removed}
@@ -4218,7 +5733,8 @@ def create_session_share(
     try:
         turns = context_store.load_turns(session_id, 100, owner_id=turn_owner)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"会话记录读取失败：{exc}") from exc
+        logger.exception("session turns load failed")
+        raise HTTPException(status_code=503, detail="会话记录读取失败，请稍后重试") from exc
     if turns is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     title = (body.title or "").strip()
@@ -4313,6 +5829,120 @@ async def im_webhook(platform: str, request: Request) -> dict[str, Any]:
         text = str(exc)
         status = 403 if ("未启用" in text or "令牌" in text) else 400
         raise HTTPException(status_code=status, detail=text) from exc
+
+
+def _public_headers(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+
+
+def _review_http_status(exc: Exception) -> int:
+    text = str(exc)
+    if isinstance(exc, video_review.ReviewPasswordRequired):
+        return 401
+    if isinstance(exc, video_review.ReviewPasswordInvalid):
+        return 403
+    if "不存在" in text or "已过期" in text or "已被撤销" in text or "已失效" in text:
+        return 404
+    return 400
+
+
+@app.get("/review/{token}")
+def public_video_review(
+    token: str,
+    request: Request,
+    response: Response,
+    x_review_password: str = Header(default="", alias="X-Review-Password"),
+) -> dict[str, Any]:
+    """公开只读审片页数据（无需登录，按 IP 与链接限流并禁止缓存/索引）。"""
+    client = _client_ip(request)
+    allowed, retry_after = rate_limiter.hit(f"review:ip:{client}", 120, 60)
+    if allowed:
+        allowed, retry_after = rate_limiter.hit(f"review:token:{client}:{token[:24]}", 60, 60)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="审片链接访问过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        data = video_review.get_public_review(
+            token,
+            password=x_review_password,
+            ip=client,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=_review_http_status(exc), detail=str(exc)) from exc
+    _public_headers(response)
+    return data
+
+
+@app.post("/review/{token}/feedback")
+def public_video_review_feedback(
+    token: str,
+    payload: VideoReviewFeedbackRequest,
+    request: Request,
+    response: Response,
+    x_review_password: str = Header(default="", alias="X-Review-Password"),
+) -> dict[str, Any]:
+    """评审人提交审片意见（通过 / 需修改 / 评论）。"""
+    client = _client_ip(request)
+    allowed, retry_after = rate_limiter.hit(f"review-fb:ip:{client}", 40, 60)
+    if allowed:
+        allowed, retry_after = rate_limiter.hit(f"review-fb:token:{client}:{token[:24]}", 15, 60)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="提交过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        data = video_review.add_review_feedback(
+            token,
+            reviewer=payload.reviewer,
+            decision=payload.decision,
+            comment=payload.comment,
+            password=x_review_password,
+        )
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=_review_http_status(exc), detail=str(exc)) from exc
+    _public_headers(response)
+    return data
+
+
+@app.get("/review/{token}/videos/{filename}")
+def public_video_review_video(
+    token: str,
+    filename: str,
+    request: Request,
+    pwd: str = Query(default="", max_length=64),
+) -> FileResponse:
+    """公开审片成片播放地址（token + 可选密码校验，只允许快照内登记的成片）。"""
+    client = _client_ip(request)
+    allowed, retry_after = rate_limiter.hit(f"review-video:ip:{client}", 240, 60)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="访问过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        path = video_review.review_video_path(token, filename, password=pwd)
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=_review_http_status(exc), detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="成片不存在")
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    }
+    return FileResponse(path, media_type="video/mp4", headers=headers)
 
 
 @app.get("/share/{token}")

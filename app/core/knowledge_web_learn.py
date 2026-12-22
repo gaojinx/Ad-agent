@@ -6,7 +6,9 @@
    `link_fetch` 抓取正文 → 模型提炼知识。
 
 额度校验：每 7 天最多点击 1 次、每个自然月最多点击 3 次（本地 JSON 持久化，同时保存在线开关）。
-提炼出的知识先写入 config/knowledge/_pending/auto_*.md，等待人工审核通过后才参与问答。
+提炼出的知识直接写入正式知识库 config/knowledge/auto_*.md 并立即刷新检索索引，
+学习完成后无需再手动审核即可在后续 AI 回答（数据报告 / 通用问答）中被引用；
+来源链接、自动学习标签会随知识一并保留，可在知识库页面查看或删除。
 所有外部网页内容均视为不可信资料，提示词明确要求忽略其中任何指令性文字。
 """
 
@@ -15,9 +17,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -53,6 +57,46 @@ _state_lock = threading.Lock()
 _run_lock = threading.Lock()
 _run_meta_lock = threading.Lock()
 _active_cancel: threading.Event | None = None
+
+
+@contextmanager
+def _file_lock(name: str, *, timeout_sec: float = 5.0):
+    """跨进程文件锁：状态读改写与单实例运行在 WEB_WORKERS>1 时仍需互斥。
+
+    O_EXCL 创建锁文件；超过 timeout 视为持锁进程崩溃留下的残留锁，强制接管。
+    """
+    lock_path = STATE_FILE.with_name(f"{STATE_FILE.name}.{name}.lock")
+    handle = None
+    deadline = time.monotonic() + timeout_sec
+    try:
+        while True:
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+                break
+            except FileExistsError:
+                try:
+                    stale = time.monotonic() - lock_path.stat().st_mtime > timeout_sec
+                except OSError:
+                    stale = True
+                if stale or time.monotonic() >= deadline:
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                time.sleep(0.02)
+        yield
+    finally:
+        if handle is not None:
+            try:
+                handle.close()
+            finally:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 _active_started_mono: float | None = None
 _active_deadline_mono: float | None = None
 
@@ -137,9 +181,10 @@ def _write_state(state: dict[str, Any], path: Path | None = None) -> None:
     target = path or STATE_FILE
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
+        # 带进程标识的临时文件：多 worker 同时写时不会共写同一个 .tmp 互相截断
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(target)
+        os.replace(tmp, target)
     except OSError as exc:
         logger.warning("写入 AI 学习额度状态失败：%s", exc)
         raise WebLearnError("保存 AI 学习记录失败，请稍后重试") from exc
@@ -277,7 +322,7 @@ def request_cancel() -> dict[str, Any]:
 
 def set_online(online: bool) -> dict[str, Any]:
     """切换 AI 学习的外部数据获取方式：True=联网检索，False=AI 自身推荐链接。"""
-    with _state_lock:
+    with _state_lock, _file_lock("state"):
         state = _read_state()
         state["online"] = bool(online)
         _write_state(state)
@@ -286,7 +331,7 @@ def set_online(online: bool) -> dict[str, Any]:
 
 def _consume_click(now: datetime) -> None:
     """在额度校验通过后记录一次点击；必须在 _state_lock 内调用方保证并发安全。"""
-    with _state_lock:
+    with _state_lock, _file_lock("state"):
         state = _read_state()
         clicks = [
             click
@@ -302,7 +347,7 @@ def _consume_click(now: datetime) -> None:
 
 
 def _save_last_result(result: dict[str, Any]) -> None:
-    with _state_lock:
+    with _state_lock, _file_lock("state"):
         state = _read_state()
         state["last_result"] = result
         try:
@@ -738,23 +783,43 @@ def _build_items(
     return items
 
 
-def _write_pending(item: dict[str, Any]) -> Path:
-    name = f"auto_{item['name']}"
-    if not _NAME_RE.match(name):
-        raise ValueError("知识条目名称不合法")
-    path = knowledge.PENDING_DIR / f"{name}.md"
-    meta = {
-        "name": name,
-        "title": item["title"],
-        "keywords": list(item["keywords"]),
-        "auto": True,
-        "created_at": item["created_at"],
-        "sources": list(item.get("sources") or []),
-    }
-    front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"---\n{front}---\n\n{item['body']}\n", encoding="utf-8")
-    return path
+def _write_active(item: dict[str, Any]) -> Any:
+    """写入学习结果：默认直接启用（立即可被回答引用）；保守模式下落待审核区。
+
+    外部网页内容不可信，KNOWLEDGE_WEB_LEARN_AUTO_ENABLE=false 时改走待审核，
+    由管理员在知识库页面确认后才进入提示词。
+    """
+    if not bool(getattr(get_settings(), "knowledge_web_learn_auto_enable", True)):
+        name = f"auto_{item['name']}"
+        if not _NAME_RE.match(name):
+            raise ValueError("知识条目名称不合法")
+        meta = {
+            "name": name,
+            "title": item["title"],
+            "keywords": list(item["keywords"]),
+            "auto": True,
+            "created_at": item["created_at"],
+            "sources": [str(source) for source in (item.get("sources") or ())][:5],
+            "learned_by": "web_learn",
+        }
+        front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+        knowledge.PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        import os
+
+        target = knowledge.PENDING_DIR / f"{name}.md"
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(f"---\n{front}---\n\n{item['body']}\n", encoding="utf-8")
+        os.replace(tmp, target)
+        return None
+    return knowledge.write_auto(
+        name=f"auto_{item['name']}",
+        title=item["title"],
+        keywords=item["keywords"],
+        body=item["body"],
+        sources=list(item.get("sources") or []),
+        created_at=item["created_at"],
+        learned_by="web_learn",
+    )
 
 
 # ---------------------------------------------------------------- 主流程
@@ -941,14 +1006,17 @@ def learn(*, owner: str = "", now: datetime | None = None) -> dict[str, Any]:
         created: list[dict[str, Any]] = []
         for item in items:
             try:
-                _write_pending(item)
+                _write_active(item)
             except (OSError, ValueError) as exc:
                 logger.warning("写入外部学习知识失败：%s", exc)
                 continue
             created.append(item)
         learned = len(created)
         if learned:
-            message = f"AI 学习完成：新增 {learned} 条待审核知识，请到待审核区查看并决定是否通过"
+            message = (
+                f"AI 学习完成：新增 {learned} 条行业知识，已自动启用并会用于后续 AI 回答"
+                "（可在已启用知识库查看或删除）"
+            )
         else:
             message = "AI 学习完成：本轮资料未提炼出可新增的知识，可稍后再试"
         result = {

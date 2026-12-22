@@ -34,6 +34,8 @@ class AgentState(TypedDict, total=False):
     deadline: float
     attachment_context: str
     attachment_names: list[str]
+    # 本轮附件 ID 列表（相邻追问沿用上一轮附件），视频渲染等技能按原始附件内容解析
+    attachment_ids: list[str]
     intent: str  # in_scope / out_of_scope / unsafe
     intent_reason: str
     invalid_question: bool  # 无意义输入（纯数字/符号/单字重复），用于给出“没看懂”而非“超出范围”
@@ -42,6 +44,9 @@ class AgentState(TypedDict, total=False):
     clarify_message: str  # 反问澄清的完整文案（reject 直接使用）
     reply_title: str  # 拒答/澄清场景的用户可见标题，优先于默认标题
     general_answer: bool  # 域外问题已由模型正常回答（末尾附投放分析引导）
+    # 视频渲染技能：分镜 JSON 渲染/校验的结构化结果（job_id、summary、items，失败时含 error）
+    video_render: bool
+    video_render_result: dict[str, Any]
     project_help: bool  # 项目配置/接入类问题，走 config_answer 按代码现状给地址与步骤
     data_status: bool  # 数据覆盖情况（最新到几号/有哪些数据源），查库直答
     metric_definition: bool  # 指标口径问题（含显式引用指标），直接按 metrics 配置回答
@@ -100,6 +105,11 @@ class AgentState(TypedDict, total=False):
     # 用户消息中包含的链接及抓取结果（供链接内容分析使用）
     link_urls: list[str]
     link_lookup: dict[str, Any]
+    # 自定义流程（playbook）嵌套深度：流程步骤执行时 +1，步骤内部不再触发流程匹配
+    playbook_depth: int
+    # 命中并执行的自定义流程信息（id/name/steps/failed），随响应回传前端
+    playbook: dict[str, Any]
+    knowledge_refs: list[dict[str, Any]]
     # 联网检索结果 {ok, provider, count, urls, query, reason, source, error}；未触发检索时为空
     web_lookup: dict[str, Any]
     # AI 联网判定 {need_web, query, reason, source}：决定是否检索、检索词与提示词/模型选择

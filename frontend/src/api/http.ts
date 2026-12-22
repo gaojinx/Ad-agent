@@ -235,7 +235,7 @@ declare module 'axios' {
 }
 
 /** 这些接口的 401 属于业务语义（密码错误/分享密码/静态配置），不能当作登录态失效 */
-const AUTH_EXPIRED_SKIP_PREFIXES = ['/auth/login', '/auth/register', '/share/']
+const AUTH_EXPIRED_SKIP_PREFIXES = ['/auth/login', '/auth/register', '/share/', '/review/']
 
 function isAuthExpiredSkipped(url: string | undefined): boolean {
   if (!url) return false

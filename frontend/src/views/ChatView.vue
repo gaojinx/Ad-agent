@@ -4,15 +4,20 @@ import { useRouter } from 'vue-router'
 
 import {
   AlarmClock,
+  ArrowRight,
+  CircleCheckFilled,
   CopyDocument,
+  DataAnalysis,
   Delete,
   Document,
   EditPen,
   Picture,
   Promotion,
+  Upload,
   UserFilled,
   VideoCamera,
   View,
+  Warning,
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
@@ -114,7 +119,7 @@ async function startCarryConversation(): Promise<void> {
 
 /* 外部填充输入框：欢迎页文件示例 / 编辑重发 */
 const prefill = ref<{ text: string; ts: number } | null>(null)
-const composerRef = ref<{ focus: () => void } | null>(null)
+const composerRef = ref<{ focus: () => void; consumePendingImportedTable: () => void } | null>(null)
 const quoted = ref<QuoteRef | null>(null)
 
 /* 附件「已重新识别」摘要弹窗 */
@@ -189,6 +194,12 @@ async function retryAnswer(message: ChatMessage): Promise<void> {
   store.completeTaskRun(result.task, result)
 }
 
+/** 输入框提交守卫：被拒时 composer 保留用户输入不清空 */
+function composerSubmitGuard(): string | null {
+  if (creditsBlocked.value) return '积分不足，请联系超级管理员分配积分'
+  return null
+}
+
 /** 输入框引用随问题提交：技能走显式字段，指标/数据表/任务作为上下文提示 */
 function onSubmit(
   question: string,
@@ -219,6 +230,22 @@ function onSubmit(
 function runWelcomeExample(question: string, prefillOnly?: boolean): void {
   if (prefillOnly) fillComposer(question)
   else void store.ask(question)
+}
+
+/** 欢迎页分组图标与副标题（按标题匹配，新增分组时自动回退默认样式）。 */
+const WELCOME_GROUP_META: Record<string, { icon: typeof DataAnalysis; desc: string }> = {
+  取数查询: { icon: DataAnalysis, desc: '指标与明细，一句话查清' },
+  异常诊断: { icon: Warning, desc: '快速定位异常计划与创意' },
+  日报与对比: { icon: Document, desc: '自动生成日报与周期对比' },
+  文件分析: { icon: Upload, desc: '上传表格、截图或文档提问' },
+}
+
+function welcomeGroupIcon(title: string) {
+  return WELCOME_GROUP_META[title]?.icon || DataAnalysis
+}
+
+function welcomeGroupDesc(title: string): string {
+  return WELCOME_GROUP_META[title]?.desc || ''
 }
 
 /* 排队问题：点击文字或编辑按钮进入行内编辑，Enter 保存、Esc 取消 */
@@ -527,6 +554,8 @@ onBeforeUnmount(() => {
 onActivated(() => {
   const pending = store.takePendingPrefill()
   if (pending) fillComposer(pending)
+  // 从数据管理页带「导入表引用」回来时组件不会重新挂载，须在激活时补消费
+  composerRef.value?.consumePendingImportedTable()
   atBottom.value = true
   void nextTick(alignConversationScroll)
 })
@@ -631,35 +660,61 @@ watch(
           class="welcome chat-message-stream"
         >
           <div class="welcome-card">
-            <div class="welcome-badge">NL2SQL · 安全执行</div>
-            <h1>问一句话，拿到投放日报</h1>
-            <p>
-              直接问，例如「昨天哪个计划线索成本超标了」。
-            </p>
+            <span class="welcome-glow" aria-hidden="true"></span>
+            <header class="welcome-head">
+              <div class="welcome-kicker">
+                <span class="welcome-badge">
+                  <span class="welcome-badge-dot" aria-hidden="true"></span>
+                  投放分析助手
+                </span>
+                <span class="welcome-kicker-note">查数据、看异常、写日报，一句话搞定</span>
+              </div>
+              <h1>问一句话，<span class="welcome-title-accent">拿到投放日报</span></h1>
+              <p class="welcome-sub">
+                直接输入你的问题，或从下方场景快速开始。
+              </p>
+            </header>
             <div class="welcome-groups">
-              <div v-for="group in WELCOME_GROUPS" :key="group.title" class="welcome-group">
-                <p class="welcome-group-title">{{ group.title }}</p>
-                <div class="tag-row">
-                  <el-tag
+              <div
+                v-for="(group, groupIndex) in WELCOME_GROUPS"
+                :key="group.title"
+                class="welcome-group"
+              >
+                <div class="welcome-group-head">
+                  <span class="welcome-group-icon" :class="`tone-${groupIndex % 4}`">
+                    <el-icon :size="15"><component :is="welcomeGroupIcon(group.title)" /></el-icon>
+                  </span>
+                  <div class="welcome-group-copy">
+                    <p class="welcome-group-title">{{ group.title }}</p>
+                    <p class="welcome-group-desc">{{ welcomeGroupDesc(group.title) }}</p>
+                  </div>
+                </div>
+                <div class="welcome-group-list">
+                  <button
                     v-for="item in group.items"
                     :key="item.question"
-                    class="example-tag"
+                    type="button"
+                    class="welcome-example"
                     :class="{ prefill: item.prefill }"
-                    effect="plain"
-                    round
                     @click="runWelcomeExample(item.question, item.prefill)"
                   >
-                    {{ item.label }}
-                  </el-tag>
+                    <span class="welcome-example-text">{{ item.label }}</span>
+                    <el-icon class="welcome-example-arrow" :size="13">
+                      <ArrowRight />
+                    </el-icon>
+                  </button>
                 </div>
               </div>
             </div>
-            <div class="capability">
-              <span>安全 SQL</span>
-              <span>结果校验</span>
-              <span>异常识别</span>
-              <span>链路追踪</span>
-            </div>
+            <footer class="welcome-foot">
+              <div class="capability">
+                <span><el-icon :size="13"><CircleCheckFilled /></el-icon>一句话查数</span>
+                <span><el-icon :size="13"><CircleCheckFilled /></el-icon>异常快速定位</span>
+                <span><el-icon :size="13"><CircleCheckFilled /></el-icon>日报一键生成</span>
+                <span><el-icon :size="13"><CircleCheckFilled /></el-icon>文件智能解读</span>
+              </div>
+              <span class="welcome-foot-note">点击示例即可开始提问</span>
+            </footer>
           </div>
         </section>
 
@@ -875,6 +930,7 @@ watch(
         :loading="store.loading"
         :prefill="prefill"
         :quote="quoted"
+        :submit-guard="composerSubmitGuard"
         @remove-quote="quoted = null"
         @submit="onSubmit"
         @stop="store.stopActive()"

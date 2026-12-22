@@ -26,6 +26,8 @@ export default defineConfig({
       clientFiles: [
         './src/layouts/AppLayout.vue',
         './src/views/DashboardView.vue',
+        './src/views/MaterialsView.vue',
+        './src/views/VideoStudioView.vue',
         './src/views/TasksView.vue',
         './src/views/SettingsView.vue',
         './src/views/DataSourceView.vue',

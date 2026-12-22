@@ -11,6 +11,7 @@ import {
   DocumentChecked,
   EditPen,
   Expand,
+  Film,
   Fold,
   MagicStick,
   Plus,
@@ -18,6 +19,7 @@ import {
   Setting,
   Share,
   Star,
+  VideoCamera,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { SessionSearchItem } from '@/api/types'
@@ -382,6 +384,8 @@ function onMenuSelect(): void {
 /** 悬停即预取目标页 chunk，点击时无需等待网络，也不在后台空转解析大依赖 */
 const PREFETCH_VIEWS: Record<string, () => Promise<unknown>> = {
   '/dashboard': () => import('@/views/DashboardView.vue'),
+  '/materials': () => import('@/views/MaterialsView.vue'),
+  '/video-studio': () => import('@/views/VideoStudioView.vue'),
   '/eval': () => import('@/views/EvalView.vue'),
   '/tasks': () => import('@/views/TasksView.vue'),
   '/skills': () => import('@/views/SkillsView.vue'),
@@ -546,6 +550,22 @@ async function deleteSelected(): Promise<void> {
         <el-icon><DataAnalysis /></el-icon>
         <template #title>
           <span class="menu-title">数据看板</span>
+        </template>
+      </el-menu-item>
+      <el-menu-item index="/materials" data-tour="nav-materials" @mouseenter="prefetchView('/materials')">
+        <el-icon><Film /></el-icon>
+        <template #title>
+          <span class="menu-title">素材分析</span>
+        </template>
+      </el-menu-item>
+      <el-menu-item
+        index="/video-studio"
+        data-tour="nav-video-studio"
+        @mouseenter="prefetchView('/video-studio')"
+      >
+        <el-icon><VideoCamera /></el-icon>
+        <template #title>
+          <span class="menu-title">视频工坊</span>
         </template>
       </el-menu-item>
       <el-menu-item

@@ -10,6 +10,8 @@ import { usePreferencesStore } from '@/stores/preferences'
 
 const LoginView = () => import('@/views/LoginView.vue')
 const DashboardView = () => import('@/views/DashboardView.vue')
+const MaterialsView = () => import('@/views/MaterialsView.vue')
+const VideoStudioView = () => import('@/views/VideoStudioView.vue')
 const EvalView = () => import('@/views/EvalView.vue')
 const TasksView = () => import('@/views/TasksView.vue')
 const SkillsView = () => import('@/views/SkillsView.vue')
@@ -18,6 +20,7 @@ const TrashView = () => import('@/views/TrashView.vue')
 const SettingsHubView = () => import('@/views/SettingsHubView.vue')
 const ManualView = () => import('@/views/ManualView.vue')
 const ShareView = () => import('@/views/ShareView.vue')
+const ReviewView = () => import('@/views/ReviewView.vue')
 const ErrorView = () => import('@/views/ErrorView.vue')
 
 /**
@@ -26,6 +29,8 @@ const ErrorView = () => import('@/views/ErrorView.vue')
  */
 const IDLE_VIEWS: Array<() => Promise<unknown>> = [
   DashboardView,
+  MaterialsView,
+  VideoStudioView,
   EvalView,
   TasksView,
   SkillsView,
@@ -86,6 +91,12 @@ const router = createRouter({
       meta: { title: '分享报告', publicRoute: true, blank: true },
     },
     {
+      path: '/review/:token',
+      name: 'review',
+      component: ReviewView,
+      meta: { title: '视频审片', publicRoute: true, blank: true },
+    },
+    {
       path: '/403',
       name: 'forbidden',
       component: ErrorView,
@@ -109,6 +120,13 @@ const router = createRouter({
     },
     { path: '/chat', name: 'chat', component: ChatView, meta: { title: '智能问数' } },
     { path: '/dashboard', name: 'dashboard', component: DashboardView, meta: { title: '数据看板' } },
+    { path: '/materials', name: 'materials', component: MaterialsView, meta: { title: '素材分析' } },
+    {
+      path: '/video-studio',
+      name: 'video-studio',
+      component: VideoStudioView,
+      meta: { title: '视频工坊' },
+    },
     {
       path: '/eval',
       name: 'eval',

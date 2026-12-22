@@ -72,8 +72,35 @@ def _is_expired(record: dict[str, Any], now: dt.datetime | None = None) -> bool:
 
 
 def _hash_password(token: str, password: str) -> str:
-    """密码哈希：以 token 作为盐，避免同密码在不同链接间可直接比对。"""
-    return hashlib.sha256(f"{token}:{password}".encode("utf-8")).hexdigest()
+    """密码哈希：以 token 作为盐 + scrypt 慢哈希，避免同密码跨链接可比对与离线爆破。"""
+    salt = hashlib.sha256(token.encode("utf-8")).digest()[:16]
+    digest = hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32
+    )
+    return f"scrypt$16384$8$1${digest.hex()}"
+
+
+def _verify_password(token: str, password: str, stored: str) -> bool:
+    """校验分享密码；兼容旧版 sha256(token:password) 哈希，验证通过后可平滑升级。"""
+    if stored.startswith("scrypt$"):
+        parts = stored.split("$")
+        if len(parts) != 5:
+            return False
+        try:
+            n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+            digest = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=hashlib.sha256(token.encode("utf-8")).digest()[:16],
+                n=n,
+                r=r,
+                p=p,
+                dklen=32,
+            )
+        except (ValueError, TypeError):
+            return False
+        return hmac.compare_digest(digest.hex(), parts[4])
+    legacy = hashlib.sha256(f"{token}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy, stored)
 
 
 def _cleanup_items(items: list[dict[str, Any]], now: dt.datetime | None = None) -> tuple[list[dict[str, Any]], int]:
@@ -246,7 +273,11 @@ def get_public_share(
     ip: str = "",
     user_agent: str = "",
 ) -> dict[str, Any]:
-    """公开读取分享快照；失效/过期/撤销/密码校验失败抛 ShareError 子类。"""
+    """公开读取分享快照；失效/过期/撤销/密码校验失败抛 ShareError 子类。
+
+    scrypt 校验在锁外执行：公开匿名端点打错密码也会各花几十毫秒 CPU，
+    放在全局锁内会把所有分享的读/建/撤一起拖住。
+    """
     clean = (token or "").strip()
     if not clean or len(clean) > 128:
         raise ShareError("分享链接不存在")
@@ -261,12 +292,23 @@ def get_public_share(
         if _is_expired(record):
             raise ShareError("分享链接已过期，请联系分享人重新生成")
         stored_hash = str(record.get("password_hash") or "")
-        if stored_hash:
-            if not presented:
-                raise SharePasswordRequired("该分享链接已设置访问密码，请输入后查看")
-            if not hmac.compare_digest(_hash_password(clean, presented), stored_hash):
-                raise SharePasswordInvalid("访问密码错误，请重新输入")
-        if touch:
+    if stored_hash:
+        if not presented:
+            raise SharePasswordRequired("该分享链接已设置访问密码，请输入后查看")
+        if not _verify_password(clean, presented, stored_hash):
+            raise SharePasswordInvalid("访问密码错误，请重新输入")
+    if touch:
+        upgraded_hash = ""
+        if stored_hash and not stored_hash.startswith("scrypt$"):
+            # 旧版弱哈希验证通过后顺带升级为 scrypt
+            upgraded_hash = _hash_password(clean, presented)
+        with _LOCK:
+            items = _load()
+            record = next((item for item in items if item.get("token") == clean), None)
+            if record is None or record.get("revoked") or _is_expired(record):
+                raise ShareError("分享链接不存在或已失效")
+            if upgraded_hash:
+                record["password_hash"] = upgraded_hash
             now = dt.datetime.now()
             record["views"] = int(record.get("views") or 0) + 1
             record["last_viewed_at"] = now.isoformat(timespec="seconds")

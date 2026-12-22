@@ -28,6 +28,9 @@ config/attachments/
 # 运行时状态/分享记录/知识巩固备份：应用自建，不入库
 config/data_alert_state.json
 config/shares.json
+# 用户自定义流程（playbook）运行时存储
+config/playbooks.json
+config/playbooks.*.tmp
 config/knowledge/_backup/
 config/import_drop/
 config/import_drop_state.json
@@ -73,3 +76,24 @@ config/metric_alert_state.json
 config/metric_alert_defaults_seeded.flag
 config/knowledge_web_learn.json
 config/target_risk_state.json
+
+# 视频渲染：成片与渲染任务落盘（分镜与素材保留入库）
+config/video_render/output/
+# 视频审片分享、投放回流与临时文件（运行时状态）
+config/video_reviews.json
+config/video_reviews.json.tmp
+config/video_render/performance.json
+config/video_render/performance.json.tmp
+
+# 素材分析：上传素材、抽帧与分析缓存（运行时产物）
+config/materials/
+
+# 素材分析还原分镜时生成的背景帧（运行时产物）
+config/video_render/assets/materials/
+
+# 视频工坊运行时产物（渲染输出/TTS/素材帧/分镜，README 除外）
+config/video_render/*
+!config/video_render/README.md
+
+# 临时评审目录
+.reviewtmp/

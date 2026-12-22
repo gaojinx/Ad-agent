@@ -32,8 +32,10 @@ from app.core import (
     stream_bus,
     targets,
     typo,
+    video_render,
     web_search,
 )
+from app.core import attachments as attachment_store
 from app.core import baselines as baseline_store
 from app.core import feedback as feedback_store
 from app.core import memory as memory_store
@@ -1261,6 +1263,46 @@ def _understanding_recent_dialogue(state: AgentState) -> str:
     return "\n".join(lines)[-4400:]
 
 
+def _video_render_requested(state: AgentState, question: str, original: str) -> bool:
+    """本轮是否走视频渲染技能：显式引用 / 关键词路由 / 渲染指令 / 分镜 JSON 附件。
+
+    技能被管理员停用时不做关键词路由与渲染节点接管，保持既有停用语义。
+    """
+    try:
+        disabled = set(get_settings().disabled_skills or [])
+    except Exception:  # noqa: BLE001
+        disabled = set()
+    if "video_render" in disabled:
+        return False
+    override = str(state.get("skill_override") or "").strip()
+    if override:
+        return override == "video_render"
+    for text in (original, question):
+        if not text:
+            continue
+        try:
+            skill = select_skill(text)
+        except Exception:  # noqa: BLE001 - 技能路由失败不影响后续关键词判断
+            skill = None
+        if skill is not None and skill.name == "video_render":
+            return True
+        if video_render.looks_like_render_request(text):
+            return True
+    if video_render.contains_storyboard_text(original) or video_render.contains_storyboard_text(question):
+        return True
+    for file_id in state.get("attachment_ids") or []:
+        try:
+            record = attachment_store.get_attachment(str(file_id))
+        except Exception:  # noqa: BLE001
+            continue
+        if not record:
+            continue
+        filename = str(record.get("filename") or "").lower()
+        if filename.endswith(".json") and '"scenes"' in str(record.get("text") or ""):
+            return True
+    return False
+
+
 def _should_understand(state: AgentState, question: str) -> tuple[bool, str]:
     """按需触发理解节点：只处理引用、短句和指代，不为普通取数增加一次模型调用。"""
     if not get_settings().understanding_enabled:
@@ -1268,6 +1310,11 @@ def _should_understand(state: AgentState, question: str) -> tuple[bool, str]:
     original = (state.get("original_question") or question or "").strip()
     if not original:
         return False, "空问题"
+    # 视频渲染请求要保留原始分镜 JSON / 文件名，不交给理解模型改写或反问
+    if state.get("skill_override") == "video_render" or video_render.looks_like_render_request(
+        original
+    ) or video_render.contains_storyboard_text(original):
+        return False, "视频渲染请求保留原句"
     if state.get("invalid_question") or is_calendar_question(original):
         return False, "日历/无效输入"
     # 配置/接入类问题要保留原始术语（API Key、.env、Base URL），改写只会丢信息
@@ -1355,7 +1402,11 @@ def understand_node(state: AgentState) -> dict:
     # 让后续关键词、动作、时间解析和模型理解都看到更可能的本意。
     typo_fixes: list[tuple[str, str]] = []
     typo_hint = ""
-    if not state.get("attachment_context") and not link_fetch.extract_urls(question):
+    if (
+        not state.get("attachment_context")
+        and not link_fetch.extract_urls(question)
+        and not video_render.contains_storyboard_text(question)
+    ):
         typo_fixed, typo_fixes = typo.correct(question)
         if typo_fixes and typo_fixed != question:
             question = typo_fixed
@@ -1566,10 +1617,23 @@ def intent_node(state: AgentState) -> dict:
     question = state.get("question", "").strip()
     original_question = (state.get("original_question") or question).strip()
     # 兜底再做一次轻量错别字纠正（理解节点被关闭或跳过时仍能识别「销耗/点机率/前台」等）
-    if not state.get("attachment_context") and not link_fetch.extract_urls(question):
+    if (
+        not state.get("attachment_context")
+        and not link_fetch.extract_urls(question)
+        and not video_render.contains_storyboard_text(question)
+    ):
         typo_fixed, typo_fixes = typo.correct(question)
         if typo_fixes and typo_fixed != question:
             question = typo_fixed
+    # 视频渲染技能：分镜 JSON → 渲染 → 校验，不进入投放 SQL 链
+    if _video_render_requested(state, question, original_question):
+        return {
+            "intent": "in_scope",
+            "video_render": True,
+            "intent_reason": "命中视频渲染技能，进入分镜渲染与成片校验",
+            "skill_name": "video_render",
+            "trace": _append_trace(state, "intent", started, "video_render"),
+        }
     lowered = question.lower()
     # 用户直接丢链接：本轮走链接内容抓取与通用回答，不进入投放 SQL 链。
     # 附件优先；URL 含 token/delete 等查询串时不参与安全关键词匹配。
@@ -1653,7 +1717,31 @@ def intent_node(state: AgentState) -> dict:
         }
         if action.type in {"set_target", "delete_target", "create_alert_rule", "delete_alert_rule"}:
             payload["action_params"] = action.params()
+        if action.type in {"create_playbook", "run_playbook", "delete_playbook"}:
+            payload["action_playbook_name"] = action.playbook_name
+            payload["action_playbook_steps"] = list(action.playbook_steps)
         return payload
+
+    # 自动学习触发：问句命中已保存的自定义流程（且本轮不是流程内部步骤）时直接套用。
+    # 显式指令（教学/点名执行）已在上面的 detect_action 优先处理，这里只兜「下次遇到同样的指令」。
+    if not int(state.get("playbook_depth") or 0):
+        try:
+            from app.core import playbooks
+
+            matched = playbooks.match_playbook(question, str(state.get("user_id") or ""))
+            if matched is not None:
+                return {
+                    "intent": "in_scope",
+                    "action_type": "run_playbook",
+                    "action_playbook_id": matched["id"],
+                    "action_question": matched["name"],
+                    "intent_reason": f"命中自定义流程「{matched['name']}」",
+                    "trace": _append_trace(
+                        state, "intent", started, f"playbook:{matched['name']}"
+                    ),
+                }
+        except Exception:  # noqa: BLE001 - 流程匹配失败不影响正常问答
+            pass
 
     if link_urls and not state.get("attachment_context"):
         return {
@@ -2685,9 +2773,338 @@ def action_node(state: AgentState) -> dict:
         return _action_create_alert_rule(state, started)
     if action_type == "delete_alert_rule":
         return _action_delete_alert_rule(state, started)
+    if action_type == "create_playbook":
+        return _action_create_playbook(state, started)
+    if action_type == "run_playbook":
+        return _action_run_playbook(state, started)
+    if action_type == "list_playbooks":
+        return _action_list_playbooks(state, started)
+    if action_type == "delete_playbook":
+        return _action_delete_playbook(state, started)
+    if action_type == "save_playbook_from_session":
+        return _action_save_playbook_from_session(state, started)
     if action_type in {"run_task", "enable_task", "disable_task", "view_task", "update_task"}:
         return _action_task_command(state, started)
     return _action_result(state, started, "暂不支持这个操作。", ok=False, summary="未知动作")
+
+
+# ---------------------------------------------------------------- 自定义流程
+def _resolve_playbook(state: AgentState, playbooks) -> dict[str, Any] | None:
+    """按 state 里的 id / 名称 / 最近使用解析流程（限本人归属）。"""
+    owner = str(state.get("user_id") or "").strip()
+    playbook_id = str(state.get("action_playbook_id") or "").strip()
+    if playbook_id:
+        found = playbooks.get_playbook(playbook_id, owner_id=owner)
+        if found is not None:
+            return found
+    name = str(state.get("action_playbook_name") or state.get("action_question") or "").strip()
+    if name:
+        found = playbooks.find_by_name(name, owner_id=owner)
+        if found is not None:
+            return found
+    # 「按上次的流程」：本人最近使用的流程
+    mine = playbooks.list_playbooks(owner_id=owner)
+    for item in mine:
+        if item.get("last_used_at"):
+            return item
+    return (mine or [None])[0] if mine else None
+
+
+def _action_create_playbook(state: AgentState, started: float) -> dict:
+    from app.core import playbooks
+
+    name = str(state.get("action_playbook_name") or state.get("action_question") or "").strip()
+    steps = [str(step) for step in (state.get("action_playbook_steps") or []) if str(step).strip()]
+    if len(steps) < 2:
+        return _action_result(
+            state,
+            started,
+            "我在记流程，但没拆出至少两个步骤。可以这样告诉我："
+            "「记住流程：名字，第一步……，第二步……，第三步……」，"
+            "或者「先把刚才的问答保存为流程」直接沉淀当前会话。",
+            ok=False,
+            summary="流程步骤不足",
+        )
+    try:
+        created = playbooks.create_playbook(
+            name or steps[0][:16],
+            steps,
+            owner_id=str(state.get("user_id") or ""),
+            source="chat",
+        )
+    except playbooks.PlaybookError as exc:
+        return _action_result(state, started, str(exc), ok=False, summary="流程创建失败")
+
+    lines = "\n".join(
+        f"{index + 1}. {step}" for index, step in enumerate(created["steps"])
+    )
+    report = (
+        f"已记住流程「{created['name']}」，共 {len(created['steps'])} 步：\n\n{lines}\n\n"
+        f"以后说「执行{created['name']}流程」，或直接提到「{created['name']}」，"
+        "我就按这套步骤逐步执行并汇总成一份报告。"
+    )
+    return _action_result(
+        state, started, report, name=created["name"], summary="流程已记住"
+    )
+
+
+def _action_run_playbook(state: AgentState, started: float) -> dict:
+    from app.core import playbooks
+
+    playbook = _resolve_playbook(state, playbooks)
+    if playbook is None:
+        available = playbooks.list_playbooks(owner_id=str(state.get("user_id") or ""))
+        hint = (
+            "、".join(item["name"] for item in available[:5]) or "还没有保存过流程"
+        )
+        return _action_result(
+            state,
+            started,
+            f"没找到要执行的流程。当前可用的流程：{hint}。"
+            "也可以先说「记住流程：名字，第一步……第二步……」教我一个。",
+            ok=False,
+            summary="流程不存在",
+        )
+    if not playbook.get("enabled", True):
+        return _action_result(
+            state,
+            started,
+            f"流程「{playbook['name']}」当前已停用，请到流程管理启用后再执行。",
+            ok=False,
+            summary="流程已停用",
+        )
+
+    def _progress(index: int, total: int, step: str, done: bool) -> None:
+        # 流式入口：把每步的开始/结束作为思考增量推给前端，非流式调用是空操作
+        stream_bus.thinking(
+            f"{'✔' if done else '▶'} 步骤 {index + 1}/{total}：{step[:40]}"
+        )
+
+    result = playbooks.run_playbook(
+        playbook,
+        user_id=str(state.get("user_id") or ""),
+        playbook_depth=int(state.get("playbook_depth") or 0),
+        on_step=_progress,
+    )
+    info = result.get("playbook") or {}
+    return {
+        **_answer_model_patch(),
+        "report": result.get("report") or "",
+        "intent": "in_scope",
+        "intent_title": result.get("intent_title") or f"流程「{playbook['name']}」执行完成",
+        "intent_reason": result.get("intent_reason") or f"按自定义流程「{playbook['name']}」执行",
+        "sql": "",
+        "sql_valid": True,
+        "time_matched": True,
+        "playbook": info,
+        "trace": _append_trace(
+            state,
+            "action",
+            started,
+            f"流程「{playbook['name']}」{len(info.get('steps') or [])} 步"
+            f"（失败 {info.get('failed') or 0} 步）",
+        ),
+    }
+
+
+def _action_list_playbooks(state: AgentState, started: float) -> dict:
+    from app.core import playbooks
+
+    items = playbooks.list_playbooks(owner_id=str(state.get("user_id") or ""))
+    if not items:
+        return _action_result(
+            state,
+            started,
+            "你还没有保存任何流程。可以说「记住流程：名字，第一步……第二步……」教我一个，"
+            "或者说「把刚才的问答保存为流程」沉淀当前会话。",
+            summary="暂无流程",
+        )
+    lines = "\n".join(
+        f"- {item['name']}（{len(item['steps'])} 步，已用 {item['use_count']} 次，"
+        f"{'启用' if item.get('enabled', True) else '停用'}）"
+        for item in items[:10]
+    )
+    return _action_result(state, started, f"当前保存了 {len(items)} 个流程：\n\n{lines}", summary="流程列表")
+
+
+def _action_delete_playbook(state: AgentState, started: float) -> dict:
+    from app.core import playbooks
+
+    name = str(state.get("action_playbook_name") or state.get("action_question") or "").strip()
+    owner = str(state.get("user_id") or "")
+    target = None
+    if name:
+        target = playbooks.find_by_name(name, owner_id=owner)
+    if target is None:
+        mine = playbooks.list_playbooks(owner_id=owner)
+        if len(mine) == 1:
+            target = mine[0]
+    if target is None:
+        return _action_result(
+            state,
+            started,
+            "没找到要删除的流程。可以先说「流程列表」看看已保存的流程名。",
+            ok=False,
+            summary="流程不存在",
+        )
+    playbooks.delete_playbook(target["id"], owner_id=owner)
+    return _action_result(
+        state, started, f"已删除流程「{target['name']}」。", summary="流程已删除"
+    )
+
+
+def _action_save_playbook_from_session(state: AgentState, started: float) -> dict:
+    from app.core import playbooks
+
+    session_id = str(state.get("session_id") or "").strip()
+    if not session_id:
+        return _action_result(
+            state,
+            started,
+            "当前对话还没有会话记录，无法沉淀流程。先正常问几轮问题后再保存。",
+            ok=False,
+            summary="缺少会话记录",
+        )
+    try:
+        created = playbooks.save_recent_as_playbook(
+            session_id,
+            str(state.get("user_id") or ""),
+            name=str(state.get("action_question") or "").strip(),
+        )
+    except playbooks.PlaybookError as exc:
+        return _action_result(state, started, str(exc), ok=False, summary="沉淀失败")
+
+    lines = "\n".join(
+        f"{index + 1}. {step}" for index, step in enumerate(created["steps"])
+    )
+    return _action_result(
+        state,
+        started,
+        f"已把刚才的问答沉淀为流程「{created['name']}」：\n\n{lines}\n\n"
+        f"以后说「执行{created['name']}流程」即可一键重跑这套步骤。",
+        name=created["name"],
+        summary="流程已沉淀",
+    )
+
+
+def _render_entries_from_state(state: AgentState) -> tuple[list[dict[str, Any]], str]:
+    """收集待渲染分镜条目：消息内联 JSON > 附件 JSON > 分镜目录（按名匹配 / 批量 / 仅列出）。"""
+    question = str(state.get("question") or state.get("original_question") or "")
+    original = str(state.get("original_question") or question)
+    text = "\n".join(item for item in (original, question) if item)
+    storyboards = video_render.extract_storyboards_from_text(text)
+    if not storyboards:
+        for file_id in state.get("attachment_ids") or []:
+            try:
+                record = attachment_store.get_attachment(str(file_id))
+            except Exception:  # noqa: BLE001
+                continue
+            if not record:
+                continue
+            if not str(record.get("filename") or "").lower().endswith(".json"):
+                continue
+            storyboards.extend(
+                video_render.extract_storyboards_from_text(str(record.get("text") or ""))
+            )
+            if len(storyboards) >= video_render.MAX_BATCH_ITEMS:
+                break
+    if not storyboards and state.get("attachment_context"):
+        storyboards = video_render.extract_storyboards_from_text(
+            str(state.get("attachment_context") or "")
+        )
+    if storyboards:
+        entries = [
+            {"label": str(item.get("name") or ""), "storyboard": item}
+            for item in storyboards[: video_render.MAX_BATCH_ITEMS]
+        ]
+        return entries, "inline"
+    entries = video_render.load_storyboards_dir()
+    if not entries:
+        return [], "none"
+    scope = f"{original}\n{question}".lower()
+    matched = [
+        entry
+        for entry in entries
+        if entry.get("label") and str(entry.get("label")).lower() in scope
+    ]
+    if matched:
+        return matched[: video_render.MAX_BATCH_ITEMS], "dir_matched"
+    if any(
+        word in scope
+        for word in ("批量", "全部", "所有", "目录", "示例", "storyboards", "分镜库", "都渲染")
+    ):
+        return entries[: video_render.MAX_BATCH_ITEMS], "dir_all"
+    return entries[: video_render.MAX_BATCH_ITEMS], "list_only"
+
+
+def video_render_node(state: AgentState) -> dict:
+    """视频渲染技能：分镜 JSON → 渲染 → 校验（单条/批量），输出中文报告与结构化结果。"""
+    started = time.perf_counter()
+    try:
+        entries, source = _render_entries_from_state(state)
+    except Exception as exc:  # noqa: BLE001 - 分镜解析异常降级为可读报错
+        logger.warning("collect render entries failed: %s", exc)
+        entries, source = [], f"error:{exc}"
+    if not entries or source == "list_only":
+        available = [
+            str(entry.get("label"))
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("label")
+        ]
+        report = video_render.build_usage_text()
+        if available:
+            report += (
+                "\n\n当前已有分镜："
+                + "、".join(f"`{name}`" for name in available[:10])
+                + "。直接说「渲染 <分镜名>」或「批量渲染全部分镜」。"
+            )
+        result = {
+            "ok": False,
+            "summary": {"total": 0, "ok": 0, "failed": 0},
+            "items": [],
+            "available_storyboards": available,
+        }
+        return {
+            "report": report,
+            "general_answer": True,
+            "video_render": True,
+            "video_render_result": result,
+            "reply_title": "视频渲染",
+            "skill_name": "video_render",
+            "intent_reason": "视频渲染技能用法说明",
+            "trace": _append_trace(state, "video_render", started, "未找到待渲染分镜，返回用法说明"),
+        }
+    try:
+        manifest = video_render.render_batch(entries, max_workers=2)
+        summary = manifest.get("summary") or {}
+        result = {**manifest, "ok": bool(summary.get("ok"))}
+        report = video_render.build_report(manifest)
+        trace_summary = (
+            f"渲染 {summary.get('total', 0)} 条，成功 {summary.get('ok', 0)} 失败 {summary.get('failed', 0)}"
+        )
+        trace_status = "success" if int(summary.get("failed", 0) or 0) == 0 else "failed"
+    except Exception as exc:  # noqa: BLE001 - 渲染异常不打断对话，返回可读原因
+        logger.warning("video_render_node failed: %s", exc, exc_info=True)
+        message = str(exc) if isinstance(exc, video_render.VideoRenderError) else f"视频渲染失败：{exc}"
+        result = {
+            "ok": False,
+            "summary": {"total": len(entries), "ok": 0, "failed": len(entries)},
+            "items": [],
+            "error": message,
+        }
+        report = f"## 视频渲染失败\n\n{message}"
+        trace_summary = message[:80]
+        trace_status = "failed"
+    return {
+        "report": report,
+        "general_answer": True,
+        "video_render": True,
+        "video_render_result": result,
+        "reply_title": "视频渲染",
+        "skill_name": "video_render",
+        "intent_reason": "分镜 JSON 渲染并完成成片校验",
+        "trace": _append_trace(state, "video_render", started, trace_summary, status=trace_status),
+    }
 
 
 _WEB_LOOKUP_HINTS = (
@@ -2944,6 +3361,24 @@ def general_answer_node(state: AgentState) -> dict:
         )
     if recent_dialogue:
         context_blocks.append(f"【最近对话】\n{recent_dialogue}")
+    # 行业知识库（含 AI 外部学习自动启用的知识）：通用问答同样按关键词匹配注入，
+    # 使学习结果不只用于数据报告，也能在行业规则/玩法/趋势类问答中被引用。
+    knowledge_docs: list[Any] = []
+    if not link_urls:
+        try:
+            if get_settings().knowledge_enabled:
+                knowledge_docs = knowledge.select_knowledge(question)
+        except Exception:  # noqa: BLE001 - 知识库异常不影响通用问答
+            knowledge_docs = []
+        if knowledge_docs:
+            context_blocks.append(
+                "【行业知识库参考（系统知识库自动匹配，仅在与当前问题相关时采用）】\n"
+                f"{knowledge.format_knowledge(knowledge_docs)}\n"
+                "使用规则：相关时自然融入回答，并在回答末尾注明「知识库参考：<标题>」；"
+                "不相关就忽略，不要强行引用；自动学习的外部知识仅作行业参考，"
+                "不要把它写成人人必须遵守的官方政策，也不要编造具体数据、条款或来源。"
+            )
+    knowledge_refs = knowledge.refs(knowledge_docs)
     # 链接内容分析：先抓取用户提供的 URL 正文，再交给模型作答；
     # 抓取失败也把明确原因交给模型，避免模型假装看过页面。
     link_results: list[dict[str, Any]] = []
@@ -3129,6 +3564,7 @@ def general_answer_node(state: AgentState) -> dict:
             "report": f"这个问题暂时没能回答出来。{guidance}",
             "general_answer": False,
             "sql": "",
+            "knowledge_refs": knowledge_refs,
             "web_decision": web_decision,
             "trace": _append_trace(state, "general_answer", started, "回答失败", status="failed"),
         }
@@ -3159,6 +3595,8 @@ def general_answer_node(state: AgentState) -> dict:
         trace_summary = "通用回答（规则判断无需联网）"
     if hit_domain and not link_urls:
         trace_summary += "（域内问题，未附引导）"
+    if knowledge_refs:
+        trace_summary += f" · 引用知识库 {len(knowledge_refs)} 条"
 
     return {
         **_answer_model_patch(),
@@ -3172,6 +3610,7 @@ def general_answer_node(state: AgentState) -> dict:
         "suggestions": follow_up_data.get("suggestions", []),
         "sql": "",
         "time_matched": True,
+        "knowledge_refs": knowledge_refs,
         "web_decision": web_decision,
         **({"web_lookup": web_meta} if web_meta else {}),
         **(
@@ -3372,6 +3811,13 @@ _RANKING_METRICS = (
     ("线索", "leads"),
     ("点击", "click"),
     ("曝光", "impression"),
+    ("成交金额", "revenue"),
+    ("成交额", "revenue"),
+    ("revenue", "revenue"),
+    ("收入", "revenue"),
+    ("转化数", "conversion"),
+    ("转化量", "conversion"),
+    ("conversion", "conversion"),
 )
 
 
@@ -3622,9 +4068,10 @@ def gen_sql_node(state: AgentState) -> dict:
                 if not isinstance(p_start, date) or not isinstance(p_end, date):
                     continue
                 if matched_imported is not None and imported_span:
-                    if p_end >= imported_span[0]:
-                        p_start = max(p_start, imported_span[0])
-                    p_end = min(p_end, imported_span[1])
+                    overlap_start = max(p_start, imported_span[0])
+                    overlap_end = min(p_end, imported_span[1])
+                    if overlap_start <= overlap_end:
+                        p_start, p_end = overlap_start, overlap_end
                 resolved_periods.append((p_label, p_start, p_end))
             if len(resolved_periods) >= 2:
                 compare_periods = resolved_periods
@@ -3639,7 +4086,7 @@ def gen_sql_node(state: AgentState) -> dict:
                     compare_table = str(matched_imported.get("table_name") or "导入表")
                     anchor_note += (
                         f"；命中导入表 {compare_table} 数据范围为 {imported_span[0].isoformat()}"
-                        f" 至 {imported_span[1].isoformat()}，范围外时段会返回空"
+                        f" 至 {imported_span[1].isoformat()}，超出部分按实际有数日期裁剪，完全范围外时段会返回空"
                     )
                 anchor_note += "。"
     except Exception:  # noqa: BLE001 - 对比时段识别失败退回单时段逻辑
@@ -5927,7 +6374,7 @@ def gen_report_node(state: AgentState) -> dict:
             except Exception:
                 return ""
 
-        def _load_industry() -> tuple[str, list[str]]:
+        def _load_industry() -> tuple[str, list[str], list[dict[str, Any]]]:
             try:
                 if forced_docs and stream_settings.knowledge_enabled:
                     docs = [
@@ -5937,9 +6384,13 @@ def gen_report_node(state: AgentState) -> dict:
                     docs = knowledge.select_knowledge(current_question)
                 else:
                     docs = []
-                return knowledge.format_knowledge(docs), [str(doc.name) for doc in docs]
+                return (
+                    knowledge.format_knowledge(docs),
+                    [str(doc.name) for doc in docs],
+                    knowledge.refs(docs),
+                )
             except Exception:
-                return "", []
+                return "", [], []
 
         def _load_feedback() -> tuple[str, str]:
             try:
@@ -5959,7 +6410,7 @@ def gen_report_node(state: AgentState) -> dict:
             fut_feedback = pool.submit(_load_feedback)
             fut_preferences = pool.submit(_load_preferences)
             account_baseline = fut_baseline.result()
-            industry_reference, knowledge_names = fut_industry.result()
+            industry_reference, knowledge_names, knowledge_refs = fut_industry.result()
             feedback_good, feedback_bad = fut_feedback.result()
             user_preferences = fut_preferences.result()
 
@@ -6020,6 +6471,7 @@ def gen_report_node(state: AgentState) -> dict:
                     "direct_answer": bool(cached.get("direct_answer", cached_shape == "lookup")),
                     "answer_shape": cached_shape,
                     "report": cached_report,
+                    "knowledge_refs": knowledge_refs,
                     "trace": _append_trace(
                         state,
                         "gen_report",
@@ -6172,6 +6624,7 @@ def gen_report_node(state: AgentState) -> dict:
                         "direct_answer": direct,
                         "answer_shape": shape,
                         "report": final_report,
+                        "knowledge_refs": knowledge_refs,
                         "trace": _append_trace(
                             state,
                             "gen_report",

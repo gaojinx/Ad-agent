@@ -1452,10 +1452,8 @@ async function saveMcp(): Promise<void> {
     }
     const next = [...mcpServers.value]
     if (mcpEditingIndex.value >= 0) {
-      // 空密钥继承旧值：编辑时未改动的掩码项提交空串
-      const old = next[mcpEditingIndex.value]
-      draft.env = { ...old.env, ...draft.env }
-      draft.headers = { ...old.headers, ...draft.headers }
+      // env/headers 只按编辑框内容提交：掩码项已由 parseKeyValue 转成空串（后端继承旧密钥），
+      // 被删除的键不能从 old 里合并回来——否则掩码字面量会被存成真密钥，且永远删不掉
       next[mcpEditingIndex.value] = draft
     } else {
       next.push(draft)

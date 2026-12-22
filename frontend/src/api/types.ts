@@ -483,6 +483,10 @@ export interface ChatResponse {
       error?: string
     }[]
   }
+  /** 本轮回答引用的知识库条目（含 AI 外部学习自动启用的知识） */
+  knowledge_refs?: { name: string; title: string; auto?: boolean }[]
+  /** 命中并执行的自定义流程信息（按用户教的步骤逐步执行时非空） */
+  playbook?: { id?: string; name?: string; steps?: string[]; failed?: number }
   /** 联网检索结果：ok=true 表示本轮确实检索到外部资料 */
   web_lookup?: { ok?: boolean; provider?: string; count?: number; urls?: string[]; error?: string }
   /** AI 联网判定：need_web / query / reason / source，说明为什么联网或不联网 */
@@ -685,6 +689,8 @@ export type ModelCapability = 'text' | 'vision' | 'video'
 
 export interface ModelProfile {
   name: string
+  /** 改名前的配置名，用于后端找回已保存的 API Key */
+  original_name?: string
   base_url: string
   model: string
   timeout_sec: number
@@ -801,6 +807,8 @@ export interface ScheduledTask {
   script?: TaskScript | null
   script_status?: 'ready' | 'failed' | ''
   script_error?: string
+  /** 同名同频任务已存在：后端返回的是已有任务而不是新建记录 */
+  duplicate?: boolean
 }
 
 /** 数据同步任务的配置：数据源适配器 + 目标表 + 回看窗口 */

@@ -9,6 +9,7 @@ import {
   Delete,
   Document,
   DocumentChecked,
+  Film,
   Lock,
   MagicStick,
   Monitor,
@@ -19,6 +20,7 @@ import {
   Setting,
   Sunny,
   User,
+  VideoCamera,
 } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -88,6 +90,24 @@ const pageItems = computed<PaletteItem[]>(() => {
       keywords: 'dashboard 看板 指标 趋势 排行',
       icon: DataAnalysis,
       path: '/dashboard',
+    },
+    {
+      id: 'page-materials',
+      kind: 'page',
+      label: '素材分析',
+      description: '投流视频/图片素材体检、抽帧与分镜还原',
+      keywords: 'materials 素材 分析 视频 图片 体检 抽帧 分镜 还原',
+      icon: Film,
+      path: '/materials',
+    },
+    {
+      id: 'page-video-studio',
+      kind: 'page',
+      label: '视频工坊',
+      description: '可视化编辑分镜、口播配音、多尺寸渲染与投放预检',
+      keywords: 'video studio 视频 渲染 分镜 工坊 配音 口播 预检 批量 模板',
+      icon: VideoCamera,
+      path: '/video-studio',
     },
     {
       id: 'page-tasks',

@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
+from app.core import audit as audit_module
 from app.core import auth, im_bot, nodes, scheduler
 from app.core import auth as auth_store
 from app.main import app, empty_task_trash, purge_task, restore_task
@@ -401,3 +402,178 @@ def test_list_sessions_owner_ids_does_not_crash(monkeypatch):
     rows = context_store.list_sessions(limit=10, owner_ids={"u1", "u2"})
     assert rows == []
     assert captured
+
+
+def test_secret_generation_persists_single_file(monkeypatch, tmp_path):
+    """并发首次启动只能落一份密钥（O_EXCL + 锁），不能各生成一份互相判签无效。"""
+    target = tmp_path / ".auth_secret"
+    monkeypatch.setattr(auth, "_SECRET", None)
+    monkeypatch.setattr(auth, "_SECRET_FILE", target)
+    monkeypatch.setattr(auth.get_settings(), "auth_secret", "")
+    first = auth._secret()
+    assert first
+    assert target.exists() and target.read_text(encoding="utf-8").strip() == first
+    monkeypatch.setattr(auth, "_SECRET", None)
+    assert auth._secret() == first  # 重新读回同一份
+
+
+def test_secret_generation_repairs_empty_file(monkeypatch, tmp_path):
+    """空/损坏的密钥文件应被修复并持久化，重启后不能每次换新密钥导致登录态失效。"""
+    target = tmp_path / ".auth_secret"
+    target.write_text("", encoding="utf-8")
+    monkeypatch.setattr(auth, "_SECRET", None)
+    monkeypatch.setattr(auth, "_SECRET_FILE", target)
+    monkeypatch.setattr(auth.get_settings(), "auth_secret", "")
+    first = auth._secret()
+    assert first
+    assert target.read_text(encoding="utf-8").strip() == first
+    monkeypatch.setattr(auth, "_SECRET", None)
+    assert auth._secret() == first
+
+
+def test_captcha_getdel_consumed_atomically(monkeypatch):
+    """Redis 验证码消费优先使用 GETDEL（一次取出即作废）。"""
+    from app.core import shared_state, stream_sessions  # noqa: F401
+
+    calls = []
+
+    class _Redis:
+        def __init__(self):
+            self.store = {}
+
+        def set(self, key, value, ex=None):
+            self.store[key] = value
+
+        def getdel(self, key):
+            calls.append(key)
+            return self.store.pop(key, None)
+
+        def delete(self, key):
+            self.store.pop(key, None)
+
+    client = _Redis()
+    shared_state.reset_for_tests(client)
+    try:
+        captcha = auth.create_captcha()
+        cid = captcha["captcha_id"]
+        raw = client.store[f"ad:captcha:{cid}"]
+        import json as _json
+
+        code = _json.loads(raw)["code"]
+        assert auth.verify_captcha(cid, code) is True
+        assert auth.verify_captcha(cid, code) is False
+        assert any(key.startswith("ad:captcha:") for key in calls)
+    finally:
+        shared_state.reset_for_tests(None, initialized=True)
+
+
+def test_ratelimit_redis_uses_pipeline(monkeypatch):
+    """Redis 限流用管道同时 INCR+EXPIRE，避免中途退出留下永不过期键。"""
+    from app.core import shared_state
+    from app.core.ratelimit import RateLimiter
+
+    ops = []
+
+    class _Pipe:
+        def incr(self, key):
+            ops.append(("incr", key))
+
+        def expire(self, key, ttl):
+            ops.append(("expire", key, ttl))
+
+        def execute(self):
+            return [1, True]
+
+    class _Redis:
+        def pipeline(self):
+            return _Pipe()
+
+    shared_state.reset_for_tests(_Redis())
+    try:
+        limiter = RateLimiter()
+        allowed, _ = limiter.hit("pipe:key", 5)
+        assert allowed is True
+        assert [op[0] for op in ops] == ["incr", "expire"]
+    finally:
+        shared_state.reset_for_tests(None, initialized=True)
+
+
+def test_examples_endpoint_returns_items():
+    client = TestClient(app)
+    resp = client.get("/examples")
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert items and all("question" in item for item in items)
+
+
+# ---------- 第三轮 review 修复回归 ----------
+
+
+def test_execute_task_no_self_deadlock_on_duplicate_run(monkeypatch, tmp_path):
+    """同一任务并发触发第二次 execute_task 时不能自死锁（_LOCK 内调 get_task）。"""
+    import threading
+    import time as _time
+
+    monkeypatch.setattr(scheduler, "TASKS_FILE", tmp_path / "tasks.json")
+    monkeypatch.setattr(scheduler, "RUNS_FILE", tmp_path / "runs.json")
+    task = scheduler.upsert_task({"name": "死锁检查", "question": "昨日消耗", "owner_id": "u1"})
+    release = threading.Event()
+    original = scheduler._execute_locked
+
+    def slow_execute(task_id, trigger="manual", sync_range=None):
+        release.wait(5)
+        return original(task_id, trigger, sync_range=sync_range)
+
+    monkeypatch.setattr(scheduler, "_execute_locked", slow_execute)
+    first = threading.Thread(target=lambda: scheduler.execute_task(task["id"]))
+    first.start()
+    _time.sleep(0.2)  # 让第一次进入运行中
+    result: list = []
+
+    def second():
+        result.append(scheduler.execute_task(task["id"]))
+
+    second_thread = threading.Thread(target=second)
+    second_thread.start()
+    second_thread.join(5)
+    try:
+        assert not second_thread.is_alive(), "第二次 execute_task 卡死（自死锁）"
+    finally:
+        release.set()
+        first.join(5)
+
+
+def test_secret_file_lock_released(monkeypatch, tmp_path):
+    """密钥生成后锁文件必须清理，且重读得到同一份密钥。"""
+    monkeypatch.setattr(auth, "_SECRET", None)
+    monkeypatch.setattr(auth, "_SECRET_FILE", tmp_path / ".auth_secret")
+    monkeypatch.setattr(auth.get_settings(), "auth_secret", "")
+    value = auth._secret()
+    assert value
+    assert (tmp_path / ".auth_secret").read_text(encoding="utf-8").strip() == value
+    assert not (tmp_path / ".auth_secret.lock").exists()
+    monkeypatch.setattr(auth, "_SECRET", None)
+    assert auth._secret() == value
+
+
+def test_audit_detail_json_never_invalid():
+    import json as _json
+
+    nasty = {
+        "summary": "很长的摘要" * 400 + ('\t\n"quotes"\\' * 40),
+        "titles": ["标题" * 120] * 6,
+        "status": "failed",
+    }
+    out = audit_module._detail_json(nasty)
+    assert out is not None and len(out) <= audit_module._MAX_DETAIL_CHARS
+    _json.loads(out)  # 必须仍是合法 JSON
+
+
+def test_queue_item_keeps_conversation_id():
+    from app.core import live_chat
+
+    cleaned = live_chat._clean_queue_item(
+        {"id": "q1", "text": "继续", "conversationId": "conv-abc"}
+    )
+    assert cleaned is not None
+    assert cleaned.get("conversationId") == "conv-abc"

@@ -70,6 +70,10 @@ _FORBIDDEN_SCRIPT_ATTRS = {"format", "format_map", "mro"}
 _LOCK = threading.Lock()
 _LOOP_TASK: asyncio.Task | None = None
 _RUNNING: set[str] = set()
+# 每个在途执行对应的完成事件：stop 时等线程真正退出再释放分布式锁
+_RUNNING_DONE: dict[str, threading.Event] = {}
+# 调度循环派出的后台执行任务：保留引用防被 GC 回收（异常也会被吞），stop() 时统一取消/等待
+_BACKGROUND: set[asyncio.Task] = set()
 _INSTANCE_LOCK: Any = None
 # 多主机互斥：MySQL GET_LOCK 绑定在专用连接上，连接断开锁自动释放
 _SCHED_LOCK_NAME = "ad_agent_scheduler"
@@ -117,14 +121,18 @@ def load_tasks() -> list[dict[str, Any]]:
 
 def save_tasks(tasks: list[dict[str, Any]]) -> None:
     """保存活跃任务列表；回收站里的任务必须原样保留，避免创建/编辑/改期时把回收站清空。"""
-    active_ids = {item.get("id") for item in tasks if isinstance(item, dict)}
     with _LOCK:
-        trashed = [
-            item
-            for item in _read_all_locked()
-            if item.get("deleted_at") and item.get("id") not in active_ids
-        ]
-        _write_locked([*tasks, *trashed])
+        _save_tasks_locked(tasks)
+
+
+def _save_tasks_locked(tasks: list[dict[str, Any]]) -> None:
+    active_ids = {item.get("id") for item in tasks if isinstance(item, dict)}
+    trashed = [
+        item
+        for item in _read_all_locked()
+        if item.get("deleted_at") and item.get("id") not in active_ids
+    ]
+    _write_locked([*tasks, *trashed])
 
 
 def compute_next_run(task: dict[str, Any], now: datetime | None = None) -> str:
@@ -435,17 +443,19 @@ def _owned_only(tasks: list[dict[str, Any]], owner_id: str | None) -> list[dict[
 
 
 def list_tasks(owner_id: str | None = None) -> list[dict[str, Any]]:
-    tasks = load_tasks()
-    changed = _assign_task_numbers(tasks)
-    if _backfill_request_ids(tasks):
-        changed = True
-    for task in tasks:
-        if task.get("enabled") and not task.get("next_run_at"):
-            task["next_run_at"] = compute_next_run(task)
+    # 读-改-写全程持锁：补编号/回填追踪码期间并发 upsert/update 保存的旧快照会互相覆盖
+    with _LOCK:
+        tasks = _read_locked()
+        changed = _assign_task_numbers(tasks)
+        if _backfill_request_ids(tasks):
             changed = True
-    if changed:
-        save_tasks(tasks)
-    return _owned_only(tasks, owner_id)
+        for task in tasks:
+            if task.get("enabled") and not task.get("next_run_at"):
+                task["next_run_at"] = compute_next_run(task)
+                changed = True
+        if changed:
+            _save_tasks_locked(tasks)
+        return _owned_only(tasks, owner_id)
 
 
 def get_task(task_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
@@ -514,36 +524,38 @@ def find_task_by_code(code: str, owner_id: str | None = None) -> dict[str, Any] 
 
 
 def upsert_task(payload: dict[str, Any], task_id: str | None = None) -> dict[str, Any]:
-    tasks = load_tasks()
-    if task_id is None:
-        duplicate = find_duplicate_task(tasks, payload)
-        if duplicate is not None:
-            # 同名的同频任务已经存在：不再堆一条，但把这次给的执行方式/同步源补进去，
-            # 让「用同步方式重建同名任务」能把旧的 smart 任务修成真同步
-            wanted_sync = _normalize_sync(payload.get("sync"))
-            wanted_mode = str(payload.get("execution_mode") or "")
-            if wanted_sync and wanted_mode == "sync" and duplicate.get("execution_mode") != "sync":
-                duplicate["execution_mode"] = "sync"
-                duplicate["sync"] = wanted_sync
-                save_tasks(tasks)
-            return {**duplicate, "_duplicate": True}
-    index = next((i for i, item in enumerate(tasks) if item.get("id") == task_id), -1)
-    existing = tasks[index] if index >= 0 else None
-    task = normalize_task(payload, existing)
-    if index >= 0:
-        tasks[index] = task
-    else:
-        all_numbers = []
-        for item in _read_all_locked():
-            try:
-                all_numbers.append(int(item.get("seq") or 0))
-            except (TypeError, ValueError):
-                continue
-        task["seq"] = max(all_numbers, default=0) + 1
-        tasks.append(task)
-    _assign_task_numbers(tasks)
-    save_tasks(tasks)
-    return task
+    # 读-改-写全程持锁：避免并发保存互相覆盖（丢任务编辑或丢执行状态回写）
+    with _LOCK:
+        tasks = _read_locked()
+        if task_id is None:
+            duplicate = find_duplicate_task(tasks, payload)
+            if duplicate is not None:
+                # 同名的同频任务已经存在：不再堆一条，但把这次给的执行方式/同步源补进去，
+                # 让「用同步方式重建同名任务」能把旧的 smart 任务修成真同步
+                wanted_sync = _normalize_sync(payload.get("sync"))
+                wanted_mode = str(payload.get("execution_mode") or "")
+                if wanted_sync and wanted_mode == "sync" and duplicate.get("execution_mode") != "sync":
+                    duplicate["execution_mode"] = "sync"
+                    duplicate["sync"] = wanted_sync
+                    _save_tasks_locked(tasks)
+                return {**duplicate, "_duplicate": True}
+        index = next((i for i, item in enumerate(tasks) if item.get("id") == task_id), -1)
+        existing = tasks[index] if index >= 0 else None
+        task = normalize_task(payload, existing)
+        if index >= 0:
+            tasks[index] = task
+        else:
+            all_numbers = []
+            for item in _read_all_locked():
+                try:
+                    all_numbers.append(int(item.get("seq") or 0))
+                except (TypeError, ValueError):
+                    continue
+            task["seq"] = max(all_numbers, default=0) + 1
+            tasks.append(task)
+        _assign_task_numbers(tasks)
+        _save_tasks_locked(tasks)
+        return task
 
 
 def delete_task(task_id: str) -> bool:
@@ -667,18 +679,19 @@ def empty_trash(
 
 
 def _update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:
-    tasks = load_tasks()
-    updated: dict[str, Any] | None = None
-    for task in tasks:
-        if task.get("id") != task_id:
-            continue
-        task.update(fields)
-        task["next_run_at"] = compute_next_run(task)
-        updated = task
-        break
-    if updated is not None:
-        save_tasks(tasks)
-    return updated
+    with _LOCK:
+        tasks = _read_locked()
+        updated: dict[str, Any] | None = None
+        for task in tasks:
+            if task.get("id") != task_id:
+                continue
+            task.update(fields)
+            task["next_run_at"] = compute_next_run(task)
+            updated = task
+            break
+        if updated is not None:
+            _save_tasks_locked(tasks)
+        return updated
 
 
 def _latest_stat_date() -> date:
@@ -1657,13 +1670,24 @@ def execute_task(
     sync_range: tuple[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """同步执行一次任务，供 API 立即执行与调度线程复用。"""
-    if task_id in _RUNNING:
-        return get_task(task_id)
-    _RUNNING.add(task_id)
+    done = threading.Event()
+    with _LOCK:
+        if task_id in _RUNNING:
+            # 已在执行：返回当前任务快照。注意这里仍持有不可重入的 _LOCK，
+            # 不能调用 get_task/list_tasks（它们会再次加锁导致自死锁）。
+            return next(
+                (dict(item) for item in _read_locked() if item.get("id") == task_id),
+                None,
+            )
+        _RUNNING.add(task_id)
+        _RUNNING_DONE[task_id] = done
     try:
         return _execute_locked(task_id, trigger, sync_range=sync_range)
     finally:
-        _RUNNING.discard(task_id)
+        with _LOCK:
+            _RUNNING.discard(task_id)
+            _RUNNING_DONE.pop(task_id, None)
+        done.set()
 
 
 async def _loop() -> None:
@@ -1678,7 +1702,11 @@ async def _loop() -> None:
                 except ValueError:
                     due = True
                 if due and task["id"] not in _RUNNING:
-                    asyncio.create_task(asyncio.to_thread(execute_task, task["id"], "schedule"))
+                    child = asyncio.create_task(
+                        asyncio.to_thread(execute_task, task["id"], "schedule")
+                    )
+                    _BACKGROUND.add(child)
+                    child.add_done_callback(_BACKGROUND.discard)
         except Exception:  # pragma: no cover - 调度循环不应中断
             pass
         try:
@@ -1706,21 +1734,23 @@ async def _loop() -> None:
 
 def _roll_forward() -> None:
     """启动时把已过期任务推到下一个周期，避免服务重启后立即补跑历史任务。"""
-    tasks = load_tasks()
-    changed = False
-    for task in tasks:
-        if not task.get("enabled"):
-            continue
-        raw = task.get("next_run_at")
-        try:
-            stale = not raw or datetime.fromisoformat(raw) < _now()
-        except ValueError:
-            stale = True
-        if stale:
-            task["next_run_at"] = compute_next_run(task)
-            changed = True
-    if changed:
-        save_tasks(tasks)
+    # 读-改-写全程持锁，与 list_tasks/upsert_task 同口径，防止并发保存丢更新
+    with _LOCK:
+        tasks = _read_locked()
+        changed = False
+        for task in tasks:
+            if not task.get("enabled"):
+                continue
+            raw = task.get("next_run_at")
+            try:
+                stale = not raw or datetime.fromisoformat(raw) < _now()
+            except ValueError:
+                stale = True
+            if stale:
+                task["next_run_at"] = compute_next_run(task)
+                changed = True
+        if changed:
+            _save_tasks_locked(tasks)
 
 
 def _acquire_db_lock() -> bool:
@@ -1837,4 +1867,19 @@ async def stop() -> None:
     except asyncio.CancelledError:
         pass
     _LOOP_TASK = None
+    # 等调度派出的在途执行收尾，再释放实例锁，避免新实例重复执行同一任务。
+    # 取消 asyncio 包装任务不会停止底层线程，必须等线程自己的完成事件
+    pending = [task for task in _BACKGROUND if not task.done()]
+    if pending:
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=10)
+        except Exception:  # noqa: BLE001 - 超时也继续等线程事件
+            for task in pending:
+                task.cancel()
+    with _LOCK:
+        events = list(_RUNNING_DONE.values())
+    deadline = time.monotonic() + 30
+    for event in events:
+        remaining = max(0.0, deadline - time.monotonic())
+        event.wait(remaining)
     _release_instance_lock()

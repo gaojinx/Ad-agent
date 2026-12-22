@@ -30,6 +30,11 @@ const props = defineProps<{
   prefill?: { text: string; ts: number } | null
   /** 从回答工具栏引用的一条问答，提交时由父组件带入上下文 */
   quote?: QuoteRef | null
+  /**
+   * 提交前置校验：返回错误文案表示本次提交被拒。
+   * 被拒时输入框保留已输入的问句与附件（否则积分不足等拦截会静默清空用户输入）。
+   */
+  submitGuard?: () => string | null
 }>()
 const emit = defineEmits<{
   (
@@ -373,7 +378,7 @@ watch(
   },
 )
 
-defineExpose({ focus: focusInput })
+defineExpose({ focus: focusInput, consumePendingImportedTable })
 
 // 处理中仍可发送：新问题会进入队列等待依次执行；附件或文字任一存在即可发送
 const canSubmit = computed(() => text.value.trim().length > 0 || attachments.value.length > 0)
@@ -595,6 +600,12 @@ function onPaste(event: ClipboardEvent): void {
 
 function submit(): void {
   if (!canSubmit.value) return
+  // 先过父组件的提交守卫：被拒（如积分不足）时不清空输入与附件
+  const blocked = props.submitGuard?.() ?? null
+  if (blocked) {
+    ElMessage.warning(blocked)
+    return
+  }
   // preview_url 所有权随消息移交（气泡内继续展示图片缩略图），发送前取消的附件才回收
   emit(
     'submit',

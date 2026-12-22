@@ -191,11 +191,19 @@ async function submit(): Promise<void> {
     }
     // 默认/弱口令只提醒不强制：登录后由顶栏的「建议改密」提示引导自行修改
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/chat'
-    // 只接受站内绝对路径：拒绝 //evil.com、/\evil.com 这类协议相对地址（开放重定向）
-    const safeRedirect =
-      redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.startsWith('/\\')
-        ? redirect
-        : '/chat'
+    // 只接受站内绝对路径：用 URL 解析校验同源，拒绝 //evil.com、/\evil.com、
+    // 以及 %09/%0A 等控制字符（浏览器会剥离后当协议相对地址跳外站）
+    let safeRedirect = '/chat'
+    try {
+      if (redirect.startsWith('/') && !/[\u0000-\u001f\\]/.test(redirect)) {
+        const parsed = new URL(redirect, window.location.origin)
+        if (parsed.origin === window.location.origin && parsed.pathname.startsWith('/')) {
+          safeRedirect = `${parsed.pathname}${parsed.search}${parsed.hash}`
+        }
+      }
+    } catch {
+      /* 非法地址回落 /chat */
+    }
     // 整页重载而不是路由跳转：Pinia 里上一个账号的对话状态必须彻底丢弃
     window.location.replace(safeRedirect)
   } catch (error) {

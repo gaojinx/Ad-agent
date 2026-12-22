@@ -38,7 +38,20 @@ _ACTION_BY_PREFIX = [
     ("/auth/logout", "logout"),
     ("/memory", "memory_manage"),
     ("/feedback", "feedback"),
+    # 知识库：AI 学习相关动作优先匹配，其余归入知识库管理
+    ("/knowledge/web-learn/run", "knowledge_learn"),
+    ("/knowledge/web-learn/cancel", "knowledge_learn_pause"),
+    ("/knowledge/web-learn/mode", "knowledge_learn_mode"),
+    ("/knowledge/consolidate", "knowledge_consolidate"),
+    ("/knowledge", "knowledge_manage"),
+    # 视频渲染：分镜渲染、批量渲染与成片校验统一归为 video_render
+    ("/video-render", "video_render"),
+    ("/materials/upload", "material_upload"),
+    ("/materials", "material_manage"),
 ]
+
+# detail JSON 落库上限（MySQL JSON 列必须为合法 JSON，超长时保留摘要而不是截断字符串）
+_MAX_DETAIL_CHARS = 2000
 
 # 不记录的路径（高频心跳/只读）
 _SKIP_PREFIXES = ("/health", "/metrics", "/docs", "/redoc", "/openapi.json", "/assets/", "/static/")
@@ -86,6 +99,39 @@ def _action_for(path: str) -> str:
     return ""
 
 
+def _detail_json(detail: dict[str, Any] | None) -> str | None:
+    """序列化 detail 并控制在落库上限内，保证结果始终是合法 JSON。
+
+    注意不能对序列化后的字符串做字符截断：截断点落在转义序列中间会得到
+    非法 JSON，MySQL JSON 列会整条拒收（record 静默吞错，审计就丢了）。
+    这里改为迭代缩短 summary 直到能装下，最终兜底也仍是完整 JSON。
+    """
+    if not detail:
+        return None
+    raw = json.dumps(detail, ensure_ascii=False, default=str)
+    if len(raw) <= _MAX_DETAIL_CHARS:
+        return raw
+    summary = str(detail.get("summary") or detail.get("message") or "操作详情过长，已省略部分字段")
+    slim: dict[str, Any] = {"summary": summary, "truncated": True}
+    for key in ("operation", "status", "learned", "titles", "online", "action"):
+        if key in detail:
+            slim[key] = detail[key]
+    # 逐步减半 summary（并逐个丢弃附加键），任何一步装得下就返回
+    keep_keys = [key for key in ("operation", "status", "learned", "titles", "online", "action") if key in slim]
+    while True:
+        candidate = json.dumps(slim, ensure_ascii=False, default=str)
+        if len(candidate) <= _MAX_DETAIL_CHARS:
+            return candidate
+        if keep_keys:
+            slim.pop(keep_keys.pop(), None)
+            continue
+        half = slim["summary"][: max(1, len(str(slim["summary"])) // 2)]
+        if str(half) == str(slim["summary"]):
+            break
+        slim["summary"] = half
+    return json.dumps({"summary": "操作详情过长", "truncated": True}, ensure_ascii=False)
+
+
 def record(
     user_id: str = "",
     username: str = "",
@@ -94,11 +140,16 @@ def record(
     status_code: int = 0,
     request_id: str = "",
     detail: dict[str, Any] | None = None,
+    action: str = "",
 ) -> None:
-    """写一条审计记录；失败静默（审计不能阻断业务）。"""
+    """写一条审计记录；失败静默（审计不能阻断业务）。
+
+    action 为空时按 path 前缀映射；显式传入 action 用于区分同一前缀下的细分动作。
+    """
     if not _ensure_table():
         return
-    action = _action_for(path)
+    explicit_action = str(action or "").strip()
+    action = explicit_action or _action_for(path)
     try:
         engine = db.get_rw_engine()
         with engine.begin() as conn:
@@ -116,9 +167,7 @@ def record(
                     "a": action[:32],
                     "s": int(status_code or 0),
                     "r": str(request_id or "")[:64],
-                    "d": json.dumps(detail, ensure_ascii=False, default=str)[:2000]
-                    if detail
-                    else None,
+                    "d": _detail_json(detail),
                 },
             )
     except Exception as exc:
@@ -157,7 +206,8 @@ def query_logs(
         params["a"] = action
     if keyword:
         conditions.append(
-            "(username LIKE :k OR path LIKE :k OR request_id LIKE :k OR action LIKE :k)"
+            "(username LIKE :k OR path LIKE :k OR request_id LIKE :k OR action LIKE :k "
+            "OR CAST(detail AS CHAR) LIKE :k)"
         )
         params["k"] = f"%{keyword}%"
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""

@@ -421,6 +421,9 @@ class LLMClient:
     def __init__(self) -> None:
         self._client: Any = None
         self._alt_clients: dict[tuple[str, str, int], Any] = {}
+        # 客户端缓存（懒创建/淘汰/重置）互斥：并发线程同时懒建会重复建连接池，
+        # 迭代期间被别的线程插入会抛 dict changed size
+        self._clients_lock = threading.Lock()
         # 每次调用结果按线程隔离：并发请求（多会话 / 定时任务 / IM）互不串账。
         # 访问器仍是 last_usage / last_meta / last_call_model / last_reasoning 属性，
         # 节点在调用返回后立即读取同一线程内的快照。
@@ -472,24 +475,30 @@ class LLMClient:
         return get_settings().llm_configured
 
     def reset(self) -> None:
-        """运行时切换 base_url / api_key / model 后释放旧客户端。"""
-        self._client = None
-        self._alt_clients = {}
+        """运行时切换 base_url / api_key / model 后丢弃旧客户端引用。
+
+        不主动 close：其他线程可能正拿着同一客户端在流式请求中，close 掉底层
+        连接池会让在途请求中途失败；旧客户端失去引用后由 GC 回收连接。
+        """
+        with self._clients_lock:
+            self._client = None
+            self._alt_clients = {}
 
     def _get_client(self, profile: dict[str, Any] | None = None) -> Any:
         if profile is None:
-            if self._client is None:
-                from openai import OpenAI
+            with self._clients_lock:
+                if self._client is None:
+                    from openai import OpenAI
 
-                settings = get_settings()
-                self._client = OpenAI(
-                    base_url=settings.llm_base_url,
-                    api_key=settings.llm_api_key,
-                    timeout=settings.llm_timeout_sec,
-                    # SDK 层不再重试，避免与应用层 3 次退避叠加放大请求数
-                    max_retries=0,
-                )
-            return self._client
+                    settings = get_settings()
+                    self._client = OpenAI(
+                        base_url=settings.llm_base_url,
+                        api_key=settings.llm_api_key,
+                        timeout=settings.llm_timeout_sec,
+                        # SDK 层不再重试，避免与应用层 3 次退避叠加放大请求数
+                        max_retries=0,
+                    )
+                return self._client
 
         settings = get_settings()
         base_url = str(profile.get("base_url") or "").strip()
@@ -510,16 +519,23 @@ class LLMClient:
         ):
             return self._get_client(None)
         key = (base_url, api_key, timeout)
-        if key not in self._alt_clients:
-            from openai import OpenAI
+        with self._clients_lock:
+            client = self._alt_clients.get(key)
+            if client is None:
+                from openai import OpenAI
 
-            self._alt_clients[key] = OpenAI(
-                base_url=base_url,
-                api_key=api_key,
-                timeout=timeout,
-                max_retries=0,
-            )
-        return self._alt_clients[key]
+                # 限制备用客户端缓存条数：管理员反复试不同 Key/地址时不会无限累积连接池。
+                # 淘汰只丢引用不 close：被淘汰客户端可能仍在别的线程请求中
+                if len(self._alt_clients) >= 8:
+                    self._alt_clients.pop(next(iter(self._alt_clients)), None)
+                client = OpenAI(
+                    base_url=base_url,
+                    api_key=api_key,
+                    timeout=timeout,
+                    max_retries=0,
+                )
+                self._alt_clients[key] = client
+            return client
 
     @staticmethod
     def _profile_values(

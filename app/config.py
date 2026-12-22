@@ -249,6 +249,9 @@ class Settings(BaseSettings):
     knowledge_top_k: int = 2
     # 从成功取数对话中自动沉淀行业知识（KNOWLEDGE_AUTOLEARN=0 可关闭）
     knowledge_autolearn: bool = True
+    # AI 外部学习结果是否直接启用（True=学习完成即参与回答引用；False=先落待审核区人工通过。
+    # 外部网页内容不可信，公网/多用户部署建议设 False，防提示注入内容被持久化进提示词）
+    knowledge_web_learn_auto_enable: bool = True
     # 导入表保留天数：超过后删表+登记（列表加载时机会性清理）；0 = 永久保留
     imported_table_retention_days: int = 0
 

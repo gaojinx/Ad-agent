@@ -1275,6 +1275,52 @@ def test_gen_sql_compare_periods_injects_ranges_and_aligns_sql(monkeypatch):
     assert "BETWEEN '2026-12-14' AND '2026-12-20'" in result["sql"]
 
 
+def test_gen_sql_compare_periods_outside_imported_span_not_inverted(monkeypatch):
+    class FutureLLM(DisabledLLM):
+        available = True
+
+        def chat(self, *args, **kwargs):
+            return json.dumps(
+                {
+                    "intent": "in_scope",
+                    "intent_reason": "future compare",
+                    "sql": (
+                        "SELECT 'p1' AS period, SUM(cost) AS cost FROM imp_bilibili "
+                        "WHERE stat_date BETWEEN '2026-12-01' AND '2026-12-02' "
+                        "UNION ALL "
+                        "SELECT 'p2' AS period, SUM(cost) AS cost FROM imp_bilibili "
+                        "WHERE stat_date BETWEEN '2026-12-03' AND '2026-12-04'"
+                    ),
+                    "reason": "",
+                }
+            )
+
+    monkeypatch.setattr(nodes, "llm_client", FutureLLM())
+    monkeypatch.setattr(
+        nodes.meta_store,
+        "match_imported_table",
+        lambda q, engine=None: {"table_name": "imp_bilibili", "display_name": "哔哩哔哩投放数据"},
+    )
+    monkeypatch.setattr(
+        nodes, "_latest_imported_range", lambda q="": (date(2026, 12, 8), date(2026, 12, 10))
+    )
+    monkeypatch.setattr(nodes, "_latest_stat_date", lambda: date(2026, 12, 21))
+    result = nodes.gen_sql_node(
+        {
+            "question": "12/15-12/18和12/19-12/20消耗对比",
+            "original_question": "12/15-12/18和12/19-12/20消耗对比",
+            "trace": [],
+        }
+    )
+    assert result["date_start"] == "2026-12-15"
+    assert result["date_end"] == "2026-12-20"
+    assert "2026-12-15 至 2026-12-18" in result["range_note"]
+    assert "2026-12-19 至 2026-12-20" in result["range_note"]
+    assert "2026-12-19 至 2026-12-10" not in result["range_note"]
+    assert "BETWEEN '2026-12-15' AND '2026-12-18'" in result["sql"]
+    assert "BETWEEN '2026-12-19' AND '2026-12-20'" in result["sql"]
+
+
 def test_ranking_reference_and_contradiction_detection():
     rows = [
         {"plan_name": "智能手表", "revenue": 15177},
@@ -1289,6 +1335,26 @@ def test_ranking_reference_and_contradiction_detection():
     assert not nodes._ranking_contradiction(
         "消耗最高的是计划 1003，花费 15,177 元，其次计划 1009 花费 40,168 元。"
     )
+
+
+def test_revenue_and_conversion_ranking_metric_and_fallback():
+    assert nodes._ranking_metric("各计划成交金额排名") == "revenue"
+    assert nodes._ranking_metric("按成交额从高到低") == "revenue"
+    assert nodes._ranking_metric("转化数最高的计划") == "conversion"
+    rows = [
+        {"plan_name": "智能手表", "revenue": 15177},
+        {"plan_name": "血糖仪", "revenue": 40168},
+        {"plan_name": "血压计", "revenue": 20000},
+    ]
+    answer = nodes._metric_answer(rows, ["plan_name", "revenue"], False, "各计划成交金额排名")
+    assert "血糖仪：成交金额 4.0 万元" in answer
+    sql = nodes._apply_ranking(
+        "SELECT plan_id, SUM(revenue) AS revenue, SUM(cost) AS cost FROM ad_stat "
+        "GROUP BY plan_id ORDER BY cost DESC",
+        "各计划成交金额排名",
+    )
+    assert "ORDER BY revenue DESC" in sql
+    assert "LIMIT 10" in sql
 
 
 def test_gen_sql_marks_unsupported_metric_boundary(monkeypatch):

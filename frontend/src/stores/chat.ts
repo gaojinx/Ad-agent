@@ -2235,13 +2235,18 @@ export const useChatStore = defineStore('chat', () => {
     for (const conv of conversations.value) {
       const message = conv.messages.find((item) => item.id === messageId)
       if (!message) continue
+      const requestId = message.response?.request_id || message.requestId || ''
       if (feedback === null) {
         message.feedback = undefined
         message.feedbackReason = undefined
         // 取消评价时同步撤回服务端评分，否则旧的点踩/点赞会一直留在反馈表里
-        const requestId = message.response?.request_id || message.requestId || ''
         if (requestId) void cancelFeedback(requestId)
       } else {
+        // 切换评价方向（点赞↔点踩）也要先撤旧记录：后端按 INSERT 追加，
+        // 不撤的话同一轮会同时存在 good 和 bad 两条，污染统计与回流样本
+        if (message.feedback && message.feedback !== feedback && requestId) {
+          void cancelFeedback(requestId)
+        }
         message.feedback = feedback
         message.feedbackReason = reason
       }
@@ -2308,9 +2313,15 @@ export const useChatStore = defineStore('chat', () => {
           if (ts > existing.updatedAt) existing.updatedAt = ts
           continue
         }
+        // 本地占位会话按「标题+日期」去重防重复；服务端会话以 session_id 判定，
+        // 不再加标题 key——否则同日同标题的两个真实会话第二个会被吞掉
         const key = `${title}|${dayKey(ts)}`
-        if (seen.has(key)) continue
-        seen.add(key)
+        if (seen.has(key)) {
+          const clash = conversations.value.find(
+            (conv) => !conv.serverBacked && conv.title === title && dayKey(conv.updatedAt) === dayKey(ts),
+          )
+          if (clash) continue
+        }
         conversations.value.push({
           id: item.session_id,
           title,
@@ -2460,6 +2471,8 @@ export const useChatStore = defineStore('chat', () => {
         source: raw.source,
         quote: raw.quote,
         thinkingMode: raw.thinkingMode,
+        // 回到入队时的会话：不恢复的话出队会发到当前选中的其他会话
+        conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : undefined,
       })
     }
     if (restoredQueue.length) queue.value = restoredQueue

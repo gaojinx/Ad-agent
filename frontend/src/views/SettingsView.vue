@@ -19,6 +19,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   getSettings,
   listSettingsModels,
+  saveModelApiKey,
+  saveWebSearchApiKey,
   testSettings,
   testWebSearchApi,
   updateSettings,
@@ -61,6 +63,13 @@ const webSearchMaxResults = ref(8)
 const webSearchRecency = ref('oneMonth')
 const webSearchDoubaoModel = ref('')
 const testingSearch = ref(false)
+/** API Key 填写后自动保存状态 */
+const savingModelKey = ref(false)
+const modelKeyHint = ref('')
+const modelKeyHintError = ref(false)
+const savingWebKey = ref(false)
+const webKeyHint = ref('')
+const webKeyHintError = ref(false)
 
 /** 搜索源选项：每项 Key 申请入口不同，提示文案随源变化 */
 const SEARCH_PROVIDERS = [
@@ -499,8 +508,12 @@ function knownProfileFor(preset: ProviderPreset): ModelProfile | undefined {
 }
 
 /** 自动带入的配置名不能和已有配置重名，重名时追加序号。 */
-function uniqueModelName(base: string): string {
-  const names = new Set(models.value.map((item) => item.name.trim()))
+function uniqueModelName(base: string, excludeIndex = -1): string {
+  const names = new Set(
+    models.value
+      .filter((_, index) => index !== excludeIndex)
+      .map((item) => item.name.trim()),
+  )
   if (!names.has(base)) return base
   let index = 2
   while (names.has(`${base} ${index}`)) index += 1
@@ -525,6 +538,20 @@ const modelSelectOptions = computed(() => {
   return list
 })
 
+/** 更换模型名时，若配置名称未被手动修改，则默认同步为模型名；用户仍可自行修改。 */
+const nameManual = ref(false)
+
+function onNameInput(): void {
+  nameManual.value = true
+}
+
+function syncNameFromModel(modelNameRaw: string): void {
+  if (nameManual.value) return
+  const base = modelNameRaw.trim()
+  if (!base) return
+  draft.name = uniqueModelName(base, editingIndex.value)
+}
+
 /** 选中服务商预设：强制填入该厂商地址、常用窗口和首个建议模型。 */
 function onPresetPick(key: string): void {
   const preset = PROVIDER_PRESETS.find((item) => item.key === key)
@@ -536,19 +563,16 @@ function onPresetPick(key: string): void {
   if (preset.timeout_sec && preset.timeout_sec > draft.timeout_sec) {
     draft.timeout_sec = preset.timeout_sec
   }
-  const name = draft.name.trim()
-  if (editingIndex.value < 0 && (!name || /^模型\s*\d*$/.test(name) || name === autoFilledName.value)) {
-    draft.name = uniqueModelName(known?.name || preset.label)
-    autoFilledName.value = draft.name
+  if (preset.models?.length) {
+    draft.model = preset.models[0]
+    syncNameFromModel(draft.model)
   }
-  if (preset.models?.length) draft.model = preset.models[0]
   if (!capabilityManual.value) applyDetectedCapabilities(draft.model)
   maybeAutoFetchModels()
 }
 
-/** 自动填入的地址与名称，换厂商时可以直接替换；用户手填的不动。 */
+/** 自动填入的地址，换厂商时可以直接替换；用户手填的不动。 */
 const autoFilledBaseUrl = ref('')
-const autoFilledName = ref('')
 
 /** 只补空缺：用户已填的地址、手动改过的窗口都不动。 */
 function applyProviderPreset(preset: ProviderPreset): void {
@@ -562,22 +586,21 @@ function applyProviderPreset(preset: ProviderPreset): void {
   if (preset.timeout_sec && preset.timeout_sec > draft.timeout_sec) {
     draft.timeout_sec = preset.timeout_sec
   }
-  const name = draft.name.trim()
-  if (editingIndex.value < 0 && (/^模型\s*\d*$/.test(name) || name === autoFilledName.value)) {
-    draft.name = uniqueModelName(known?.name || preset.label)
-    autoFilledName.value = draft.name
-  }
 }
 
 function onModelNameChange(value: unknown): void {
   const modelName = String(value ?? '')
   if (!capabilityManual.value) applyDetectedCapabilities(modelName)
-  if (editingIndex.value >= 0) return
+  if (editingIndex.value >= 0) {
+    syncNameFromModel(modelName)
+    return
+  }
   const preset = presetByModelName(modelName)
   if (preset) {
     presetPick.value = preset.key
     applyProviderPreset(preset)
   }
+  syncNameFromModel(modelName)
 }
 
 /** 手动调整能力勾选：视频理解自动包含视觉；不允许全部取消。 */
@@ -649,10 +672,233 @@ const dirty = computed(
   () => !!settings.value && baseline.value !== '' && formSnapshot() !== baseline.value,
 )
 
+/** 修改 baseline 中已保存的字段，避免自动保存密钥后仍被标记为「未保存」 */
+function patchBaseline(mutator: (snap: Record<string, unknown>) => void): void {
+  if (!baseline.value) return
+  try {
+    const snap = JSON.parse(baseline.value) as Record<string, unknown>
+    mutator(snap)
+    baseline.value = JSON.stringify(snap)
+  } catch {
+    /* baseline 不可解析时忽略，后端已保存成功 */
+  }
+}
+
+function syncBaselineModel(target: ModelProfile, savedName: string): void {
+  patchBaseline((snap) => {
+    const list = Array.isArray(snap.models)
+      ? (snap.models as Record<string, unknown>[])
+      : []
+    const item = list.find((entry) => entry.name === savedName)
+    if (!item) return
+    item.api_key = ''
+    item.api_key_masked = target.api_key_masked ?? ''
+    item.configured = Boolean(target.configured)
+  })
+}
+
+function syncBaselineWebKey(provider: string): void {
+  patchBaseline((snap) => {
+    const current =
+      snap.webSearchKeys && typeof snap.webSearchKeys === 'object'
+        ? { ...(snap.webSearchKeys as Record<string, unknown>) }
+        : {}
+    current[provider] = ''
+    snap.webSearchKeys = current
+  })
+}
+
+function providerLabel(provider: string): string {
+  return SEARCH_PROVIDERS.find((item) => item.value === provider)?.label || provider
+}
+
+let modelKeyTimer: number | undefined
+let modelKeySaveSeq = 0
+let webKeyTimer: number | undefined
+let webKeySaveSeq = 0
+let pendingWebKey: { provider: string; key: string } | null = null
+
+function clearModelKeyTimer(): void {
+  if (modelKeyTimer !== undefined) {
+    window.clearTimeout(modelKeyTimer)
+    modelKeyTimer = undefined
+  }
+}
+
+function scheduleModelKeyAutoSave(): void {
+  clearModelKeyTimer()
+  modelKeyTimer = window.setTimeout(() => {
+    modelKeyTimer = undefined
+    void autoSaveModelKeyNow()
+  }, 600)
+}
+
+/** 已有模型填写 API Key 后自动保存到后端，不依赖右上角「保存设置」 */
+async function autoSaveModelKeyNow(): Promise<void> {
+  clearModelKeyTimer()
+  const index = editingIndex.value
+  const target = index >= 0 ? models.value[index] : undefined
+  const key = draft.api_key?.trim() || ''
+  if (!target || !key || savingModelKey.value) return
+  const savedName = target.name
+  const seq = ++modelKeySaveSeq
+  savingModelKey.value = true
+  modelKeyHint.value = '正在自动保存密钥…'
+  modelKeyHintError.value = false
+  try {
+    const request = () => saveModelApiKey({ name: savedName, api_key: key })
+    let result: Awaited<ReturnType<typeof request>>
+    try {
+      result = await request()
+    } catch (error) {
+      if (await handleAuthError(error)) {
+        result = await request()
+      } else {
+        throw error
+      }
+    }
+    const current = models.value.find((item) => item.name === savedName) || target
+    current.api_key = current.api_key?.trim() === key ? '' : current.api_key
+    current.api_key_masked = result.api_key_masked
+    current.configured = true
+    syncBaselineModel(current, savedName)
+    if (seq === modelKeySaveSeq && editingIndex.value === index && draft.api_key?.trim() === key) {
+      draft.api_key = ''
+      modelKeyHint.value = `密钥已自动保存（${result.api_key_masked || '已配置'}）`
+      modelKeyHintError.value = false
+    }
+    ElMessage.success(`「${savedName}」API Key 已自动保存`)
+  } catch (error) {
+    if (seq === modelKeySaveSeq) {
+      const message = error instanceof ApiError ? error.message : '请求失败'
+      modelKeyHint.value = `自动保存失败：${message}，请重试或点击「保存设置」`
+      modelKeyHintError.value = true
+      if (!(error instanceof ApiError && error.status === 401)) {
+        ElMessage.error(`「${savedName}」API Key 自动保存失败：${message}`)
+      }
+    }
+  } finally {
+    savingModelKey.value = false
+    // 保存期间用户又输入了新内容：继续排队自动保存
+    if (
+      editingIndex.value === index &&
+      editorVisible.value &&
+      draft.api_key?.trim() &&
+      draft.api_key.trim() !== key
+    ) {
+      scheduleModelKeyAutoSave()
+    }
+  }
+}
+
+function onApiKeyBlur(): void {
+  if (editingIndex.value < 0 || !draft.api_key?.trim()) return
+  void autoSaveModelKeyNow()
+}
+
+function onModelDialogClosed(): void {
+  clearModelKeyTimer()
+  resetModelFetcher()
+  if (editingIndex.value >= 0 && draft.api_key?.trim()) {
+    void autoSaveModelKeyNow()
+  }
+}
+
+watch(
+  () => draft.api_key,
+  (value) => {
+    const key = String(value ?? '').trim()
+    if (!key || editingIndex.value < 0 || !editorVisible.value || savingModelKey.value) return
+    scheduleModelKeyAutoSave()
+  },
+)
+
+/** 联网搜索 API Key 填写后自动保存到当前搜索源 */
+async function autoSaveWebSearchKeyNow(): Promise<void> {
+  if (webKeyTimer !== undefined) {
+    window.clearTimeout(webKeyTimer)
+    webKeyTimer = undefined
+  }
+  const task = pendingWebKey
+  pendingWebKey = null
+  if (!task?.key) return
+  if (savingWebKey.value) {
+    pendingWebKey = task
+    webKeyTimer = window.setTimeout(() => {
+      webKeyTimer = undefined
+      void autoSaveWebSearchKeyNow()
+    }, 250)
+    return
+  }
+  const seq = ++webKeySaveSeq
+  savingWebKey.value = true
+  webKeyHint.value = '正在自动保存密钥…'
+  webKeyHintError.value = false
+  try {
+    const request = () => saveWebSearchApiKey({ provider: task.provider, api_key: task.key })
+    let result: Awaited<ReturnType<typeof request>>
+    try {
+      result = await request()
+    } catch (error) {
+      if (await handleAuthError(error)) {
+        result = await request()
+      } else {
+        throw error
+      }
+    }
+    if (settings.value) {
+      settings.value.web_search_keys_masked = {
+        ...(settings.value.web_search_keys_masked || {}),
+        [result.provider]: result.api_key_masked,
+      }
+      settings.value.web_search_configured = true
+    }
+    if ((webSearchKeys[task.provider] ?? '').trim() === task.key) {
+      webSearchKeys[task.provider] = ''
+    }
+    syncBaselineWebKey(task.provider)
+    if (seq === webKeySaveSeq) {
+      webKeyHint.value = `${providerLabel(task.provider)} API Key 已自动保存（${result.api_key_masked || '已配置'}）`
+      webKeyHintError.value = false
+      ElMessage.success(`${providerLabel(task.provider)} API Key 已自动保存`)
+    }
+  } catch (error) {
+    if (seq === webKeySaveSeq) {
+      const message = error instanceof ApiError ? error.message : '请求失败'
+      webKeyHint.value = `自动保存失败：${message}，请重试或点击「保存设置」`
+      webKeyHintError.value = true
+      if (!(error instanceof ApiError && error.status === 401)) {
+        ElMessage.error(`${providerLabel(task.provider)} API Key 自动保存失败：${message}`)
+      }
+    }
+  } finally {
+    savingWebKey.value = false
+  }
+}
+
+function onWebSearchKeyInput(): void {
+  const key = webSearchKey.value.trim()
+  if (!key) return
+  pendingWebKey = { provider: webSearchProvider.value, key }
+  if (webKeyTimer !== undefined) window.clearTimeout(webKeyTimer)
+  webKeyTimer = window.setTimeout(() => {
+    webKeyTimer = undefined
+    void autoSaveWebSearchKeyNow()
+  }, 700)
+}
+
+function onWebSearchKeyBlur(): void {
+  const key = webSearchKey.value.trim()
+  if (!key) return
+  pendingWebKey = { provider: webSearchProvider.value, key }
+  void autoSaveWebSearchKeyNow()
+}
+
 function applySettings(data: SettingsResponse): void {
   settings.value = data
   models.value = (data.llm_models || []).map((item) => ({
     ...item,
+    original_name: item.name,
     context_window: Number(item.context_window) || data.llm_context_window || 128000,
     credit_weight: Number(item.credit_weight) > 0 ? Number(item.credit_weight) : 1,
     capabilities: normalizeCapabilities(item.capabilities),
@@ -662,6 +908,7 @@ function applySettings(data: SettingsResponse): void {
     models.value = [
       {
         name: data.llm_model || '默认模型',
+        original_name: data.llm_model || '默认模型',
         base_url: data.llm_base_url,
         model: data.llm_model,
         timeout_sec: data.llm_timeout_sec,
@@ -800,7 +1047,17 @@ async function runSettingsAction(action: () => Promise<void>): Promise<void> {
     await action()
   } catch (error) {
     if (await handleAuthError(error)) {
-      await action()
+      // 重试也包进 try/catch：令牌再错/接口失败时异常不能逃逸，
+      // 否则调用方的 saving/testing 标记复位代码不会执行，按钮永久 loading
+      try {
+        await action()
+      } catch (retryError) {
+        if (!(retryError instanceof ApiError && retryError.status === 401)) {
+          ElMessage.error(
+            retryError instanceof ApiError ? retryError.message : '请求失败，请稍后重试',
+          )
+        }
+      }
       return
     }
     ElMessage.error(error instanceof ApiError ? error.message : '请求失败，请稍后重试')
@@ -817,6 +1074,10 @@ async function save(): Promise<void> {
   const payload: SettingsUpdate = {
     llm_models: models.value.map((item) => ({
       name: item.name.trim(),
+      original_name:
+        item.original_name && item.original_name !== item.name.trim()
+          ? item.original_name
+          : undefined,
       base_url: item.base_url.trim(),
       model: item.model.trim(),
       timeout_sec: item.timeout_sec,
@@ -846,25 +1107,31 @@ async function save(): Promise<void> {
   }
 
   saving.value = true
-  await runSettingsAction(async () => {
-    applySettings(await updateSettings(payload))
-    ElMessage.success('模型配置已保存，新请求生效')
-    window.dispatchEvent(new Event('ad-agent:settings-updated'))
-  })
-  saving.value = false
+  try {
+    await runSettingsAction(async () => {
+      applySettings(await updateSettings(payload))
+      ElMessage.success('模型配置已保存，新请求生效')
+      window.dispatchEvent(new Event('ad-agent:settings-updated'))
+    })
+  } finally {
+    saving.value = false
+  }
 }
 
 async function runTest(): Promise<void> {
   testing.value = true
-  await runSettingsAction(async () => {
-    const result = await testSettings()
-    if (result.ok) {
-      ElMessage.success(`连接成功 · ${result.model}，延迟 ${result.latency_ms} ms`)
-    } else {
-      ElMessage.error(`连接失败 · ${result.error || '未知错误'}，请检查 Base URL 与 API Key 后重试`)
-    }
-  })
-  testing.value = false
+  try {
+    await runSettingsAction(async () => {
+      const result = await testSettings()
+      if (result.ok) {
+        ElMessage.success(`连接成功 · ${result.model}，延迟 ${result.latency_ms} ms`)
+      } else {
+        ElMessage.error(`连接失败 · ${result.error || '未知错误'}，请检查 Base URL 与 API Key 后重试`)
+      }
+    })
+  } finally {
+    testing.value = false
+  }
 }
 
 /** 测试单个模型卡片的配置，允许使用尚未保存的新 Key。 */
@@ -880,44 +1147,50 @@ async function testModel(index: number): Promise<void> {
   if (testing.value || testingModel.value) return
 
   testingModel.value = model.name
-  await runSettingsAction(async () => {
-    const result = await testSettings({
-      profile_name: model.name,
-      base_url: baseUrl,
-      model: modelName,
-      timeout_sec: model.timeout_sec,
-      api_key: model.api_key?.trim() || undefined,
+  try {
+    await runSettingsAction(async () => {
+      const result = await testSettings({
+        profile_name: model.name,
+        base_url: baseUrl,
+        model: modelName,
+        timeout_sec: model.timeout_sec,
+        api_key: model.api_key?.trim() || undefined,
+      })
+      if (result.ok) {
+        ElMessage.success(
+          `「${model.name}」连接成功 · ${result.model}，延迟 ${result.latency_ms} ms`,
+        )
+      } else {
+        ElMessage.error(`「${model.name}」连接失败 · ${result.error || '未知错误'}`)
+      }
     })
-    if (result.ok) {
-      ElMessage.success(
-        `「${model.name}」连接成功 · ${result.model}，延迟 ${result.latency_ms} ms`,
-      )
-    } else {
-      ElMessage.error(`「${model.name}」连接失败 · ${result.error || '未知错误'}`)
-    }
-  })
-  testingModel.value = ''
+  } finally {
+    testingModel.value = ''
+  }
 }
 
 /** 用当前填写的 Key（未填则用已保存的）实际检索一次，验证联网是否可用。 */
 async function testWebSearch(): Promise<void> {
   if (testingSearch.value) return
   testingSearch.value = true
-  await runSettingsAction(async () => {
-    const result = await testWebSearchApi({
-      provider: webSearchProvider.value,
-      api_key: webSearchKey.value.trim() || undefined,
-      max_results: webSearchMaxResults.value,
-      recency: webSearchRecency.value,
-      model: webSearchDoubaoModel.value.trim() || undefined,
+  try {
+    await runSettingsAction(async () => {
+      const result = await testWebSearchApi({
+        provider: webSearchProvider.value,
+        api_key: webSearchKey.value.trim() || undefined,
+        max_results: webSearchMaxResults.value,
+        recency: webSearchRecency.value,
+        model: webSearchDoubaoModel.value.trim() || undefined,
+      })
+      if (result.ok) {
+        ElMessage.success(`联网检索可用 · 返回 ${result.count} 条结果`)
+      } else {
+        ElMessage.error(`联网检索不可用 · ${result.error || '未知错误'}`)
+      }
     })
-    if (result.ok) {
-      ElMessage.success(`联网检索可用 · 返回 ${result.count} 条结果`)
-    } else {
-      ElMessage.error(`联网检索不可用 · ${result.error || '未知错误'}`)
-    }
-  })
-  testingSearch.value = false
+  } finally {
+    testingSearch.value = false
+  }
 }
 
 /** 每次打开/关闭模型弹窗时清掉上一轮拉取，避免定时器或迟到响应写到新弹窗。 */
@@ -933,10 +1206,15 @@ function resetModelFetcher(): void {
 
 function openAddModel(forRole: '' | 'web' = ''): void {
   resetModelFetcher()
+  clearModelKeyTimer()
+  modelKeySaveSeq += 1
+  modelKeyHint.value = ''
+  modelKeyHintError.value = false
   addForRole.value = forRole
   editingIndex.value = -1
   presetPick.value = ''
   draft.name = uniqueModelName(`模型 ${models.value.length + 1}`)
+  draft.original_name = undefined
   draft.base_url = ''
   draft.model = ''
   draft.timeout_sec = 60
@@ -950,8 +1228,8 @@ function openAddModel(forRole: '' | 'web' = ''): void {
   modelOptions.value = []
   modelListFetched.value = false
   contextWindowManual.value = false
+  nameManual.value = false
   autoFilledBaseUrl.value = ''
-  autoFilledName.value = ''
   editorVisible.value = true
 }
 
@@ -959,9 +1237,14 @@ function openEditModel(index: number): void {
   const target = models.value[index]
   if (!target) return
   resetModelFetcher()
+  clearModelKeyTimer()
+  modelKeySaveSeq += 1
+  modelKeyHint.value = ''
+  modelKeyHintError.value = false
   addForRole.value = ''
   editingIndex.value = index
   draft.name = target.name
+  draft.original_name = target.original_name || target.name
   draft.base_url = target.base_url
   draft.model = target.model
   draft.timeout_sec = target.timeout_sec
@@ -974,8 +1257,8 @@ function openEditModel(index: number): void {
   capabilityNote.value = ''
   modelOptions.value = target.model ? [target.model] : []
   modelListFetched.value = false
+  nameManual.value = false
   autoFilledBaseUrl.value = ''
-  autoFilledName.value = ''
   const detected = presetByModelName(target.model) || presetByBaseUrl(target.base_url)
   presetPick.value = detected?.key || ''
   editorVisible.value = true
@@ -1029,6 +1312,7 @@ async function fetchModelOptions(options: { silent?: boolean } = {}): Promise<vo
     modelListFetched.value = true
     if (!current) {
       draft.model = fetched[0]
+      syncNameFromModel(draft.model)
       if (!capabilityManual.value) applyDetectedCapabilities(draft.model)
     } else if (!capabilityManual.value) {
       // 列表拉回后拿到了服务商元数据，用更可靠的元数据刷新一次当前模型能力
@@ -1093,6 +1377,7 @@ function saveModel(): void {
     const target = models.value[editingIndex.value]
     if (!target) return
     const oldName = target.name
+    target.original_name = target.original_name || oldName
     target.name = draft.name.trim()
     target.base_url = draft.base_url.trim()
     target.model = draft.model.trim()
@@ -1111,6 +1396,7 @@ function saveModel(): void {
     const addedCapabilities = normalizeCapabilities(draft.capabilities)
     models.value.push({
       name: addedName,
+      original_name: addedName,
       base_url: draft.base_url.trim(),
       model: draft.model.trim(),
       timeout_sec: draft.timeout_sec,
@@ -1132,6 +1418,10 @@ function saveModel(): void {
   }
   addForRole.value = ''
   editorVisible.value = false
+  if (editingIndex.value < 0) {
+    // 新增模型（含刚填写的 API Key）立即落库，避免只关闭弹窗没点右上角保存导致配置/密钥丢失
+    void save()
+  }
 }
 
 async function removeModel(index: number): Promise<void> {
@@ -1173,6 +1463,11 @@ onBeforeUnmount(() => {
   if (autoFetchTimer !== undefined) {
     window.clearTimeout(autoFetchTimer)
     autoFetchTimer = undefined
+  }
+  clearModelKeyTimer()
+  if (webKeyTimer !== undefined) {
+    window.clearTimeout(webKeyTimer)
+    webKeyTimer = undefined
   }
 })
 </script>
@@ -1556,6 +1851,8 @@ onBeforeUnmount(() => {
                   autocomplete="new-password"
                   show-password
                   :placeholder="settings?.web_search_keys_masked?.[webSearchProvider] || (webSearchProvider === 'doubao' ? '填写方舟 API Key' : '填写博查 API Key')"
+                  @input="onWebSearchKeyInput"
+                  @blur="onWebSearchKeyBlur"
                 />
               </label>
               <label class="search-field">
@@ -1587,6 +1884,13 @@ onBeforeUnmount(() => {
                 />
               </label>
             </div>
+            <div
+              v-if="webKeyHint"
+              class="field-hint autosave-hint"
+              :class="{ error: webKeyHintError }"
+            >
+              <span>{{ webKeyHint }}</span>
+            </div>
           </div>
         </article>
       </div>
@@ -1598,6 +1902,7 @@ onBeforeUnmount(() => {
       width="560px"
       class="model-editor-dialog"
       append-to-body
+      @closed="onModelDialogClosed"
     >
       <div class="model-dialog-lead">
         <span class="model-dialog-kicker">OpenAI 兼容接口</span>
@@ -1630,7 +1935,12 @@ onBeforeUnmount(() => {
             </div>
           </el-form-item>
           <el-form-item label="配置名称">
-            <el-input v-model="draft.name" maxlength="64" placeholder="如 LongCat-2.5" />
+            <el-input
+              v-model="draft.name"
+              maxlength="64"
+              placeholder="默认等于模型名，可自行修改"
+              @input="onNameInput"
+            />
           </el-form-item>
         </section>
 
@@ -1651,14 +1961,22 @@ onBeforeUnmount(() => {
               autocomplete="new-password"
               :placeholder="
                 editingIndex >= 0 && models[editingIndex]?.configured
-                  ? '已配置，留空表示不修改'
-                  : '请输入 API Key'
+                  ? '已配置，留空表示不修改；重新填写将自动保存'
+                  : '请输入 API Key，填写后自动保存'
               "
               @change="onApiKeyChange"
+              @blur="onApiKeyBlur"
             />
             <div v-if="editingIndex >= 0" class="field-hint">
               <span>当前 Key：{{ models[editingIndex]?.api_key_masked || '未配置' }}</span>
-              <span>保存后只返回掩码，不回显完整密钥</span>
+              <span>填写后自动保存到服务器，无需等待右上角「保存设置」</span>
+            </div>
+            <div
+              v-if="modelKeyHint"
+              class="field-hint autosave-hint"
+              :class="{ error: modelKeyHintError }"
+            >
+              <span>{{ modelKeyHint }}</span>
             </div>
           </el-form-item>
         </section>
@@ -2444,6 +2762,14 @@ onBeforeUnmount(() => {
   flex: none;
   width: 13px;
   height: 13px;
+}
+
+.autosave-hint {
+  color: #15803d;
+}
+
+.autosave-hint.error {
+  color: #b91c1c;
 }
 
 @media (max-width: 560px) {

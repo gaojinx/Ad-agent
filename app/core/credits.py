@@ -1684,7 +1684,7 @@ def _flush_pending_safely() -> None:
 
 # ---------------------------------------------------------------- 清理与月度汇总
 def cleanup_holds(retention_days: int | None = None) -> int:
-    """清理超过保留期的已结算/已释放预扣记录，返回删除条数。"""
+    """清理超过保留期的已结算/已释放预扣记录；并回收超时未结算的残留预扣（退款）。"""
     if retention_days is None:
         try:
             retention_days = int(
@@ -1694,9 +1694,44 @@ def cleanup_holds(retention_days: int | None = None) -> int:
             retention_days = 7
     days = max(1, int(retention_days))
     cutoff = datetime.now() - timedelta(days=days)
+    # 未结算的 held 超过单轮超时仍未收尾：进程崩溃/强制重启留下的孤儿预扣，退回余额。
+    # 下限 30 分钟：reply_timeout_sec 配得很小/为 0 时，不能把仍在执行的轮次当孤儿回收
+    stale_hold_minutes = max(
+        30,
+        int(getattr(get_settings(), "reply_timeout_sec", 1800) or 1800) // 60 + 5,
+    )
+    held_cutoff = datetime.now() - timedelta(minutes=stale_hold_minutes)
     if ensure_schema():
         try:
             with _rw_engine().begin() as conn:
+                # 用数据库时钟比较 created_at：应用时区与 MySQL 时区不一致（容器默认 UTC）时，
+                # 本地时间比较会把刚创建的预扣误判成几小时前的孤儿并错误退款
+                stale_holds = (
+                    conn.execute(
+                        text(
+                            f"SELECT id, user_id, reserved_tokens FROM {_HOLD_TABLE} "
+                            "WHERE status = 'held' AND created_at < "
+                            "DATE_SUB(NOW(), INTERVAL :mins MINUTE) FOR UPDATE"
+                        ),
+                        {"mins": stale_hold_minutes},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for hold in stale_holds:
+                    conn.execute(
+                        text(f"UPDATE {_HOLD_TABLE} SET status = 'released' WHERE id = :id"),
+                        {"id": hold["id"]},
+                    )
+                    conn.execute(
+                        text(
+                            f"UPDATE {_BALANCE_TABLE} SET balance_tokens = balance_tokens + :n "
+                            "WHERE user_id = :uid"
+                        ),
+                        {"n": int(hold.get("reserved_tokens") or 0), "uid": str(hold.get("user_id") or "")},
+                    )
+                if stale_holds:
+                    logger.warning("回收超时未结算预扣 %s 条", len(stale_holds))
                 result = conn.execute(
                     text(
                         f"DELETE FROM {_HOLD_TABLE} "
@@ -1704,11 +1739,22 @@ def cleanup_holds(retention_days: int | None = None) -> int:
                     ),
                     {"cutoff": cutoff},
                 )
-                return int(result.rowcount or 0)
+                return int(result.rowcount or 0) + len(stale_holds)
         except Exception as exc:  # noqa: BLE001
             logger.warning("清理历史预扣记录失败：%s", exc)
             return 0
     with _mem_lock:
+        held_stale = [
+            item
+            for item in _mem_holds.values()
+            if item.get("status") == "held"
+            and (item.get("created_at") or _sort_time()) < held_cutoff
+        ]
+        for item in held_stale:
+            item["status"] = "released"
+            item["updated_at"] = _sort_time()
+            account = _mem_account(str(item.get("user_id") or ""))
+            account["balance_tokens"] += int(item.get("reserved_tokens") or 0)
         stale = [
             hid
             for hid, item in _mem_holds.items()
@@ -1717,7 +1763,7 @@ def cleanup_holds(retention_days: int | None = None) -> int:
         ]
         for hid in stale:
             _mem_holds.pop(hid, None)
-        return len(stale)
+        return len(stale) + len(held_stale)
 
 
 def _maybe_cleanup_holds() -> None:

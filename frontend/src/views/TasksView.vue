@@ -222,7 +222,8 @@ function openCreate(): void {
 
 function openEdit(task: ScheduledTask): void {
   editingId.value = task.id
-  draft.sync = task.sync ?? null
+  // 深拷贝同步配置：引用赋值会让弹窗里的编辑直接改 store，取消保存也留下脏数据
+  draft.sync = task.sync ? JSON.parse(JSON.stringify(task.sync)) : null
   draft.name = task.name
   draft.question = task.question
   draft.frequency = task.frequency
@@ -268,8 +269,8 @@ async function saveTask(): Promise<void> {
     if (editingId.value) {
       const task = store.tasks.find((item) => item.id === editingId.value)
       if (!task) return
-      Object.assign(task, payload)
-      if (await store.update(task)) editorVisible.value = false
+      // 不预先 Object.assign 改 store：保存失败/校验失败时列表不留下未保存的脏数据
+      if (await store.update({ ...task, ...payload })) editorVisible.value = false
     } else if (await store.create(payload)) {
       editorVisible.value = false
     }

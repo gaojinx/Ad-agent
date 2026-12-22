@@ -210,6 +210,27 @@ function normalizeChat(raw: RawObject): ChatResponse {
       raw.link_lookup && typeof raw.link_lookup === 'object'
         ? (raw.link_lookup as ChatResponse['link_lookup'])
         : undefined,
+    knowledge_refs: Array.isArray(raw.knowledge_refs)
+      ? (raw.knowledge_refs as unknown[])
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map((item) => ({
+            name: String(item.name ?? ''),
+            title: String(item.title ?? ''),
+            auto: Boolean(item.auto),
+          }))
+          .filter((item) => item.title)
+      : [],
+    playbook:
+      raw.playbook && typeof raw.playbook === 'object' && String((raw.playbook as Record<string, unknown>).name ?? '')
+        ? {
+            id: String((raw.playbook as Record<string, unknown>).id ?? ''),
+            name: String((raw.playbook as Record<string, unknown>).name ?? ''),
+            steps: Array.isArray((raw.playbook as Record<string, unknown>).steps)
+              ? ((raw.playbook as Record<string, unknown>).steps as unknown[]).map(String)
+              : [],
+            failed: Number((raw.playbook as Record<string, unknown>).failed ?? 0),
+          }
+        : undefined,
     web_lookup:
       raw.web_lookup && typeof raw.web_lookup === 'object'
         ? (raw.web_lookup as ChatResponse['web_lookup'])
@@ -601,8 +622,10 @@ export async function parseFile(
   const trimmedContext = conversationContext.trim()
   if (trimmedContext) form.append('conversation_context', trimmedContext)
   const isVideo = /\.(mp4|mov|webm|m4v|mkv)$/i.test(file.name)
+  // 图片与视频一样走视觉模型并预扣积分：网关 500 后重试会重复调模型、重复计费，不自动重试
+  const isImage = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name)
   // 视频解析要抽帧并等待视觉模型返回，耗时明显长于普通附件；且不做自动重试，避免重复扣费与长时间卡住
-  const maxAttempts = isVideo ? 1 : MAX_PARSE_ATTEMPTS
+  const maxAttempts = isVideo || isImage ? 1 : MAX_PARSE_ATTEMPTS
   const timeout = isVideo ? 240_000 : 60_000
   let lastError: unknown
 
@@ -920,6 +943,34 @@ export async function getSettings(): Promise<SettingsResponse> {
 export async function updateSettings(payload: SettingsUpdate): Promise<SettingsResponse> {
   const { data } = await http.put<RawObject>('/settings', payload)
   return normalizeSettings(data)
+}
+
+/** 填写模型 API Key 后立即保存（只更新该配置的密钥，不依赖整页保存） */
+export async function saveModelApiKey(payload: {
+  name: string
+  api_key: string
+}): Promise<{ ok: boolean; name: string; api_key_masked: string; configured: boolean }> {
+  const { data } = await http.post<RawObject>('/settings/model-key', payload)
+  return {
+    ok: Boolean(data.ok),
+    name: String(data.name ?? payload.name),
+    api_key_masked: String(data.api_key_masked ?? ''),
+    configured: Boolean(data.configured),
+  }
+}
+
+/** 填写联网搜索 API Key 后立即保存到对应搜索源 */
+export async function saveWebSearchApiKey(payload: {
+  provider: string
+  api_key: string
+}): Promise<{ ok: boolean; provider: string; api_key_masked: string; configured: boolean }> {
+  const { data } = await http.post<RawObject>('/settings/web-search-key', payload)
+  return {
+    ok: Boolean(data.ok),
+    provider: String(data.provider ?? payload.provider),
+    api_key_masked: String(data.api_key_masked ?? ''),
+    configured: Boolean(data.configured),
+  }
 }
 
 export async function testSettings(
@@ -1650,6 +1701,8 @@ function normalizeTask(raw: RawObject): ScheduledTask {
       ? raw.script_status
       : '') as ScheduledTask['script_status'],
     script_error: String(raw.script_error ?? ''),
+    // 后端对同名同频任务返回已有记录并标记 duplicate：前端据此提示「已存在」而不是再插一条
+    duplicate: raw.duplicate === true,
   }
 }
 

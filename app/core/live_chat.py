@@ -216,6 +216,10 @@ def _clean_queue_item(value: Any) -> dict[str, Any] | None:
         raw = value.get(key)
         if isinstance(raw, str) and raw:
             item[key] = raw[:64]
+    # 入队时所在会话：恢复后出队必须回到原会话，否则会发到当前选中的其他会话里
+    conversation_id = _clean_text(value.get("conversationId"), 64)
+    if conversation_id:
+        item["conversationId"] = conversation_id
     if isinstance(value.get("quote"), dict):
         item["quote"] = value["quote"]
     if attachments:

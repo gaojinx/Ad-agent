@@ -126,6 +126,8 @@ def route_intent(state: AgentState) -> str:
         return "reject"
     if state.get("action_type"):
         return "action"
+    if state.get("video_render"):
+        return "video_render"
     if state.get("data_status"):
         return "data_status"
     if state.get("metric_definition"):
@@ -209,6 +211,7 @@ _STREAM_NODE_NAMES = {
     "mcp_answer",
     "data_status",
     "action",
+    "video_render",
     "trace_log",
 }
 
@@ -245,6 +248,7 @@ def build_graph():
     builder.add_node("mcp_answer", _deadline_guard(nodes.mcp_answer_node))
     builder.add_node("data_status", _deadline_guard(nodes.data_status_node))
     builder.add_node("action", _deadline_guard(nodes.action_node))
+    builder.add_node("video_render", _deadline_guard(nodes.video_render_node))
     builder.add_node("trace_log", _deadline_guard(nodes.trace_log_node))
 
     builder.set_entry_point("understand")
@@ -263,6 +267,7 @@ def build_graph():
             "config_answer": "config_answer",
             "mcp_answer": "mcp_answer",
             "action": "action",
+            "video_render": "video_render",
             "data_status": "data_status",
             "answer_attachment": "answer_attachment",
             "retrieve_meta": "retrieve_meta",
@@ -274,6 +279,7 @@ def build_graph():
     builder.add_edge("mcp_answer", "trace_log")
     builder.add_edge("data_status", "trace_log")
     builder.add_edge("action", "trace_log")
+    builder.add_edge("video_render", "trace_log")
     builder.add_edge("retrieve_meta", "gen_sql")
     builder.add_conditional_edges(
         "gen_sql",
@@ -801,6 +807,8 @@ def _initial_state(
     thinking_mode: str = "",
     user_id: str = "",
     trace: list[dict[str, Any]] | None = None,
+    attachment_ids: list[str] | None = None,
+    playbook_depth: int = 0,
 ) -> AgentState:
     return {
         "request_id": request_id,
@@ -826,8 +834,11 @@ def _initial_state(
         "skill_override": skill_override or "",
         "user_references": user_references or [],
         "started_at": time.time(),
+        # 自定义流程嵌套深度：流程步骤执行时 +1，步骤内部不再触发流程匹配（防递归）
+        "playbook_depth": int(playbook_depth or 0),
         "attachment_context": attachment_context,
         "attachment_names": attachment_names or [],
+        "attachment_ids": list(attachment_ids or []),
         "mcp_server": "",
         "mcp_tool": "",
         "intent": "",
@@ -1000,6 +1011,12 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "fallback_used": bool((result.get("answer_model") or {}).get("fallback")),
         # 链接内容分析：ok=True 表示至少成功抓取到一个链接正文
         "link_lookup": result.get("link_lookup") or {},
+        # 视频渲染技能结果：{ok, job_id, summary, items, ...}，未触发时为空
+        "video_render": result.get("video_render_result") or {},
+        # 本轮执行的自定义流程信息 {id, name, steps, failed}（命中 playbook 时非空）
+        "playbook": result.get("playbook") or {},
+        # 本轮回答引用的知识库条目 [{name, title, auto}]（含 AI 外部学习自动启用的知识）
+        "knowledge_refs": result.get("knowledge_refs") or [],
         "vision_recheck": result.get("vision_recheck") or {},
         # 联网检索结果：ok=True 表示本轮确实取到了外部资料
         "web_lookup": result.get("web_lookup") or {},
@@ -1251,6 +1268,7 @@ def run_agent(
     user_id: str = "",
     thinking_mode: str = "",
     timeout_sec: int | None = None,
+    playbook_depth: int = 0,
 ) -> dict[str, Any]:
     original = (question or "").strip()
     if not original:
@@ -1284,6 +1302,7 @@ def run_agent(
             timeout_sec=timeout_sec,
             release_slot=_release_once,
             turn_budget_tokens=int((reserve or {}).get("budget_tokens") or 0),
+            playbook_depth=playbook_depth,
         )
     except BaseException:
         _release_once()
@@ -1315,6 +1334,7 @@ def _run_agent_inner(
     timeout_sec: int | None,
     release_slot,
     turn_budget_tokens: int = 0,
+    playbook_depth: int = 0,
 ) -> dict[str, Any]:
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
@@ -1378,6 +1398,8 @@ def _run_agent_inner(
         thinking_mode=thinking_mode,
         user_id=user_id,
         trace=visual_traces,
+        attachment_ids=list(effective_attachments),
+        playbook_depth=playbook_depth,
     )
     if limit and limit > 0:
         remaining = max(0.01, limit - (time.perf_counter() - started))
@@ -1457,6 +1479,7 @@ def _stream_agent_inner(
     thinking_mode: str = "",
     timeout_sec: int | None = None,
     progress: dict[str, Any] | None = None,
+    playbook_depth: int = 0,
 ):
     """流式入口包装：开工前原子预扣额度，结束/异常/取消时结算或释放预扣。"""
     original = (question or "").strip()
@@ -1487,6 +1510,7 @@ def _stream_agent_inner(
             thinking_mode=thinking_mode,
             timeout_sec=timeout_sec,
             progress=progress,
+            playbook_depth=playbook_depth,
         )
     finally:
         if budget_token is not None:
@@ -1522,6 +1546,7 @@ def _stream_agent_events(
     thinking_mode: str = "",
     timeout_sec: int | None = None,
     progress: dict[str, Any] | None = None,
+    playbook_depth: int = 0,
 ):
     """按节点流式产出事件，最后给出与 /chat 一致的完整响应。
 
@@ -1592,6 +1617,8 @@ def _stream_agent_events(
         thinking_mode=thinking_mode,
         user_id=user_id,
         trace=visual_traces,
+        playbook_depth=playbook_depth,
+        attachment_ids=list(effective_attachments),
     )
     initial["context_meta"] = context_meta
     if limit and limit > 0:

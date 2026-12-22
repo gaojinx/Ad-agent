@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 
-import { ChatLineSquare, CopyDocument, Link, RefreshRight, Search, SwitchButton } from '@element-plus/icons-vue'
+import {
+  ChatLineSquare,
+  CopyDocument,
+  Link,
+  List,
+  Reading,
+  RefreshRight,
+  Search,
+  SwitchButton,
+} from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { submitFeedback, trackFollowupClick } from '@/api/chat'
@@ -193,6 +202,27 @@ const webNotice = computed(() => {
 })
 
 const webNoticeTone = computed(() => (view.value?.web_lookup?.ok ? 'ok' : 'warn'))
+
+/** 本轮回答引用了知识库（含 AI 外部学习自动启用的知识）：标出标题，让学习结果可见 */
+const knowledgeNotice = computed(() => {
+  const refs = view.value?.knowledge_refs ?? []
+  if (!refs.length) return ''
+  const titles = refs.map((item) => item.title).filter(Boolean)
+  if (!titles.length) return ''
+  const autoCount = refs.filter((item) => item.auto).length
+  const autoText = autoCount ? `（含 ${autoCount} 条 AI 自动学习）` : ''
+  return `已引用知识库 ${titles.length} 条${autoText}：${titles.join('、')}`
+})
+
+/** 本轮按用户教的自定义流程执行：标出流程名与步骤数，失败步骤如实提示 */
+const playbookNotice = computed(() => {
+  const info = view.value?.playbook
+  if (!info?.name) return ''
+  const total = info.steps?.length ?? 0
+  const failed = info.failed ?? 0
+  const tail = failed ? `，${failed} 步失败` : ''
+  return `已按自定义流程「${info.name}」执行（${total} 步${tail}）`
+})
 
 /** 链接内容分析：让用户知道本轮确实读取了链接正文，失败时展示原因 */
 const linkNotice = computed(() => {
@@ -817,6 +847,16 @@ const replyTime = computed(() => {
       <div v-if="fallbackNotice" class="fallback-notice">
         <el-icon><SwitchButton /></el-icon>
         <span>{{ fallbackNotice }}</span>
+      </div>
+
+      <div v-if="knowledgeNotice" class="web-notice ok">
+        <el-icon><Reading /></el-icon>
+        <span>{{ knowledgeNotice }}</span>
+      </div>
+
+      <div v-if="playbookNotice" class="web-notice" :class="(view?.playbook?.failed ?? 0) > 0 ? 'warn' : 'ok'">
+        <el-icon><List /></el-icon>
+        <span>{{ playbookNotice }}</span>
       </div>
 
       <div v-if="webNotice" class="web-notice" :class="webNoticeTone">

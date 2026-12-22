@@ -134,11 +134,13 @@ export const useAuthStore = defineStore('auth', () => {
       if (!config.auth_enabled) {
         clearSession()
       }
-    } catch {
-      authEnabled.value = false
-      setAccountAuthEnabled(false)
-    } finally {
       configLoaded.value = true
+    } catch {
+      // 拉取失败（后端未起/网络抖动）：按需要登录处理（fail-closed），且不标记 loaded——
+      // 路由守卫下次导航会重试拉取。否则 authEnabled=false 会让 loggedIn 恒真、
+      // 401 监听短路，整个应用静默停在无登录态的假单机模式
+      authEnabled.value = true
+      setAccountAuthEnabled(true)
     }
   }
 

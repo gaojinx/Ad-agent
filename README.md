@@ -59,6 +59,9 @@
 
 - **路由**：按问句命中关键词计分，词越长权重越高；`计划 / 渠道 / 消耗 / 线索` 这类维度通用词单独命中不计分，避免普通聚合问题误命中技能；同分时 `priority` 高者优先。
 - **内置技能**：异常诊断、渠道对比、日报/周期汇报。
+- **视频渲染技能（功能型技能）**：`video_render` 不走 SQL 链——命中「视频渲染 / 渲染视频 / 分镜 / 投流视频」等关键词或声明 `skill_override=video_render` 时，`intent_node` 标记 `video_render` 并路由到 `video_render_node`，执行「分镜 JSON 校验 → Pillow + ffmpeg 渲染 → 成片校验（分辨率 / 帧率 / 编码 / 音轨 / 完整解码 / 抽帧黑屏 / 音量）」，支持消息内联 JSON、分镜 JSON 附件、`config/video_render/storyboards/` 目录批量渲染；成片与 `manifest.json` 落在 `config/video_render/output/<job_id>/`。分镜支持每镜 `voiceover` 口播文案（渲染前自动合成 TTS 配音并按语音时长延长镜头，优先 `VIDEO_TTS_API_BASE` 在线语音接口，否则使用 Windows 本地 SAPI 音色）与 `aspects` 多尺寸套件（`9:16 / 4:5 / 1:1 / 16:9`）。同时提供 HTTP 接口与 `scripts/render_videos.py` 命令行批量生成，详见 `config/video_render/README.md`。
+- **视频工坊（侧边栏「视频工坊」`/video-studio`，素材分析的辅助创作入口）**：分镜可视化编辑、AI 一键成片/生成分镜、按拍摄脚本从自拍素材粗剪、模板变量矩阵批量生成、AI 优化文案、品牌包与工坊素材库、投放预检（画幅/时长/广告法 49 高危词）与 8 维质量检测、审片分享与版本对比、投放数据录入与复盘、一键交付打包（ZIP：成片+源分镜+SRT+manifest）。完整能力说明见 [doc/视频工坊.md](doc/视频工坊.md)；推荐从「素材分析 → 效果总览」的「照此特征生成新素材」带着高效素材共性进入创作。
+- **素材分析（侧边栏「素材分析」`/materials`，主分析功能）**：素材库自动收录「视频渲染」成片（只读）并支持上传视频/图片（视频 ≤200MB / 180s，图片 ≤20MB），上传后自动体检（ffmpeg 探针/完整解码/音量/6 关键帧/scene 镜头切分，规格·画面·音频·节奏·时长五维评分）与平台上传准入判定（画幅/时长/体积/帧率 + AI 画面合规审查与一键修复）。**投放效果打通**：素材可关联 `ad_creative` 创意（标题检索绑定），详情直接展示该创意近 7/30 天消耗/线索/CPL/CTR/ROI、环比与阈值异常；「效果总览」页提供四象限（体检分 × ROI → 放量/优化定向/翻新画质/淘汰四类行动建议）、效果 TOP/BOTTOM 榜、待处理队列与高效素材共性提炼（一键带入工坊 AI 生成分镜）。问题清单按必改/建议/可选分组；分镜还原支持表单化按镜编辑（标题/字幕/时长/排序/删改），JSON 降为高级视图；素材库支持评级/关联筛选与体检分/ROI/消耗排序、最多 3 条素材横向对比。
 - **自动学习**：一次问答成功（LLM 可用、SQL 有效且有结果、未命中已有技能）后，后台线程让 LLM 判断是否值得沉淀；限频 300 秒、上限 20 个、按名称与关键词去重，生成 `auto: true` 的技能。学习失败不影响本次回答。
 - **管理**：`/skills` 页面可查看指引、启用/停用、删除；删除进回收站保留 30 天，可恢复或彻底删除。修改 SKILL.md 后点“重新加载”或调用 `POST /skills/reload`，无需重启。
 - **开关**：`SKILL_AUTOLEARN=0` 关闭自动学习，`SKILL_LOAD_AUTO=0` 不加载自动生成的技能。评估脚本目前只关闭自动学习（`EVAL_MODE`），不会自动排除已沉淀的 `auto` 技能；需要固定基线时显式设置 `SKILL_LOAD_AUTO=0`。
@@ -303,6 +306,47 @@ curl -X POST http://127.0.0.1:8000/chat \
 | `POST /skills/reload` | 重新扫描 `app/skills/library`，无需重启 |
 | `GET /skills/trash`、`POST /skills/trash/{name}/restore` | 技能回收站列表 / 恢复 |
 | `DELETE /skills/trash/{name}`、`DELETE /skills/trash` | 彻底删除单个 / 清空回收站 |
+| `GET /video-render/status` | 视频渲染状态：ffmpeg / 字体 / TTS 音色、平台预设、画幅与限制说明 |
+| `GET /video-render/platforms` | 投放平台预设（抖音/巨量千川/腾讯广告/快手/通用）与可选多尺寸画幅 |
+| `POST /video-render/storyboards/validate` | 校验分镜 JSON（字段 / 素材路径 / 时长画幅 / 口播与 TTS / 品牌包字段），不渲染 |
+| `POST /video-render/storyboard/generate` | AI 按商品简报生成分镜（需已配置模型，计入积分） |
+| `POST /video-render/storyboard/optimize` | AI 优化分镜文案 / 一键合规修复（`{storyboard, instruction?, mode?: "optimize"\|"fix"}`，保留镜头数/总时长/背景/品牌/配音/BGM，计入积分） |
+| `POST /video-render/auto-produce` | AI 一键成片流水线（`{prompt?, platform?, brand_id?, voice?, polish?, auto_render?, ...}`：自动规划 → 生成 → 润色 → 品牌包 → 配音 → BGM → 合规预检 → 渲染，分步骤返回 `steps/brief/storyboard/automation/preflight/job`） |
+| `POST /video-render/auto-edit` | 按拍摄脚本从公司自拍视频素材自动粗剪（`{storyboard, materials?, platform?, transition?, source_volume?, brand_id?, voice?, bgm?, auto_render?}`：分析素材切点/画质 → 选段 → 写入素材起点/倍速/原声 → 补齐脚本 → 质量评估 → 可选渲染，返回 `plan/materials/steps/quality/preflight/job`） |
+| `POST /video-render/quality-check` | 视频质量检测：传 `storyboard`/`template` 做渲染前 8 维质量评估；传 `job_id`/`file` 对已渲染成片抽帧实测并叠加源脚本质量，返回 `score/grade/dimensions/issues/top_actions/metrics` |
+| `GET /video-render/assets`、`POST /video-render/assets`、`GET /video-render/assets/{filename}`、`DELETE /video-render/assets/{filename}` | 工坊素材库列表 / 上传（图片≤20MB / 视频≤120MB / 音频≤30MB）/ 预览 / 删除 |
+| `GET /video-render/brands`、`POST /video-render/brands`、`DELETE /video-render/brands/{brand_id}` | 品牌包预设列表 / 保存（新增或更新）/ 删除 |
+| `POST /video-render/preflight` | 渲染前预检 + 质量评估：平台规格、文字安全区、广告法极限词（含品牌水印/免责声明/片尾）、口播/BGM、8 维质量评分（`quality: {score, grade, dimensions, issues, top_actions, metrics}`）与评分结论 |
+| `GET /video-render/templates`、`GET /video-render/templates/{name}` | 分镜模板列表 / 读取单个模板原文（含占位符） |
+| `POST /video-render/storyboards/save` | 校验后保存可视化编辑的分镜到 `config/video_render/storyboards/`（同名追加 `_2`） |
+| `POST /video-render/render` | 单条分镜渲染 + 成片校验；传 `aspects` 可一次输出多尺寸套件 |
+| `POST /video-render/render-matrix` | 模板 `{{占位符}}` + 变量表批量渲染（可叠加多画幅，最多 20 条） |
+| `POST /video-render/batch` | 批量渲染分镜列表或 `config/video_render` 内分镜目录 |
+| `GET /video-render/jobs`、`GET /video-render/jobs/{job_id}` | 渲染任务列表 / 单任务完整校验明细与下载地址 |
+| `GET /video-render/jobs/{job_id}/videos/{filename}` | 下载 / 预览成片 MP4 |
+| `POST /video-render/jobs/{job_id}/validate` | 对已有成片重新校验并回写 manifest |
+| `POST /video-render/jobs/{job_id}/review-share` | 为渲染任务生成审片链接（1~30 天，可选访问密码） |
+| `GET /video-render/reviews`、`DELETE /video-render/reviews/{token}` | 审片链接列表（带意见/访问记录）/ 撤销 |
+| `GET /video-render/jobs/{base_job_id}/compare/{target_job_id}` | 版本对比：成片参数、分镜镜头/文案差异与投放指标变化 |
+| `GET /video-render/performance`、`POST /video-render/performance`、`DELETE /video-render/performance/{id}` | 投放数据回流列表与汇总 / 录入更新 / 删除 |
+| `GET /review/{token}`、`POST /review/{token}/feedback`、`GET /review/{token}/videos/{filename}` | 公开只读审片页接口（可选 `X-Review-Password` / `pwd`，限流且 no-store） |
+| `GET /video-render/jobs/{job_id}/package` | 打包下载任务交付 ZIP（成片 / 源分镜 / SRT 字幕 / 清单 / 投放数据 / 审片意见） |
+| `GET /video-render/jobs/{job_id}/storyboard` | 读取渲染任务的可编辑源分镜（`file` 可选；按审片意见修订用） |
+| `GET /video-render/performance/insights` | 投放复盘洞察：成片 ROI 排名、平台/画幅分组与优化建议 |
+| `GET /materials/status` | 素材分析状态：ffmpeg 可用性与上传限制 |
+| `GET /materials` | 素材库列表（渲染成片 + 上传素材），支持 keyword/source/kind 筛选与汇总 |
+| `POST /materials/upload` | 上传视频/图片素材并自动分析（视频 ≤200MB/180s，图片 ≤20MB） |
+| `GET /materials/{material_id}`、`POST /materials/{material_id}/analyze` | 素材详情（含缓存分析）/ 执行或强制重算体检与分镜还原 |
+| `DELETE /materials/{material_id}` | 删除上传素材（原文件/抽帧/缓存/渲染资产）；渲染成片只读不可删 |
+| `POST /materials/{material_id}/storyboard/save` | 保存还原分镜或编辑后的分镜到 `config/video_render/storyboards/` |
+| `GET /materials/{material_id}/file`、`GET /materials/{material_id}/frames/{name}` | 预览/下载素材原文件、缩略图/关键帧/镜头画面（thumb/k0..k5/s0..s11） |
+| `POST /materials/{material_id}/ai-review` | AI 画面合规检测（`{platform?}`）：视觉模型抽检最多 6 张关键帧，返回风险等级/评分/问题清单/画面文字并重算上传准入（消耗视觉模型额度） |
+| `POST /materials/{material_id}/ai-fix` | AI 自动修复（`{platform?, instruction?, issue_ids?}`）：确定性修正画幅/帧率/时长 + AI 改写分镜文案，写回分镜草稿并返回变更/提醒/最新准入判定；不改原始文件，需重新渲染生成新成片 |
+| `GET /materials/creatives/search` | 按标题检索投放创意（ad_creative），附带近 N 天消耗，供素材绑定 |
+| `GET/PUT /materials/{material_id}/creative` | 查询素材详情携带 `creative_id` / 绑定·解绑投放创意（解绑传空） |
+| `GET /materials/{material_id}/performance` | 素材关联创意的投放效果：当前 vs 上一等长周期环比 + 阈值异常 + 每日趋势 |
+| `GET /materials/performance/overview` | 素材效果总览：在投创意效果榜（TOP/BOTTOM）+ 体检分 × ROI 四象限 |
+| `GET /materials/performance/winning-patterns` | 高效素材共性提炼（类型/时长/镜头节奏），返回可直接注入 AI 生成分镜的一句话需求 |
 | `GET/PUT /settings` | 运行时配置（需 `SETTINGS_TOKEN`） |
 | `POST /settings/test`、`POST /settings/test-db` | 测试模型 / 数据库连通性（需 `SETTINGS_TOKEN`） |
 | `GET/POST /tasks` | 定时任务列表 / 创建（需 `SETTINGS_TOKEN`） |
@@ -691,6 +735,17 @@ app/
     meta_store.py   元信息检索
     llm.py          LLM 客户端与重试
     attachments.py  文件/图片解析与缓存
+    video_render.py 视频渲染技能引擎：分镜校验 / TTS口播 / 品牌包叠加与片尾 / 多尺寸 / 渲染 / 成片校验 / 批量任务
+    video_studio.py 视频工坊引擎：平台规格预检 / 广告法合规 / 安全区 / 模板占位符与变量矩阵 / 素材库
+    video_edit.py    自拍素材粗剪引擎：素材切点与画质分析 / 按脚本匹配镜头 / 素材起点·倍速·原声 / 品牌·配音·BGM 自动套用
+    video_quality.py 视频质量检测引擎：渲染前 8 维质量评估（脚本/钩子/节奏/画面/声音/文案/转化/合规）与已渲染成片实测检测（结合素材分析）
+    video_brand.py   品牌包预设引擎：Logo / 主色 / 水印 / 免责声明 / 片尾预设持久化与校验
+    video_script.py  AI 分镜生成与改写引擎：商品简报 → 模型生成 → 清洗拟合 → 校验；自然语言规划 / AI 优化 / 合规修复 / 确定性禁用词替换
+    video_auto.py    AI 一键成片编排：规划 → 生成 → 润色 → 自动套品牌包/配音/BGM → 合规修复预检 → 自动渲染（BGM 可读性校验与失败回退）
+    video_review.py 审片与投放回流引擎：审片分享（密码/有效期/意见）/ 版本对比 / 投放指标计算 / 投放复盘洞察
+    video_delivery.py 视频交付引擎：交付 ZIP（成片+源分镜+SRT+清单+投放/审片汇总）与修订源分镜读取
+    material_analysis.py 素材分析引擎：素材库 / 体检评分 / 关键帧 / 镜头切分 / 分镜还原 / 上传准入判定（四平台规格与合规）
+    material_ai.py   素材 AI 引擎：视觉模型关键帧合规审查 / 确定性规格修复 + AI 文案修复与草稿写回
     observability.py 可选 Langfuse 上报
     session.py      轻量多轮上下文
   main.py           FastAPI 接口
@@ -708,6 +763,7 @@ scripts/
   build_meta.py     口径入库
   run_eval.py       Golden Set 评估
   daily_report.py   日报生成与企业微信推送
+  render_videos.py  投流视频批量渲染（分镜 JSON → 渲染 → 校验）
   etl_demo.py       staging 去重演示
 deploy/
   docker-compose.yml

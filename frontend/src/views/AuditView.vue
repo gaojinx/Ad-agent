@@ -35,6 +35,14 @@ const ACTION_OPTIONS = [
   { value: 'mcp_manage', label: 'MCP 管理' },
   { value: 'memory_manage', label: '记忆管理' },
   { value: 'feedback', label: '反馈' },
+  { value: 'knowledge_learn', label: 'AI 学习' },
+  { value: 'knowledge_learn_pause', label: '暂停 AI 学习' },
+  { value: 'knowledge_learn_mode', label: 'AI 学习方式' },
+  { value: 'knowledge_manage', label: '知识库管理' },
+  { value: 'knowledge_consolidate', label: 'AI 整合知识' },
+  { value: 'video_render', label: '视频渲染' },
+  { value: 'material_upload', label: '素材上传' },
+  { value: 'material_manage', label: '素材管理' },
 ]
 
 const ACTION_LABELS: Record<string, string> = {
@@ -51,6 +59,14 @@ const ACTION_LABELS: Record<string, string> = {
   mcp_manage: 'MCP 管理',
   memory_manage: '记忆管理',
   feedback: '反馈',
+  knowledge_learn: 'AI 学习',
+  knowledge_learn_pause: '暂停 AI 学习',
+  knowledge_learn_mode: 'AI 学习方式',
+  knowledge_manage: '知识库管理',
+  knowledge_consolidate: 'AI 整合知识',
+  video_render: '视频渲染',
+  material_upload: '素材上传',
+  material_manage: '素材管理',
 }
 
 const logs = ref<AuditLogItem[]>([])
@@ -91,6 +107,25 @@ async function load(): Promise<void> {
 
 function actionLabel(item: AuditLogItem): string {
   return ACTION_LABELS[item.action] || '其他写操作'
+}
+
+function detailObject(value: unknown): Record<string, unknown> | null {
+  if (value == null || value === '') return null
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+    } catch {
+      return null
+    }
+  }
+  return typeof value === 'object' ? (value as Record<string, unknown>) : null
+}
+
+function auditSummary(item: AuditLogItem): string {
+  const detail = detailObject(item.detail)
+  const summary = detail?.summary
+  return typeof summary === 'string' ? summary : ''
 }
 
 function statusClass(code: number): string {
@@ -204,7 +239,7 @@ onMounted(() => {
             v-model="keyword"
             class="audit-search"
             clearable
-            placeholder="搜索用户名 / 路径 / 追踪码 / 动作"
+            placeholder="搜索用户名 / 路径 / 追踪码 / 动作 / 详情"
             @keyup.enter="load()"
             @clear="load()"
           >
@@ -262,6 +297,7 @@ onMounted(() => {
               <span class="audit-time">{{ item.created_at }}</span>
             </div>
             <div class="audit-sub">
+              <span v-if="auditSummary(item)" class="audit-summary">{{ auditSummary(item) }}</span>
               <button
                 v-if="item.request_id"
                 type="button"
@@ -428,9 +464,17 @@ onMounted(() => {
 .audit-sub {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
   margin-top: 6px;
   padding-left: 2px;
+}
+
+.audit-summary {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
 }
 
 .audit-trace {

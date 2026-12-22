@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -52,6 +53,7 @@ ADMIN_ROLES = {ROLE_SUPER_ADMIN, ROLE_ADMIN}
 _STATUSES = {"active", "disabled"}
 _SECRET_FILE = BASE_DIR / "config" / ".auth_secret"
 
+_secret_lock = threading.Lock()
 _ensure_lock = threading.Lock()
 _ensured = False
 _fallback_role_migrated = False
@@ -116,8 +118,60 @@ def is_super_admin(role: str | None) -> bool:
 
 
 # ---------------------------------------------------------------- 密钥与哈希
+def _acquire_secret_file_lock(timeout_sec: float = 10.0) -> Any | None:
+    """跨进程互斥锁文件（O_EXCL 创建；超过时限视为残留锁强制接管）。"""
+    lock_path = _SECRET_FILE.with_suffix(".lock")
+    deadline = time.time() + max(1.0, timeout_sec)
+    while True:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            return os.fdopen(fd, "w", encoding="utf-8")
+        except FileExistsError:
+            try:
+                stale = time.time() - lock_path.stat().st_mtime > max(1.0, timeout_sec)
+            except OSError:
+                stale = True
+            if stale or time.time() >= deadline:
+                # 持锁进程崩溃留下的残留锁：接管（先删再重建，仍有极小竞争窗口但远好于永久卡死）
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                continue
+            time.sleep(0.02)
+        except OSError:
+            return None
+
+
+def _write_secret_atomic(value: str) -> None:
+    """临时文件 + os.replace 原子落盘，读方永远不会看到半个密钥。"""
+    _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _SECRET_FILE.with_name(f"{_SECRET_FILE.name}.{os.getpid()}.tmp")
+    tmp.write_text(value, encoding="utf-8")
+    os.replace(tmp, _SECRET_FILE)
+
+
+def _read_secret_file(wait_sec: float = 2.0) -> str:
+    """读取密钥文件；刚创建还没写满时短暂等待，避免把空文件当终态。"""
+    deadline = time.time() + max(0.1, wait_sec)
+    while True:
+        try:
+            stored = _SECRET_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            stored = ""
+        if stored:
+            return stored
+        if time.time() >= deadline:
+            return ""
+
+
 def _secret() -> str:
-    """令牌签名密钥：优先 env，其次本地文件，最后生成并持久化。"""
+    """令牌签名密钥：优先 env，其次本地文件，最后生成并持久化。
+
+    进程内加 _secret_lock，进程间用锁文件互斥 + 原子替换写入：
+    多 worker 并发首次启动只会落一份密钥，不会出现各进程密钥不一致。
+    """
     global _SECRET
     if _SECRET:
         return _SECRET
@@ -125,20 +179,29 @@ def _secret() -> str:
     if configured:
         _SECRET = configured
         return _SECRET
-    try:
-        if _SECRET_FILE.exists():
-            stored = _SECRET_FILE.read_text(encoding="utf-8").strip()
-            if stored:
-                _SECRET = stored
-                return _SECRET
-        generated = secrets.token_hex(32)
-        _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _SECRET_FILE.write_text(generated, encoding="utf-8")
-        _SECRET = generated
-        return _SECRET
-    except Exception:
-        _SECRET = secrets.token_hex(32)
-        return _SECRET
+    with _secret_lock:
+        if _SECRET:
+            return _SECRET
+        lock_handle = None
+        try:
+            lock_handle = _acquire_secret_file_lock()
+            stored = _read_secret_file()
+            if not stored:
+                stored = secrets.token_hex(32)
+                _write_secret_atomic(stored)
+            _SECRET = stored
+            return _SECRET
+        except Exception:
+            # 文件系统不可用：进程内仍需可用（重启后令牌会失效，属可接受的降级）
+            _SECRET = secrets.token_hex(32)
+            return _SECRET
+        finally:
+            if lock_handle is not None:
+                try:
+                    lock_handle.close()
+                    _SECRET_FILE.with_suffix(".lock").unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def hash_password(password: str) -> str:
@@ -1157,8 +1220,12 @@ def verify_captcha(captcha_id: str, code: str) -> bool:
     if client is not None:
         try:
             key = f"ad:captcha:{clean_id}"
-            raw = client.get(key)
-            client.delete(key)  # 一次性：无论对错都作废，防重放
+            # GETDEL 原子取出并删除：并发请求同一验证码时只有一个能拿到值
+            if hasattr(client, "getdel"):
+                raw = client.getdel(key)
+            else:  # pragma: no cover - 兼容不支持 GETDEL 的旧客户端/测试桩
+                raw = client.get(key)
+                client.delete(key)
             if raw:
                 item = json.loads(raw)
                 if float(item.get("expires") or 0) < time.time():

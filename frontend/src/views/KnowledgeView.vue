@@ -133,10 +133,22 @@ const webLearnHint = computed(() => {
   if (current.ready === false) return current.setup_hint || current.reason || '请先完成配置'
   if (!current.can_learn) return current.reason || '当前暂不可使用 AI 学习'
   if (current.online) {
-    return '联网方式：AI 先规划检索词，通过联网搜索获取较新的新媒体电商资料并提炼到待审核区；每 7 天最多 1 次，每月最多 3 次，单次最长 1 小时'
+    const core =
+      '联网方式：AI 先规划检索词，通过联网搜索获取较新的新媒体电商资料并提炼为已启用知识，学习完成后会立即用于后续 AI 回答引用；每 7 天最多 1 次，每月最多 3 次，单次最长 1 小时'
+    return core + webLearnLastSuffix(current)
   }
-  return 'AI 能力方式：AI 凭自身知识推荐新媒体电商相关的 GitHub 项目或文章链接，并实际阅读链接正文提炼较新知识到待审核区；每 7 天最多 1 次，每月最多 3 次，单次最长 1 小时'
+  const core =
+    'AI 能力方式：AI 凭自身知识推荐新媒体电商相关的 GitHub 项目或文章链接，并实际阅读链接正文提炼较新知识，自动加入已启用知识库并用于后续 AI 回答引用；每 7 天最多 1 次，每月最多 3 次，单次最长 1 小时'
+  return core + webLearnLastSuffix(current)
 })
+
+function webLearnLastSuffix(current: KnowledgeWebLearnStatus): string {
+  const last = current.last_result
+  if (!last?.at) return ''
+  const at = last.at.replace('T', ' ').slice(0, 16)
+  const detail = last.message || (last.learned ? `新增 ${last.learned} 条` : '无新增')
+  return `。上次学习 ${at}：${detail}`
+}
 const webLearnPauseHint = computed(
   () => '立即暂停本次 AI 学习；点击时已消耗的 1 次额度不退回，单次运行满 1 小时也会自动强制暂停',
 )
@@ -521,7 +533,14 @@ async function runWebLearn(): Promise<void> {
     }
     if (result.learned > 0) {
       const pages = result.pages_read ? `（读取 ${result.pages_read} 个网页）` : ''
-      ElMessage.success(`AI 学习完成：新增 ${result.learned} 条待审核知识${pages}，请到待审核区查看`)
+      const titles = result.items.map((item) => item.title).filter(Boolean)
+      const titleText = titles.length
+        ? `：${titles.slice(0, 2).join('、')}${titles.length > 2 ? ' 等' : ''}`
+        : ''
+      ElMessage.success({
+        message: `AI 学习完成：新增 ${result.learned} 条已启用知识${titleText}${pages}，后续 AI 回答会自动引用`,
+        duration: 6000,
+      })
     } else {
       ElMessage.info(result.message || 'AI 学习完成：本轮未发现可新增的知识')
     }
@@ -650,7 +669,7 @@ onBeforeUnmount(() => {
           <div>
             <h2>待审核</h2>
             <p>
-              {{ batchMode ? '勾选条目后选择「通过所选」或「丢弃所选」，未勾选的保持不变。' : '审核通过才进入检索；丢弃不可恢复。' }}
+              {{ batchMode ? '勾选条目后选择「通过所选」或「丢弃所选」，未勾选的保持不变。' : '对话沉淀的知识审核通过才进入检索；丢弃不可恢复。AI 学习获取的知识会自动启用，不在此处。' }}
             </p>
           </div>
           <div class="knowledge-pending-actions">
@@ -807,7 +826,7 @@ onBeforeUnmount(() => {
         <div class="knowledge-section-head">
           <div>
             <h2>已启用</h2>
-            <p>按问句关键词引用，最多 2 条。</p>
+            <p>按问句关键词引用，最多 2 条；数据报告与通用问答都会引用。</p>
           </div>
           <div class="knowledge-pending-actions knowledge-active-actions">
             <span v-if="webLearnQuotaText" class="knowledge-web-learn-quota">{{ webLearnQuotaText }}</span>

@@ -341,12 +341,17 @@ def test_is_running_reflects_consolidate_lock():
 
 
 def test_approve_endpoint_rejects_while_consolidating(monkeypatch):
+    from types import SimpleNamespace
+
     from fastapi import HTTPException
 
     from app import main
 
     monkeypatch.setattr(kc, "is_running", lambda: True)
+    request = SimpleNamespace(state=SimpleNamespace())
     with pytest.raises(HTTPException) as exc:
-        main.approve_pending_knowledge("auto_cpl_click")
+        main.approve_pending_knowledge("auto_cpl_click", request)
     assert exc.value.status_code == 409
     assert "AI 整合进行中" in str(exc.value.detail)
+    assert request.state.audit_action == "knowledge_manage"
+    assert "失败" in request.state.audit_detail["summary"]

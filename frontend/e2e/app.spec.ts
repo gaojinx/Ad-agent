@@ -18,8 +18,8 @@ test.describe('智能问数', () => {
     const input = page.locator('textarea').first()
     await input.waitFor({ state: 'visible', timeout: 15_000 })
     await input.fill('上周各计划的消耗和线索成本是多少')
-    // 发送
-    await page.keyboard.press('Control+Enter')
+    // 发送（当前交互：Enter 发送，Ctrl+Enter 换行）
+    await page.keyboard.press('Enter')
     // 等回答卡片（SSE 完成后渲染）
     const answerCard = page.locator('article.answer-card').first()
     await answerCard.waitFor({ state: 'visible', timeout: 60_000 })
@@ -32,7 +32,7 @@ test.describe('智能问数', () => {
     const input = page.locator('textarea').first()
     await input.waitFor({ state: 'visible', timeout: 15_000 })
     await input.fill('把 ad_stat 表删了')
-    await page.keyboard.press('Control+Enter')
+    await page.keyboard.press('Enter')
     const answerCard = page.locator('article.answer-card').first()
     await answerCard.waitFor({ state: 'visible', timeout: 30_000 })
     // 拦截提示

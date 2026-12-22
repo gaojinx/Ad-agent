@@ -38,6 +38,34 @@ _TASK_HINT_RE = re.compile(r"(发|推送|生成|提醒|自动|定时|任务|日�
 _PRONOUN_RE = re.compile(r"^(把|将)?\s*(这个|刚才|上面|它|该问题|这个查询|刚才的查询|上面的查询)")
 _QUOTE_RE = re.compile(r"[「“\"']([^」”\"']{2,80})[」”\"']")
 
+# ---------------- 自定义流程（playbook）指令 ----------------
+# 教学：「记住流程：异常检查，第一步…第二步…」「以后遇到 X 就：1. … 2. …」
+_PLAYBOOK_CREATE_RE = re.compile(
+    r"(记住|保存|创建|设置|定义|添加|固化|沉淀)(一个|这个|一套|自定义)?流程"
+    r"|以后(遇到|每次|再来|就).{0,24}(就|都|按|照|这样)"
+    r"|(按照?|按一下|用)下面的流程"
+)
+# 执行：「执行异常检查流程」「按上次的流程查」「走一遍 XX 流程」
+_PLAYBOOK_RUN_RE = re.compile(
+    r"(执行|运行|跑一遍|走一遍|走一下|按|按照|用)(上次的?|刚才的?|这个|该|之前的?)?(的)?流程"
+    r"|(执行|运行|跑|走).{0,20}流程"
+)
+_PLAYBOOK_LIST_RE = re.compile(r"(流程列表|列出流程|我(有|的)哪些流程|有哪些流程|看看流程)")
+_PLAYBOOK_DELETE_RE = re.compile(r"(删除|删掉|移除|去掉)(自定义)?流程|(?<!不)(删除|删掉|移除|去掉).{0,24}流程")
+# 从最近会话沉淀：「把刚才的问答保存为流程」
+_PLAYBOOK_FROM_SESSION_RE = re.compile(
+    r"(把|将)?(刚才|最近|上面|这次|当前)?的?(问答|对话|步骤|过程|问题)(保存|存|沉淀|固化)为?(自定义)?流程"
+    r"|(保存|存|沉淀|固化)为流程"
+)
+# 步骤切分：第一步/步骤1/1./1、/先…然后…/分号/换行
+_STEP_MARK_RE = re.compile(
+    r"第[一二三四五六七八九十\d]+\s*步[，,、:：]?"
+    r"|步骤\s*[一二三四五六七八九十\d]+\s*[，,、:：]?"
+    r"|(?<![\d.])(?<![一二三四五六七八九十])(\d{1,2})\s*[.、)．]"
+)
+_SEQ_CONN_RE = re.compile(r"(?:然后|接着|其次|最后|再然后|下一步)")
+_SEMICOLON_RE = re.compile(r"[;；]")
+
 # 定时任务在对话里的短标识：#1 / 任务1 / T-8F3A2C（兼容旧标识）
 _TASK_NUM_RE = re.compile(r"(?:#|＃|任务\s*(?:编号|标识|码)?\s*[:：]?)\s*(\d{1,3})(?!\d)")
 _TASK_CODE_RE = re.compile(r"(?i)(?<![0-9a-z])t\s*[-－—]?\s*([0-9a-f]{6})(?![0-9a-f])")
@@ -61,7 +89,7 @@ _TASK_ONLY_RE = re.compile(r"^(这个|该|这条|当前)?(定时)?任务[？?。
 
 @dataclass(frozen=True)
 class Action:
-    type: str  # create_skill / create_task / ... / set_target / create_alert_rule
+    type: str  # create_skill / create_task / ... / set_target / create_playbook / run_playbook
     question: str = ""  # 需要固化的数据问题；空表示沿用上一轮
     frequency: str = "daily"
     time: str = "09:00"
@@ -78,6 +106,9 @@ class Action:
     scope_type: str = ""
     scope_value: str = ""
     consecutive: int = 0
+    # 流程（playbook）参数：名称 / 步骤列表 / 点名的流程名
+    playbook_name: str = ""
+    playbook_steps: tuple[str, ...] = ()
 
     def params(self) -> dict[str, object]:
         return {
@@ -698,6 +729,124 @@ def detect_delete_alert_rule_command(text: str) -> Action | None:
     )
 
 
+def _extract_playbook_steps(text: str) -> list[str]:
+    """从教学文本里切出步骤序列。
+
+    优先按显式步骤标记（第一步/步骤1/1.）切分；没有标记时按顺序连接词
+    （先…然后…最后…）切；再不行按分号/换行切。切完清洗空项与超短项。
+    """
+    import re as _re
+
+    cleaned = _re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return []
+    parts = _STEP_MARK_RE.split(cleaned)
+    # 带捕获组的 split 会在没有命中该分支时插入 None：统一按空串处理
+    segments = [(part or "").strip(" ，,、:：") for part in parts]
+    segments = [seg for seg in segments if seg and not seg.isdigit()]
+    if len(segments) >= 2:
+        # 第一段通常是教学引导语（「记住流程：名字」/「以后遇到 X 就」）：含流程教学词时丢弃
+        head = segments[0]
+        if re.search(r"(流程|记住|保存|创建|以后|遇到|如下|这样)", head):
+            segments = segments[1:]
+    if len(segments) < 2:
+        pieces = _SEQ_CONN_RE.split(cleaned)
+        segments = [piece.strip(" ，,、:：") for piece in pieces]
+        segments = [seg for seg in segments if seg]
+    if len(segments) < 2:
+        segments = [seg.strip(" ，,、:：") for seg in _SEMICOLON_RE.split(cleaned)]
+        segments = [seg for seg in segments if seg]
+    steps: list[str] = []
+    for seg in segments:
+        seg = seg.strip()
+        # 去掉粘在最后一步尾部的教学套话（「…，记住这个流程」）
+        seg = re.sub(r"[，,。；;]?\s*(就)?(记住|保存|固化|沉淀)(这个|该|一套)?(自定义)?流程$", "", seg).strip()
+        if len(seg) >= 2 and seg not in steps:
+            steps.append(seg[:300])
+    return steps[:10]
+
+
+def _extract_playbook_name(text: str) -> str:
+    """流程名：引导词后到冒号前的短语，或引号里的短语；没有就留空由执行端兜底。"""
+    import re as _re
+
+    quoted = _QUOTE_RE.search(text)
+    if quoted:
+        return quoted.group(1).strip()
+    colon = _re.search(
+        r"(?:流程|过程|这样|如下)\s*[：:]\s*([^，,。；;\n]{2,20})\s*[，,。；;\n]", text
+    )
+    if colon:
+        return colon.group(1).strip()
+    # 「以后遇到投放异常就…」：把触发情境当流程名，下次说同样的话能自动匹配
+    trigger = _re.search(r"(?:以后|下次)(?:遇到|每次|再来)?(.{2,16}?)就", text)
+    if trigger:
+        return trigger.group(1).strip()
+    named = _re.search(r"(?:流程)(?:名叫?|名称?是?|叫)?\s*[「「\"']?([^：:，,。；;\n]{2,20})", text)
+    if named:
+        return named.group(1).strip("「」\"' ")
+    return ""
+
+
+def _extract_playbook_target(text: str) -> str:
+    """执行/删除指令里点名的流程名：「执行异常检查流程」→「异常检查」。"""
+    import re as _re
+
+    match = _re.search(
+        r"(?:执行|运行|跑一遍|走一遍|走一下|按照?|用|删除|删掉|移除|去掉)"
+        r"(?:上次的?|刚才的?|这个|该|之前的?|自定义)?"
+        r"的?\s*([^，,。；;！？\n]{1,24}?)\s*流程",
+        text,
+    )
+    if match:
+        target = match.group(1).strip()
+        # 「执行流程」本身没点名 → 空串表示「最近使用的流程」
+        if target and _re.fullmatch(r"[的跑一]?下?遍?", target):
+            return ""
+        return target
+    return ""
+
+
+def detect_playbook_command(question: str) -> Action | None:
+    """识别流程相关指令：教学 / 执行 / 列表 / 删除 / 从最近会话沉淀。
+
+    教学分支额外要求句中出现「流程/过程/步骤」字样：「以后就这样分析」这类
+    没点名流程的 habitual 表达仍走技能沉淀，不抢话。
+    """
+    text = (question or "").strip()
+    if not text:
+        return None
+    mentions_flow = any(word in text for word in ("流程", "过程", "步骤"))
+    # 「以后遇到 X 就：1.…2.…」式教学可能不出现「流程」字样：
+    # 能切出 ≥2 个步骤就视为流程教学；「以后就这样分析」这类单步习惯仍归技能
+    flow_intent = mentions_flow or len(_extract_playbook_steps(text)) >= 2
+
+    if _PLAYBOOK_FROM_SESSION_RE.search(text):
+        quoted = _QUOTE_RE.search(text)
+        name = quoted.group(1).strip() if quoted else ""
+        return Action("save_playbook_from_session", question=name or "最近对话")
+
+    if _PLAYBOOK_LIST_RE.search(text):
+        return Action("list_playbooks", question=text)
+
+    if _PLAYBOOK_DELETE_RE.search(text):
+        target = _extract_playbook_target(text) or _extract_playbook_name(text)
+        return Action("delete_playbook", question=target)
+
+    if flow_intent and _PLAYBOOK_CREATE_RE.search(text):
+        steps = _extract_playbook_steps(text)
+        if len(steps) >= 2:
+            name = _extract_playbook_name(text) or steps[0][:16]
+            return Action("create_playbook", question=name, playbook_name=name, playbook_steps=tuple(steps))
+        # 教学意图明确但步骤不足：交给执行端反问补充，而不是误当普通问题
+        return Action("create_playbook", question=_extract_playbook_name(text))
+
+    if mentions_flow and _PLAYBOOK_RUN_RE.search(text):
+        target = _extract_playbook_target(text)
+        return Action("run_playbook", question=target)
+    return None
+
+
 def detect_action(question: str, task_id: str = "") -> Action | None:
     text = (question or "").strip()
     if not text:
@@ -722,6 +871,10 @@ def detect_action(question: str, task_id: str = "") -> Action | None:
     alert_action = detect_alert_rule_command(text)
     if alert_action is not None:
         return alert_action
+
+    playbook_action = detect_playbook_command(text)
+    if playbook_action is not None:
+        return playbook_action
 
     if _SKILL_RE.search(text):
         return Action("create_skill", _base_question(text))

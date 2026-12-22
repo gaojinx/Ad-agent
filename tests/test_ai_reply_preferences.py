@@ -185,4 +185,5 @@ def test_report_falls_back_to_template_when_ranking_stays_contradictory(monkeypa
     assert len(fake.user_prompts) == 2
     assert result["trace"][-1]["source"] == "template"
     assert "仍矛盾" in result["trace"][-1]["note"]
-    assert "其次血糖仪 40,168" not in result["report"]
+    assert "血糖仪：成交金额 4.0 万元" in result["report"]
+    assert "最高的是智能手表" not in result["report"]

@@ -21,9 +21,19 @@ class RateLimiter:
             now = int(time.time())
             bucket = now // window_sec
             redis_key = f"ad:rl:{key}:{bucket}"
-            count = int(client.incr(redis_key))
-            if count == 1:
-                client.expire(redis_key, window_sec + 5)
+            ttl = int(window_sec) + 5
+            # INCR + EXPIRE 用管道一次发出：避免 INCR 成功但进程中断、EXPIRE 未执行留下永不过期的键
+            pipe_factory = getattr(client, "pipeline", None)
+            if callable(pipe_factory):
+                pipe = pipe_factory()
+                pipe.incr(redis_key)
+                pipe.expire(redis_key, ttl)
+                results = pipe.execute()
+                count = int(results[0])
+            else:  # pragma: no cover - 兼容不支持 pipeline 的简易客户端/测试桩
+                count = int(client.incr(redis_key))
+                if count == 1:
+                    client.expire(redis_key, ttl)
             if count > limit:
                 retry_after = max(1, window_sec - (now % window_sec))
                 return False, retry_after
