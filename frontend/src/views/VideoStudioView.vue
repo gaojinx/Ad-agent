@@ -2670,9 +2670,10 @@ onBeforeUnmount(() => {
             {{ formatTime(totalDuration) }}
           </p>
         </div>
-        <div class="page-actions">
+        <div class="page-actions vs-actions">
           <el-button
             type="primary"
+            class="vs-hero-btn"
             :icon="MagicStick"
             :disabled="toolBusy"
             :class="{ 'vs-nav-active': activeTool === 'ai' }"
@@ -2680,44 +2681,58 @@ onBeforeUnmount(() => {
           >
             AI 一键成片
           </el-button>
+          <div class="vs-tool-group" role="group" aria-label="创作工具">
+            <el-button
+              size="small"
+              :icon="VideoPlay"
+              :disabled="toolBusy"
+              :class="{ 'vs-nav-active': activeTool === 'autoedit' }"
+              @click="openAutoEditDialog"
+            >
+              按脚本粗剪
+            </el-button>
+            <el-button
+              size="small"
+              :icon="FolderOpened"
+              :disabled="toolBusy"
+              :class="{ 'vs-nav-active': activeTool === 'assets' }"
+              @click="openAssetDialog('image')"
+            >
+              素材库
+              <span v-if="assetsLoaded" class="vs-btn-count">{{ assetCounts.all }}</span>
+            </el-button>
+            <el-button
+              size="small"
+              :icon="Tickets"
+              :disabled="toolBusy"
+              :class="{ 'vs-nav-active': activeTool === 'history' }"
+              @click="openHistoryDialog('compare')"
+            >
+              审片与版本
+            </el-button>
+            <el-button
+              size="small"
+              :icon="EditPen"
+              :disabled="toolBusy || !templates.length"
+              :class="{ 'vs-nav-active': activeTool === 'matrix' }"
+              @click="openMatrixDialog"
+            >
+              批量生成
+            </el-button>
+          </div>
+          <span class="vs-actions-divider" aria-hidden="true"></span>
+          <el-button size="small" :icon="Plus" :disabled="toolBusy" @click="startNewStoryboard">
+            新建分镜
+          </el-button>
           <el-button
-            type="primary"
-            plain
-            :icon="VideoPlay"
+            size="small"
+            text
+            :loading="refreshing"
             :disabled="toolBusy"
-            :class="{ 'vs-nav-active': activeTool === 'autoedit' }"
-            @click="openAutoEditDialog"
+            title="刷新模板与状态"
+            @click="refreshTemplates()"
           >
-            按脚本粗剪
-          </el-button>
-          <el-button
-            :icon="FolderOpened"
-            :disabled="toolBusy"
-            :class="{ 'vs-nav-active': activeTool === 'assets' }"
-            @click="openAssetDialog('image')"
-          >
-            素材库
-            <span v-if="assetsLoaded" class="vs-btn-count">{{ assetCounts.all }}</span>
-          </el-button>
-          <el-button
-            :icon="Tickets"
-            :disabled="toolBusy"
-            :class="{ 'vs-nav-active': activeTool === 'history' }"
-            @click="openHistoryDialog('compare')"
-          >
-            审片与版本
-          </el-button>
-          <el-button
-            :icon="EditPen"
-            :disabled="toolBusy || !templates.length"
-            :class="{ 'vs-nav-active': activeTool === 'matrix' }"
-            @click="openMatrixDialog"
-          >
-            模板批量生成
-          </el-button>
-          <el-button :icon="Plus" :disabled="toolBusy" @click="startNewStoryboard">新建分镜</el-button>
-          <el-button :loading="refreshing" :disabled="toolBusy" @click="refreshTemplates()">
-            <el-icon><Refresh /></el-icon>刷新
+            <el-icon><Refresh /></el-icon>
           </el-button>
         </div>
       </header>
@@ -2728,11 +2743,27 @@ onBeforeUnmount(() => {
 
       <template v-else>
         <div v-if="status" class="vs-status-bar" :class="{ warn: !status.tts.available }">
-          <span class="vs-status-dot" :class="{ ok: status.ready, bad: !status.ready }"></span>
-          <span>
-            渲染引擎：{{ status.ffmpeg.available ? 'ffmpeg 可用' : 'ffmpeg 不可用' }} ·
-            配音：{{ status.tts.available ? `${status.tts.provider_label}（${status.tts.voices.length} 个音色）` : '未配置 TTS，口播不可用' }} ·
-            分镜校验通过后可用「投放预检与质量检测」排查极限词、安全区，并从脚本、节奏、画面、声音、文案与转化维度评分
+          <span
+            class="vs-status-chip"
+            :class="status.ffmpeg.available ? 'ok' : 'bad'"
+            :title="status.ffmpeg.available ? '渲染引擎正常' : 'ffmpeg 不可用，无法渲染成片'"
+          >
+            <i class="vs-status-dot" :class="{ ok: status.ffmpeg.available, bad: !status.ffmpeg.available }"></i>
+            渲染引擎 {{ status.ffmpeg.available ? 'ffmpeg 可用' : '不可用' }}
+          </span>
+          <span
+            class="vs-status-chip"
+            :class="status.tts.available ? 'ok' : 'warn'"
+            :title="status.tts.available ? `${status.tts.provider_label} · ${status.tts.voices.length} 个音色` : '未配置 TTS，口播不可用；可在设置中配置在线 TTS'"
+          >
+            <i class="vs-status-dot" :class="{ ok: status.tts.available, bad: !status.tts.available }"></i>
+            配音 {{ status.tts.available ? `${status.tts.provider_label} · ${status.tts.voices.length} 音色` : '未配置 TTS' }}
+          </span>
+          <span
+            class="vs-status-chip info"
+            title="分镜校验通过后，可用「投放预检与质量检测」排查广告法极限词、文字安全区，并从脚本策略、开头钩子、剪辑节奏、画面素材、声音配音、文案可读性、转化引导、合规适配八个维度评分"
+          >
+            预检：极限词 / 安全区 / 8 维质量评分
           </span>
         </div>
 
@@ -8561,6 +8592,214 @@ onBeforeUnmount(() => {
 
   .vs-tool-footer :deep(.el-button) {
     flex: 1 1 auto;
+  }
+}
+
+/* ================= 页面设计优化（视觉层级） ================= */
+
+/* 头部操作区：主行动 / 工具组 / 次级操作 三层结构 */
+.vs-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 特色主按钮：渐变 + 光泽 + 悬浮提升，全页唯一强调 */
+.vs-actions :deep(.vs-hero-btn.el-button--primary) {
+  --el-button-bg-color: var(--brand);
+  background:
+    linear-gradient(135deg, var(--brand) 0%, color-mix(in srgb, var(--brand) 72%, #7c5cff) 100%);
+  border: none;
+  box-shadow:
+    0 2px 10px color-mix(in srgb, var(--brand) 38%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 18%);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  position: relative;
+  overflow: hidden;
+  padding: 10px 18px;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, filter 0.16s ease;
+}
+
+.vs-actions :deep(.vs-hero-btn.el-button--primary:hover:not(:disabled)) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 5px 16px color-mix(in srgb, var(--brand) 46%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 22%);
+  filter: saturate(1.05);
+}
+
+.vs-actions :deep(.vs-hero-btn.el-button--primary::after) {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 34%;
+  background: linear-gradient(100deg, transparent, rgb(255 255 255 / 14%), transparent);
+  transform: translateX(-120%);
+  transition: transform 0.5s ease;
+  pointer-events: none;
+}
+
+.vs-actions :deep(.vs-hero-btn.el-button--primary:hover::after) {
+  transform: translateX(320%);
+}
+
+/* 工具组：紧凑胶囊容器，视觉上与主行动分离 */
+.vs-tool-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border-muted);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--app-bg) 72%, transparent);
+}
+
+.vs-tool-group :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.vs-tool-group :deep(.el-button) {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+}
+
+.vs-tool-group :deep(.el-button:hover:not(:disabled)) {
+  background: color-mix(in srgb, var(--brand) 10%, transparent);
+  color: var(--text);
+}
+
+.vs-actions-divider {
+  width: 1px;
+  height: 22px;
+  background: var(--border-muted);
+  margin: 0 2px;
+}
+
+/* 状态条：胶囊组替代长句（容器中性化，原品牌底为长文案设计） */
+.vs-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  background: var(--panel);
+  color: var(--muted);
+}
+
+.vs-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--border-muted);
+  border-radius: 999px;
+  padding: 3px 11px;
+  background: color-mix(in srgb, var(--app-bg) 80%, transparent);
+  cursor: help;
+}
+
+.vs-status-chip .vs-status-dot {
+  position: static;
+  margin: 0;
+}
+
+.vs-status-chip.ok .vs-status-dot { background: var(--success); }
+.vs-status-chip.bad { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+.vs-status-chip.bad .vs-status-dot { background: var(--danger); }
+.vs-status-chip.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, transparent); }
+.vs-status-chip.warn .vs-status-dot { background: var(--warning); }
+
+/* 面板身份强调条：模板库 / 编辑器 / 预览 / 预检 / 渲染 五个区域各有颜色 */
+.vs-template-panel > .vs-panel-head strong,
+.vs-editor-panel > .vs-panel-head strong,
+.vs-preview-panel > .vs-panel-head strong,
+.vs-preflight-panel > .vs-panel-head strong,
+.vs-render-panel > .vs-panel-head strong {
+  position: relative;
+  padding-left: 10px;
+}
+
+.vs-template-panel > .vs-panel-head strong::before,
+.vs-editor-panel > .vs-panel-head strong::before,
+.vs-preview-panel > .vs-panel-head strong::before,
+.vs-preflight-panel > .vs-panel-head strong::before,
+.vs-render-panel > .vs-panel-head strong::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+}
+
+.vs-template-panel > .vs-panel-head strong::before { background: var(--brand); }
+.vs-editor-panel > .vs-panel-head strong::before { background: var(--muted); }
+.vs-preview-panel > .vs-panel-head strong::before { background: #a371f7; }
+.vs-preflight-panel > .vs-panel-head strong::before { background: var(--success); }
+.vs-render-panel > .vs-panel-head strong::before { background: var(--warning); }
+
+/* 镜头列表头：长滚动时吸附顶部，毛玻璃底 */
+.vs-scenes-head {
+  position: sticky;
+  top: -14px;
+  z-index: 5;
+  backdrop-filter: blur(10px);
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+/* 场景卡选中态：左侧品牌色 accent 条 + 边框呼应 */
+.vs-scene-card {
+  position: relative;
+}
+
+.vs-scene-card::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: transparent;
+  transition: background 0.18s ease;
+}
+
+.vs-scene-card.active::before {
+  background: var(--brand);
+}
+
+/* 面板内滚动区：细滚动条 */
+.vs-template-panel ::-webkit-scrollbar,
+.vs-editor-panel ::-webkit-scrollbar,
+.vs-side-col ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.vs-template-panel ::-webkit-scrollbar-thumb,
+.vs-editor-panel ::-webkit-scrollbar-thumb,
+.vs-side-col ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
+  border-radius: 3px;
+}
+
+.vs-template-panel ::-webkit-scrollbar-track,
+.vs-editor-panel ::-webkit-scrollbar-track,
+.vs-side-col ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 弱动效下关闭主按钮光泽扫过 */
+@media (prefers-reduced-motion: reduce) {
+  .vs-actions :deep(.vs-hero-btn.el-button--primary::after) {
+    display: none;
   }
 }
 
