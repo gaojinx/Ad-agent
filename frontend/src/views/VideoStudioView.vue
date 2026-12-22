@@ -82,6 +82,7 @@ import {
   type VideoTtsVoice,
 } from '@/api'
 import AsyncState from '@/components/common/AsyncState.vue'
+import RollingNumber from '@/components/common/RollingNumber.vue'
 
 interface EditableScene {
   id: string
@@ -2784,7 +2785,13 @@ onBeforeUnmount(() => {
             >
               <template #prefix><el-icon><Search /></el-icon></template>
             </el-input>
-            <div v-if="templateLoading && !templates.length" class="vs-template-empty">加载中…</div>
+            <div v-if="templateLoading && !templates.length" class="vs-template-skeleton" aria-label="模板加载中">
+              <div v-for="row in 4" :key="row" class="vs-skeleton-card">
+                <i class="vs-skeleton-line w-60"></i>
+                <i class="vs-skeleton-line w-90"></i>
+                <i class="vs-skeleton-line w-40"></i>
+              </div>
+            </div>
             <div v-else-if="!filteredTemplates.length" class="vs-template-empty">
               {{ templates.length ? '没有匹配的模板' : '暂无模板，可在中间编辑后保存为分镜' }}
             </div>
@@ -3169,7 +3176,7 @@ onBeforeUnmount(() => {
               </el-button>
             </div>
 
-            <div class="vs-scene-list">
+            <TransitionGroup name="vs-scene" tag="div" class="vs-scene-list">
               <article
                 v-for="(scene, index) in editor.scenes"
                 :key="scene.id"
@@ -3360,7 +3367,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </article>
-            </div>
+            </TransitionGroup>
 
             <button type="button" class="vs-add-scene" @click="addScene">
               <el-icon><Plus /></el-icon>添加镜头
@@ -3383,7 +3390,7 @@ onBeforeUnmount(() => {
                 <div class="vs-phone" :style="phoneStyle">
                   <div class="vs-phone-topbar">
                     <span v-if="currentScene?.voiceover" class="vs-phone-badge">🔊 口播</span>
-                    <span class="vs-phone-time">{{ sceneTime(currentScene?.duration) }}</span>
+                    <span class="vs-phone-time"><RollingNumber :text="sceneTime(currentScene?.duration)" :duration="450" /></span>
                   </div>
                   <div
                     v-if="editor.brand.useBrand && editor.brand.logo"
@@ -3398,10 +3405,13 @@ onBeforeUnmount(() => {
                   >
                     {{ editor.brand.watermarkText }}
                   </div>
-                  <div class="vs-phone-title">{{ currentScene?.title || '主标题预览' }}</div>
+                  <div :key="`t-${activeSceneIndex}`" class="vs-phone-title vs-phone-swap">
+                    {{ currentScene?.title || '主标题预览' }}
+                  </div>
                   <div
                     v-if="currentScene?.subtitle"
-                    class="vs-phone-subtitle"
+                    :key="`s-${activeSceneIndex}`"
+                    class="vs-phone-subtitle vs-phone-swap-delayed"
                     :style="phoneSubtitleStyle"
                   >
                     {{ currentScene.subtitle }}
@@ -3456,7 +3466,7 @@ onBeforeUnmount(() => {
               <div v-if="preflight" class="vs-preflight-result">
                 <div class="vs-preflight-head">
                   <div class="vs-score-badge" :class="preflight.publishable ? (preflight.warnings.length ? 'warn' : 'good') : 'bad'">
-                    <strong>{{ preflight.score }}</strong>
+                    <strong><RollingNumber :text="String(preflight.score)" :duration="800" /></strong>
                     <span>{{ preflight.publishable ? (preflight.warnings.length ? '待优化' : '可投放') : '有阻断项' }}</span>
                   </div>
                   <div class="vs-preflight-verdict">
@@ -3467,7 +3477,7 @@ onBeforeUnmount(() => {
                 <div v-if="currentQuality" class="vs-quality-brief" :class="qualityGradeClass(currentQuality.grade)">
                   <div class="vs-quality-brief-head">
                     <div class="vs-quality-score">
-                      <strong>{{ currentQuality.score }}</strong>
+                      <strong><RollingNumber :text="String(currentQuality.score)" :duration="800" /></strong>
                       <span>{{ currentQuality.grade }} 级 · {{ currentQuality.grade_label }}</span>
                     </div>
                     <div class="vs-quality-summary">
@@ -8551,6 +8561,195 @@ onBeforeUnmount(() => {
 
   .vs-tool-footer :deep(.el-button) {
     flex: 1 1 auto;
+  }
+}
+
+/* ================= 页面设计与动画优化 ================= */
+
+/* 三栏面板入场：依次轻微上浮淡入（仅首次挂载） */
+.vs-layout > * {
+  animation: vs-panel-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.vs-layout > *:nth-child(2) {
+  animation-delay: 70ms;
+}
+
+.vs-layout > *:nth-child(3) {
+  animation-delay: 140ms;
+}
+
+@keyframes vs-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 镜头卡片：拖拽/增删时的 FLIP 重排与进出场 */
+.vs-scene-move,
+.vs-scene-enter-active,
+.vs-scene-leave-active {
+  transition:
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease;
+}
+
+.vs-scene-enter-from {
+  opacity: 0;
+  transform: translateY(10px) scale(0.985);
+}
+
+.vs-scene-leave-to {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.vs-scene-leave-active {
+  position: absolute;
+  width: 100%;
+  pointer-events: none;
+}
+
+.vs-scene-list {
+  position: relative;
+}
+
+/* 拖拽悬浮态：把手抓起时卡片微抬 */
+.vs-scene-card {
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.16s ease;
+}
+
+.vs-scene-card:hover {
+  transform: translateY(-1px);
+}
+
+/* 手机预览：切换镜头时标题先入、字幕稍后跟入 */
+.vs-phone-swap {
+  animation: vs-phone-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.vs-phone-swap-delayed {
+  animation: vs-phone-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+}
+
+@keyframes vs-phone-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 预览圆点：当前镜呼吸提示 */
+.vs-dot.active {
+  animation: vs-dot-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes vs-dot-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--brand, #4493f8) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+/* 状态条指示点：可用时缓慢呼吸 */
+.vs-status-dot.ok {
+  animation: vs-status-breathe 2.6s ease-in-out infinite;
+}
+
+@keyframes vs-status-breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success, #2da44e) 40%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px transparent;
+  }
+}
+
+/* 按钮按压反馈（工坊内所有主按钮） */
+.video-studio-view .el-button:not(:disabled):active {
+  transform: scale(0.968);
+  transition: transform 0.08s ease;
+}
+
+/* 模板库加载骨架：微光扫过 */
+.vs-template-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.vs-skeleton-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vs-skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--muted, #8b949e) 12%, transparent) 40%,
+    color-mix(in srgb, var(--muted, #8b949e) 26%, transparent) 50%,
+    color-mix(in srgb, var(--muted, #8b949e) 12%, transparent) 60%
+  );
+  background-size: 200% 100%;
+  animation: vs-skeleton-sweep 1.3s ease-in-out infinite;
+}
+
+.vs-skeleton-line.w-60 { width: 60%; }
+.vs-skeleton-line.w-90 { width: 90%; }
+.vs-skeleton-line.w-40 { width: 40%; }
+
+@keyframes vs-skeleton-sweep {
+  from { background-position: 120% 0; }
+  to { background-position: -80% 0; }
+}
+
+/* 质量分小条：宽度变化平滑过渡 */
+.vs-quality-mini-bars b {
+  transition: width 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 弱动效偏好：关闭装饰性动画，保留状态切换 */
+@media (prefers-reduced-motion: reduce) {
+  .vs-layout > *,
+  .vs-phone-swap,
+  .vs-phone-swap-delayed,
+  .vs-dot.active,
+  .vs-status-dot.ok,
+  .vs-skeleton-line {
+    animation: none;
+  }
+
+  .vs-scene-move,
+  .vs-scene-enter-active,
+  .vs-scene-leave-active {
+    transition: none;
+  }
+
+  .video-studio-view .el-button:not(:disabled):active {
+    transform: none;
   }
 }
 </style>
