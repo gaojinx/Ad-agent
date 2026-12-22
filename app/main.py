@@ -41,10 +41,9 @@ from app.config import (
     video_model_profile,
     vision_model_profile,
 )
-from app.core import auth as auth_store
-from app.core import context as context_store
-from app.core import credits as credit_store
 from app.core import (
+    ab_stats,
+    budget_advice,
     dashboard,
     data_alerts,
     data_import,
@@ -59,6 +58,7 @@ from app.core import (
     llm_budget,
     material_ai,
     material_analysis,
+    material_lifecycle,
     material_performance,
     mcp_hub,
     meta_store,
@@ -82,6 +82,9 @@ from app.core import (
     video_studio,
     web_search,
 )
+from app.core import auth as auth_store
+from app.core import context as context_store
+from app.core import credits as credit_store
 from app.core import live_chat as live_chat_store
 from app.core import memory as memory_store
 from app.core import notices as notice_store
@@ -3386,6 +3389,69 @@ def read_material_winning_patterns(
         return material_performance.winning_patterns(days, top_n=top_n)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"高效素材特征提炼失败：{exc}") from exc
+
+
+@app.get("/materials/lifecycle/overview", dependencies=[Depends(require_api_token)])
+def read_material_lifecycle(days: int = Query(default=7)) -> dict[str, Any]:
+    """素材生命周期总览：起量/稳定/衰退/待换新四阶段 + 换新优先级与换新需求 brief。"""
+    try:
+        return material_lifecycle.lifecycle_overview(days=days)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"素材生命周期查询失败：{exc}") from exc
+
+
+@app.post("/materials/lifecycle/check", dependencies=[Depends(require_api_token)])
+def check_material_lifecycle() -> dict[str, Any]:
+    """手动触发换新提醒检查（新进入衰退/待换新的创意写站内通知）。"""
+    try:
+        return material_lifecycle.check_declining(notify=True, force=True)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"换新提醒检查失败：{exc}") from exc
+
+
+class MaterialReplaceBind(BaseModel):
+    """换新替换关系登记：new 创意接替 old（衰退）创意，开启每日回访对比。"""
+
+    old_creative_id: int = Field(..., ge=1)
+    new_creative_id: int = Field(..., ge=1)
+
+
+@app.post("/materials/lifecycle/replace", dependencies=[Depends(require_api_token)])
+def replace_material_creative(payload: MaterialReplaceBind) -> dict[str, Any]:
+    """标记换新替换关系（新创意接替衰退创意）：满 7 个投放日自动回访对比新旧并写通知。"""
+    try:
+        return material_lifecycle.record_replacement(
+            payload.old_creative_id, payload.new_creative_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"替换关系登记失败：{exc}") from exc
+
+
+@app.get("/materials/performance/ab", dependencies=[Depends(require_api_token)])
+def read_material_ab(
+    creative_a: int = Query(..., ge=1), creative_b: int = Query(..., ge=1)
+) -> dict[str, Any]:
+    """两个创意的 A/B 显著性判定（CTR/CVR z 检验 + 最小样本量提示）。"""
+    try:
+        overview = material_performance.overview(7)
+        items = {item["creative_id"]: item for item in overview.get("items", [])}
+        item_a, item_b = items.get(creative_a), items.get(creative_b)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"A/B 判定查询失败：{exc}") from exc
+    if item_a is None or item_b is None:
+        raise HTTPException(status_code=404, detail="创意不在近 7 天效果数据中（可能无消耗）")
+    return ab_stats.verdict(item_a, item_b)
+
+
+@app.get("/budget/suggestions", dependencies=[Depends(require_api_token)])
+def read_budget_suggestions(days: int = Query(default=7)) -> dict[str, Any]:
+    """计划级预算建议（只读）：降/观察/稳/加四档 + 理由与预期影响，人工在平台执行。"""
+    try:
+        return budget_advice.build_suggestions(days=days)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"预算建议查询失败：{exc}") from exc
 
 
 @app.post("/materials/upload", dependencies=[Depends(require_api_token)])

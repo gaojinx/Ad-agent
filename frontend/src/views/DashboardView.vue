@@ -8,6 +8,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createTarget,
   deleteTarget,
+  getBudgetSuggestions,
   getDashboardSummary,
   getDigestOverview,
   getTargetsOverview,
@@ -28,6 +29,7 @@ import type {
   TargetPayload,
   TargetsOverview,
   TargetTrend,
+  BudgetSuggestion,
 } from '@/api/types'
 import AnomalyList from '@/components/chat/AnomalyList.vue'
 import EChart from '@/components/charts/EChart.vue'
@@ -90,6 +92,31 @@ function errorText(err: unknown): string {
     return err.message
   }
   return typeof err === 'string' && err.trim() ? err.trim() : '看板数据加载失败'
+}
+
+/** 今日预算建议（只读）：降/观察/稳/加四档 */
+const advice = ref<BudgetSuggestion[] | null>(null)
+const adviceNote = ref('')
+const adviceLoading = ref(false)
+
+const ACTION_TONE: Record<string, string> = {
+  reduce: 'bad',
+  watch: 'warn',
+  hold: 'info',
+  scale: 'good',
+}
+
+async function loadAdvice(): Promise<void> {
+  adviceLoading.value = true
+  try {
+    const res = await getBudgetSuggestions(7)
+    advice.value = res.items
+    adviceNote.value = res.note
+  } catch {
+    advice.value = null
+  } finally {
+    adviceLoading.value = false
+  }
 }
 
 async function load(): Promise<void> {
@@ -202,6 +229,7 @@ onMounted(() => {
     viewRestoring = false
   })
   void load()
+  void loadAdvice()
   void loadTargetOptions()
   void loadDigestBadge()
 })
@@ -1206,6 +1234,36 @@ async function sendDigest(): Promise<void> {
           </article>
         </section>
 
+        <section v-if="advice && advice.length" class="chart-card advice-card">
+          <div class="advice-head">
+            <h3>今日预算建议</h3>
+            <span class="muted">近 7 天 · 只读参考，请在投放平台人工执行</span>
+          </div>
+          <div class="advice-grid">
+            <article
+              v-for="item in advice.slice(0, 6)"
+              :key="item.plan_id"
+              class="advice-item"
+              :class="ACTION_TONE[item.action]"
+            >
+              <div class="advice-item-head">
+                <span class="advice-action">{{ item.action_label }}</span>
+                <span class="advice-plan" :title="item.plan_name">{{ item.plan_name }}</span>
+                <span class="muted advice-channel">{{ item.channel_label }}</span>
+              </div>
+              <ul class="advice-reasons">
+                <li v-for="(reason, index) in item.reasons.slice(0, 2)" :key="index">{{ reason }}</li>
+              </ul>
+              <p class="advice-impact">→ {{ item.impact[0] }}</p>
+              <p class="muted advice-metrics">
+                消耗 ¥{{ Math.round(item.metrics.cost) }}
+                <template v-if="item.metrics.roi !== null"> · ROI {{ item.metrics.roi }}</template>
+                <template v-if="item.metrics.cpl !== null"> · CPL ¥{{ item.metrics.cpl }}</template>
+              </p>
+            </article>
+          </div>
+        </section>
+
         <section v-if="summary" class="chart-card target-card">
           <div class="chart-head">
             <h2>目标达成</h2>
@@ -2114,5 +2172,96 @@ async function sendDigest(): Promise<void> {
     flex: 1 1 150px;
     width: auto;
   }
+}
+
+/* ================= 今日预算建议 ================= */
+.advice-card {
+  margin-top: 14px;
+}
+
+.advice-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.advice-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.advice-head .muted {
+  font-size: 12px;
+}
+
+.advice-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.advice-item {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--muted);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.advice-item.good { border-left-color: var(--success); }
+.advice-item.warn { border-left-color: var(--warning); }
+.advice-item.bad { border-left-color: var(--danger); }
+.advice-item.info { border-left-color: var(--brand); }
+
+.advice-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+
+.advice-action {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+
+.advice-item.good .advice-action { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
+.advice-item.warn .advice-action { color: var(--warning); background: color-mix(in srgb, var(--warning) 14%, transparent); }
+.advice-item.bad .advice-action { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.advice-item.info .advice-action { color: var(--brand); background: color-mix(in srgb, var(--brand) 10%, transparent); }
+
+.advice-plan {
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.advice-channel {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.advice-reasons {
+  margin: 0 0 6px;
+  padding-left: 16px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.advice-impact {
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+
+.advice-metrics {
+  margin: 0;
+  font-size: 11px;
 }
 </style>

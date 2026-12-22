@@ -345,6 +345,8 @@ export interface PerformanceOverviewItem {
   quality_score?: number | null
   thumbnail_url: string
   linked: boolean
+  /** 样本充足度提示（后端 ab_stats 口径）：非空表示比率排名不可靠 */
+  sample_note?: string
 }
 
 export interface PerformanceQuadrant {
@@ -364,6 +366,8 @@ export interface PerformanceOverview {
   summary: {
     creatives_with_cost: number
     ranked: number
+    /** 榜单中样本不足的条数：占比高时 TOP/BOTTOM 排名噪音大 */
+    insufficient_sample: number
     linked: number
     linked_with_score: number
   }
@@ -371,6 +375,61 @@ export interface PerformanceOverview {
   top: PerformanceOverviewItem[]
   bottom: PerformanceOverviewItem[]
   quadrants: Record<string, PerformanceQuadrant>
+}
+
+/** 素材生命周期条目（起量期 vs 近 3 天对比） */
+export interface LifecycleItem {
+  creative_id: number
+  title: string
+  creative_title: string
+  stage: 'new' | 'stable' | 'declining' | 'exhausted' | string
+  stage_label: string
+  active_days: number
+  launch: { cost: number; leads: number; revenue: number; roi: number; cpl: number | null }
+  recent: { cost: number; leads: number; revenue: number; roi: number; cpl: number | null }
+  recent_cost: number
+  roi_decay: number | null
+  cpl_rise: number | null
+  days_to_floor: number | null
+  material_id: string
+  material_name: string
+  linked: boolean
+  brief?: string
+}
+
+export interface LifecycleOverview {
+  ok: boolean
+  days: number
+  anchor_date: string
+  roi_floor: number
+  decay_thresholds: { warn: number; critical: number }
+  min_recent_cost: number
+  summary: Record<string, number>
+  items: LifecycleItem[]
+  need_refresh: LifecycleItem[]
+}
+
+/** A/B 显著性判定结果 */
+export interface AbVerdict {
+  ok: boolean
+  significant: boolean
+  conclusion: string
+  significance_level: number
+  a: { title: string; cost: number; roi: number | null; cpl: number | null }
+  b: { title: string; cost: number; roi: number | null; cpl: number | null }
+  tests: Array<{
+    key: string
+    label: string
+    testable: boolean
+    z?: number | null
+    p_value?: number | null
+    significant?: boolean
+    direction?: string
+    better?: string
+    required_per_arm?: number | null
+    additional_cost_hint?: number | null
+    note?: string
+  }>
 }
 
 export interface WinningPatterns {
@@ -386,6 +445,8 @@ export interface WinningPatterns {
     cost: number
     video_type: string
     linked: boolean
+    /** 样本充足度提示（后端 ab_stats 口径） */
+    sample_note?: string
   }>
   patterns: {
     top_count: number
@@ -397,6 +458,8 @@ export interface WinningPatterns {
     material_duration_mean: number | null
     roi_median: number | null
     cpl_median: number | null
+    /** 样本不足的 TOP 条数：占比高时共性提炼是噪音特征 */
+    insufficient_sample_count?: number
   }
 }
 
@@ -647,6 +710,37 @@ export async function getWinningPatterns(days = 7): Promise<WinningPatterns> {
   const { data } = await http.get<WinningPatterns>(
     '/materials/performance/winning-patterns',
     { params: { days } },
+  )
+  return data
+}
+
+/** 素材生命周期总览：起量/稳定/衰退/待换新 + 换新队列（带换新需求 brief） */
+export async function getLifecycleOverview(days = 7): Promise<LifecycleOverview> {
+  const { data } = await http.get<LifecycleOverview>('/materials/lifecycle/overview', {
+    params: { days },
+  })
+  return data
+}
+
+/** 两个创意的 A/B 显著性判定（CTR/CVR z 检验 + 最小样本量提示） */
+export async function getAbVerdict(
+  creativeA: number,
+  creativeB: number,
+): Promise<AbVerdict> {
+  const { data } = await http.get<AbVerdict>('/materials/performance/ab', {
+    params: { creative_a: creativeA, creative_b: creativeB },
+  })
+  return data
+}
+
+/** 登记换新替换关系（新创意接替衰退创意）：满 7 个投放日自动回访对比新旧并写通知 */
+export async function replaceCreative(
+  oldCreativeId: number,
+  newCreativeId: number,
+): Promise<{ ok: boolean; revisit_days: number; note: string }> {
+  const { data } = await http.post<{ ok: boolean; revisit_days: number; note: string }>(
+    '/materials/lifecycle/replace',
+    { old_creative_id: oldCreativeId, new_creative_id: newCreativeId },
   )
   return data
 }

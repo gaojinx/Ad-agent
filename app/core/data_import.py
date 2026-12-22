@@ -135,6 +135,75 @@ def _header_aliases() -> dict[str, str]:
     return merged
 
 
+# 平台导出格式签名：导入预览时自动识别来源平台，给出识别率与导出位置提示
+PLATFORM_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "id": "qianchuan",
+        "label": "巨量千川 · 投放数据报表",
+        "signature": ["投放日期", "计划名称", "消耗", "展示次数", "点击量", "成交金额"],
+        "hint": "千川后台「数据 → 数据报表」按计划维度导出 CSV/Excel",
+    },
+    {
+        "id": "oceanengine",
+        "label": "巨量引擎 · 计划报表",
+        "signature": ["统计日期", "广告组", "展示次数", "点击量", "转化数"],
+        "hint": "巨量引擎「报表 → 计划报表」导出",
+    },
+    {
+        "id": "tencent_ads",
+        "label": "腾讯广告 · 计划数据报表",
+        "signature": ["日期", "花费", "曝光量", "点击量", "表单提交"],
+        "hint": "腾讯广告「报表中心 → 计划」导出",
+    },
+    {
+        "id": "kuaishou_magnet",
+        "label": "快手磁力引擎 · 数据报表",
+        "signature": ["统计日期", "广告组", "消耗", "展示次数"],
+        "hint": "磁力引擎「数据报表」导出",
+    },
+    {
+        "id": "generic",
+        "label": "通用投放报表",
+        "signature": ["日期", "消耗", "展示", "点击"],
+        "hint": "通用格式：包含日期与基础量列即可导入，列名按词典自动转写",
+    },
+]
+
+
+def detect_platform(headers: list[str]) -> dict[str, Any]:
+    """按表头签名识别导出平台；同时给出列名词典命中率，辅助预览界面提示。"""
+    normalized = [_normalize_header(str(name)) for name in headers]
+    aliases = _header_aliases()
+    alias_hits = sum(1 for name in normalized if name in aliases)
+    best: dict[str, Any] | None = None
+    best_score = 0.0
+    for template in PLATFORM_TEMPLATES:
+        signature = [_normalize_header(sig) for sig in template["signature"]]
+        # 只允许「签名词出现在表头里」的单向包含（表头是签名词的超集），
+        # 反向包含会把短表头误判成长签名词；平分时签名列更多的模板更具体、优先
+        hits = sum(
+            1
+            for sig in signature
+            if any(sig == name or sig in name for name in normalized)
+        )
+        score = hits / len(signature) if signature else 0.0
+        if score > best_score or (
+            score == best_score and best is not None and score > 0
+            and len(template["signature"]) > len(best["signature"])
+        ):
+            best, best_score = template, score
+    detected = best if best and best_score >= 0.5 else None
+    return {
+        "template_id": detected["id"] if detected else "",
+        "label": detected["label"] if detected else "未识别（将按通用词典转写列名）",
+        "hint": detected["hint"] if detected else "检查表头是否为平台原始导出；也可手动在下一步修正列映射",
+        "confidence": round(best_score, 2),
+        "alias_hits": alias_hits,
+        "alias_total": len(normalized),
+        "alias_rate": round(alias_hits / len(normalized), 2) if normalized else 0.0,
+    }
+
+
 def _normalize_header(name: str) -> str:
     """表头清洗：去空白、去常见单位后缀（(元)/（条）/% 等）再查词典。"""
     cleaned = re.sub(r"[\s\u3000]+", "", str(name))
@@ -729,6 +798,7 @@ def preview_import_file(
     return {
         "filename": filename or "",
         "kind": kind,
+        "platform_detect": detect_platform(columns),
         "sheets": [{"name": name} for name in sheets],
         "sheet": chosen,
         "header_row": int(header_row),

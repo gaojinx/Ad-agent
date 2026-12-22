@@ -2337,6 +2337,19 @@ async function runAllTests(): Promise<void> {
               </div>
 
               <div class="wizard-summary">
+                <span
+                  v-if="currentImportItem.preview.platform_detect"
+                  class="wizard-platform"
+                  :class="{ detected: currentImportItem.preview.platform_detect.template_id }"
+                  :title="currentImportItem.preview.platform_detect.hint"
+                >
+                  {{ currentImportItem.preview.platform_detect.template_id ? '已识别' : '未识别' }}：
+                  {{ currentImportItem.preview.platform_detect.label }}
+                  · 列名词典命中
+                  {{ currentImportItem.preview.platform_detect.alias_hits }}/{{
+                    currentImportItem.preview.platform_detect.alias_total
+                  }}
+                </span>
                 <span>数据行 <strong>{{ currentImportItem.preview.data_rows }}</strong> 行</span>
                 <span v-if="currentImportItem.preview.total_rows" class="wizard-total">
                   检测到 {{ currentImportItem.preview.total_rows }} 行合计/汇总行
@@ -2828,3 +2841,19 @@ async function runAllTests(): Promise<void> {
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.wizard-platform {
+  font-size: 12px;
+  border-radius: 999px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  cursor: help;
+}
+
+.wizard-platform.detected {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+}
+</style>

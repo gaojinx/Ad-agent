@@ -2635,7 +2635,7 @@ async function loadWorkspace(): Promise<void> {
       activeTool.value = 'ai'
       aiMode.value = 'auto'
       aiAutoPrompt.value = queryBrief
-      ElMessage.info('已带入高效素材特征，点击「生成」即可出片')
+      ElMessage.info('已带入生成需求（来自素材分析），确认后点击「生成」即可出片')
     }
     await Promise.all([refreshAssets(true), refreshBrands(true)])
   } catch (error) {

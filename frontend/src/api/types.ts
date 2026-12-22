@@ -922,6 +922,36 @@ export interface McpTestResult {
 
 /* ---------- 数据看板 ---------- */
 
+/* ---------- 预算建议 ---------- */
+export interface BudgetSuggestion {
+  plan_id: number
+  plan_name: string
+  channel: string
+  channel_label: string
+  budget: number
+  action: 'reduce' | 'watch' | 'hold' | 'scale' | string
+  action_label: string
+  reasons: string[]
+  impact: string[]
+  metrics: { cost: number; leads: number; roi: number | null; cpl: number | null }
+  previous_cost: number
+  date_start: string
+  date_end: string
+}
+
+export interface BudgetSuggestions {
+  ok: boolean
+  days: number
+  date_start: string
+  date_end: string
+  roi_floor: number
+  cpl_threshold: number
+  summary: Record<string, number>
+  items: BudgetSuggestion[]
+  note: string
+}
+
+
 export type GoodWhen = 'up' | 'down'
 
 export interface KpiItem {
@@ -1141,9 +1171,22 @@ export interface ImportPreviewOverlap {
 }
 
 /** 导入前预览结果：多 Sheet、表头行建议、列映射建议、合计行检测与样例 */
+/** 平台导出格式自动识别结果（导入预览时返回） */
+export interface PlatformDetect {
+  template_id: string
+  label: string
+  hint: string
+  confidence: number
+  alias_hits: number
+  alias_total: number
+  alias_rate: number
+}
+
 export interface ImportFilePreview {
   filename: string
   kind: string
+  /** 平台导出格式识别（巨量千川/巨量引擎/腾讯/快手/通用） */
+  platform_detect?: PlatformDetect
   sheets: { name: string }[]
   sheet: string
   header_row: number

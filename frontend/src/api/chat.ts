@@ -1,4 +1,6 @@
 import type {
+  BudgetSuggestions,
+  BudgetSuggestion,
   AdminOpsOverview,
   AnswerQualityReport,
   AttachmentDetail,
@@ -1119,6 +1121,22 @@ function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
 
+/** 计划级预算建议（只读）：降/观察/稳/加四档 + 理由，人工在投放平台执行 */
+export async function getBudgetSuggestions(days = 7): Promise<BudgetSuggestions> {
+  const { data } = await http.get<RawObject>('/budget/suggestions', { params: { days } })
+  return {
+    ok: data.ok !== false,
+    days: Number(data.days ?? days),
+    date_start: String(data.date_start ?? ''),
+    date_end: String(data.date_end ?? ''),
+    roi_floor: Number(data.roi_floor ?? 1.2),
+    cpl_threshold: Number(data.cpl_threshold ?? 120),
+    summary: (data.summary as Record<string, number>) ?? {},
+    items: asArray<BudgetSuggestion>(data.items),
+    note: String(data.note ?? ''),
+  }
+}
+
 export async function getDashboardSummary(
   days: number,
   startDate?: string,
@@ -2022,6 +2040,21 @@ export async function previewImportFile(
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 60_000,
   })
+  const rawDetect =
+    data.platform_detect && typeof data.platform_detect === 'object'
+      ? (data.platform_detect as RawObject)
+      : null
+  const platform_detect = rawDetect
+    ? {
+        template_id: String(rawDetect.template_id ?? ''),
+        label: String(rawDetect.label ?? ''),
+        hint: String(rawDetect.hint ?? ''),
+        confidence: Number(rawDetect.confidence ?? 0),
+        alias_hits: Number(rawDetect.alias_hits ?? 0),
+        alias_total: Number(rawDetect.alias_total ?? 0),
+        alias_rate: Number(rawDetect.alias_rate ?? 0),
+      }
+    : undefined
   const sheets = Array.isArray(data.sheets) ? (data.sheets as RawObject[]) : []
   const mapping = Array.isArray(data.mapping) ? (data.mapping as RawObject[]) : []
   const toMatrix = (value: unknown): (string | number | boolean | null)[][] =>
@@ -2070,6 +2103,7 @@ export async function previewImportFile(
   return {
     filename: String(data.filename ?? file.name),
     kind: String(data.kind ?? ''),
+    platform_detect,
     sheets: sheets.map((item) => ({ name: String(item.name ?? '') })),
     sheet: String(data.sheet ?? ''),
     header_row: Number(data.header_row ?? 0),

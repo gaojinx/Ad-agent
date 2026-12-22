@@ -30,9 +30,14 @@ import {
   deleteMaterial,
   fetchMaterialBlob,
   getMaterial,
+  getAbVerdict,
+  getLifecycleOverview,
   getMaterialPerformance,
   getPerformanceOverview,
   getWinningPatterns,
+  replaceCreative,
+  type AbVerdict,
+  type LifecycleOverview,
   listMaterials,
   renderMaterialStoryboard,
   runQualityReview,
@@ -126,6 +131,79 @@ const overview = ref<PerformanceOverview | null>(null)
 const overviewLoading = ref(false)
 const overviewError = ref('')
 const patterns = ref<WinningPatterns | null>(null)
+const lifecycle = ref<LifecycleOverview | null>(null)
+
+const STAGE_TONE: Record<string, string> = {
+  new: 'info',
+  stable: 'good',
+  declining: 'warn',
+  exhausted: 'bad',
+}
+
+/** 衰退换新：带起量期特征跳工坊 AI 一键成片 */
+function generateRefresh(brief?: string): void {
+  if (!brief) return
+  void router.push({ path: '/video-studio', query: { aiBrief: brief.slice(0, 400) } })
+}
+
+/** 登记换新替换关系：新创意投放满 7 个投放日后自动回访对比新旧并写通知 */
+async function markReplaced(entry: { creative_id: number; title: string; creative_title: string }): Promise<void> {
+  const label = entry.creative_title || entry.title || `创意 ${entry.creative_id}`
+  try {
+    const { value } = await ElMessageBox.prompt(
+      `输入接替「${label}」的新创意 ID（新素材绑定投放后的 creative_id）：`,
+      '登记换新替换',
+      {
+        confirmButtonText: '登记',
+        cancelButtonText: '取消',
+        inputPattern: /^\d+$/,
+        inputErrorMessage: '创意 ID 需为数字',
+      },
+    )
+    const newId = Number(value)
+    if (!newId) return
+    await replaceCreative(entry.creative_id, newId)
+    ElMessage.success('已登记换新替换：新创意投满 7 个投放日后自动对比新旧并写通知')
+  } catch (error) {
+    if (error === 'cancel' || error === 'close') return
+    ElMessage.error(error instanceof Error ? error.message : '登记失败')
+  }
+}
+
+/** 样本充足度角标：优先用后端 ab_stats 口径（sample_note），旧数据回退本地估算 */
+function sampleHint(item: { cost?: number | null; conversion?: number; leads?: number; sample_note?: string }): string {
+  if (item.sample_note) return item.sample_note
+  const cost = Number(item.cost ?? 0)
+  if (cost < 300) return `样本不足（¥${Math.round(cost)}）`
+  if ((item.conversion ?? 0) < 10 && (item.leads ?? 0) < 10) return '样本不足（转化偏少）'
+  return ''
+}
+
+/* 对比弹窗的 A/B 显著性判定（恰好 2 条且都关联创意时可用） */
+const abResult = ref<AbVerdict | null>(null)
+const abLoading = ref(false)
+
+const abPair = computed(() => {
+  const linked = compareItems.value.filter((item) => item.creative_id)
+  return linked.length === 2 ? linked : null
+})
+
+async function runAbVerdict(): Promise<void> {
+  const pair = abPair.value
+  if (!pair || abLoading.value) return
+  abLoading.value = true
+  abResult.value = null
+  try {
+    abResult.value = await getAbVerdict(
+      pair[0].creative_id as number,
+      pair[1].creative_id as number,
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'A/B 判定失败')
+  } finally {
+    abLoading.value = false
+  }
+}
 
 /** 待处理：未分析 / 评级弱 / 上传被阻断的素材，总览页直接给行动入口 */
 const pendingItems = computed(() =>
@@ -201,12 +279,14 @@ async function loadOverview(): Promise<void> {
   overviewLoading.value = true
   overviewError.value = ''
   try {
-    const [overviewRes, patternsRes] = await Promise.all([
+    const [overviewRes, patternsRes, lifecycleRes] = await Promise.all([
       getPerformanceOverview(overviewDays.value),
       getWinningPatterns(overviewDays.value).catch(() => null),
+      getLifecycleOverview(overviewDays.value).catch(() => null),
     ])
     overview.value = overviewRes
     patterns.value = patternsRes
+    lifecycle.value = lifecycleRes
   } catch (error) {
     overviewError.value = error instanceof Error ? error.message : '效果总览加载失败'
   } finally {
@@ -390,6 +470,10 @@ const sortedItems = computed(() => {
 const compareIds = ref<string[]>([])
 const compareVisible = ref(false)
 
+watch(compareVisible, (visible) => {
+  if (!visible) abResult.value = null
+})
+
 function toggleCompare(id: string): void {
   if (compareIds.value.includes(id)) {
     compareIds.value = compareIds.value.filter((entry) => entry !== id)
@@ -407,6 +491,77 @@ const compareItems = computed(() =>
     .map((id) => items.value.find((item) => item.id === id))
     .filter((item): item is MaterialItem => !!item),
 )
+
+/* ---------------- 批量管理 ---------------- */
+const batchMode = ref(false)
+const batchSelectedIds = ref<string[]>([])
+const batchRunning = ref(false)
+const batchActionText = ref('')
+
+const batchSelectedMaterials = computed(() =>
+  sortedItems.value.filter((item) => batchSelectedIds.value.includes(item.id)),
+)
+const batchSelectedUnanalyzed = computed(() =>
+  batchSelectedMaterials.value.filter((item) => !item.analyzed),
+)
+const batchSelectedVideos = computed(() =>
+  batchSelectedMaterials.value.filter((item) => item.kind === 'video'),
+)
+const batchSelectedDeletable = computed(() =>
+  batchSelectedMaterials.value.filter((item) => !item.readonly),
+)
+const batchSelectedReadonlyCount = computed(
+  () => batchSelectedMaterials.value.length - batchSelectedDeletable.value.length,
+)
+const batchAllSelected = computed(
+  () =>
+    sortedItems.value.length > 0 &&
+    sortedItems.value.every((item) => batchSelectedIds.value.includes(item.id)),
+)
+const batchSomeSelected = computed(
+  () => batchSelectedMaterials.value.length > 0 && !batchAllSelected.value,
+)
+const batchBusy = computed(
+  () => batchRunning.value || batchAnalyzing.value || analyzing.value || uploading.value,
+)
+
+watch([keyword, sourceFilter, kindFilter, gradeFilter, linkedFilter], () => {
+  if (batchMode.value) batchSelectedIds.value = []
+})
+
+function isBatchSelected(id: string): boolean {
+  return batchSelectedIds.value.includes(id)
+}
+
+function toggleBatchSelect(id: string): void {
+  if (batchSelectedIds.value.includes(id)) {
+    batchSelectedIds.value = batchSelectedIds.value.filter((entry) => entry !== id)
+  } else {
+    batchSelectedIds.value = [...batchSelectedIds.value, id]
+  }
+}
+
+function toggleBatchSelectAll(checked: string | number | boolean): void {
+  batchSelectedIds.value = checked ? sortedItems.value.map((item) => item.id) : []
+}
+
+function clearBatchSelection(): void {
+  batchSelectedIds.value = []
+}
+
+function toggleBatchMode(): void {
+  batchMode.value = !batchMode.value
+  batchSelectedIds.value = []
+  batchActionText.value = ''
+}
+
+function onMaterialCardClick(item: MaterialItem): void {
+  if (batchMode.value) {
+    toggleBatchSelect(item.id)
+    return
+  }
+  void openDetail(item)
+}
 
 const unanalyzedCount = computed(() => items.value.filter((item) => !item.analyzed).length)
 
@@ -1056,6 +1211,151 @@ function removeFromDrawer(): void {
   if (material) void removeMaterial(material)
 }
 
+async function batchAnalyzeSelected(): Promise<void> {
+  const targets = batchSelectedUnanalyzed.value
+  if (!targets.length || batchBusy.value) return
+  batchRunning.value = true
+  let done = 0
+  let failed = 0
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      const item = targets[index]
+      batchActionText.value = `正在批量分析 ${index + 1}/${targets.length}：${item.name}`
+      try {
+        await analyzeMaterial(item.id, false)
+        done += 1
+      } catch (error) {
+        failed += 1
+        ElMessage.error(
+          `「${item.name}」分析失败：${error instanceof Error ? error.message : '未知错误'}`,
+        )
+      }
+    }
+    if (done) {
+      ElMessage.success(
+        `批量分析完成：成功 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`,
+      )
+    } else if (failed) {
+      ElMessage.warning(`批量分析未成功，失败 ${failed} 个，请查看错误提示`)
+    }
+  } finally {
+    batchRunning.value = false
+    batchActionText.value = ''
+  }
+  await loadList(true)
+}
+
+async function batchQualitySelected(): Promise<void> {
+  const targets = batchSelectedVideos.value
+  if (!targets.length || batchBusy.value) return
+  try {
+    await ElMessageBox.confirm(
+      `将对选中的 ${targets.length} 个视频素材依次做 AI 内容质量评估（钩子/卖点/文案/视觉/节奏/CTA），会消耗视觉模型额度，耗时随素材数量增加，是否继续？`,
+      '批量 AI 内容质量评估',
+      {
+        type: 'warning',
+        confirmButtonText: `开始评估（${targets.length}）`,
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  batchRunning.value = true
+  let done = 0
+  let failed = 0
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      const item = targets[index]
+      batchActionText.value = `正在批量 AI 评估 ${index + 1}/${targets.length}：${item.name}`
+      try {
+        await runQualityReview(item.id)
+        done += 1
+      } catch (error) {
+        failed += 1
+        ElMessage.error(
+          `「${item.name}」AI 评估失败：${error instanceof Error ? error.message : '未知错误'}`,
+        )
+      }
+    }
+    if (done) {
+      ElMessage.success(
+        `批量 AI 评估完成：成功 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`,
+      )
+    } else if (failed) {
+      ElMessage.warning(`批量 AI 评估未成功，失败 ${failed} 个，请查看错误提示`)
+    }
+  } finally {
+    batchRunning.value = false
+    batchActionText.value = ''
+  }
+  await loadList(true)
+}
+
+async function batchDeleteSelected(): Promise<void> {
+  const targets = batchSelectedDeletable.value
+  if (!targets.length || batchBusy.value) return
+  const readonlyCount = batchSelectedReadonlyCount.value
+  const previewNames =
+    targets
+      .slice(0, 5)
+      .map((item) => `「${item.name}」`)
+      .join('、') + (targets.length > 5 ? ' 等' : '')
+  try {
+    await ElMessageBox.confirm(
+      `删除选中的 ${targets.length} 个上传素材（${previewNames}）？将清理原文件、抽帧与分析缓存，不可恢复；若素材画面已被保存分镜引用，对应背景帧会保留。${
+        readonlyCount ? `已选中的 ${readonlyCount} 个渲染成片为只读，将自动跳过。` : ''
+      }`,
+      '批量删除素材',
+      {
+        type: 'warning',
+        confirmButtonText: `删除 ${targets.length} 个`,
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  batchRunning.value = true
+  let done = 0
+  let failed = 0
+  let keptTotal = 0
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      const item = targets[index]
+      batchActionText.value = `正在批量删除 ${index + 1}/${targets.length}：${item.name}`
+      try {
+        const res = await deleteMaterial(item.id)
+        done += 1
+        keptTotal += res.assets_kept?.length || 0
+        if (activeId.value === item.id) {
+          drawerVisible.value = false
+          resetDetailState()
+        }
+      } catch (error) {
+        failed += 1
+        ElMessage.error(
+          `「${item.name}」删除失败：${error instanceof Error ? error.message : '未知错误'}`,
+        )
+      }
+    }
+    if (done) {
+      ElMessage.success(
+        `批量删除完成：成功 ${done} 个${failed ? `，失败 ${failed} 个` : ''}${
+          keptTotal ? `；已保留 ${keptTotal} 个分镜引用的背景帧` : ''
+        }`,
+      )
+    } else if (failed) {
+      ElMessage.warning(`批量删除未成功，失败 ${failed} 个，请查看错误提示`)
+    }
+  } finally {
+    batchRunning.value = false
+    batchActionText.value = ''
+  }
+  batchSelectedIds.value = []
+  await loadList(true)
+}
+
 function parseDraft(): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(draftText.value) as unknown
@@ -1396,7 +1696,7 @@ onBeforeUnmount(() => {
             v-if="unanalyzedCount > 0"
             :icon="DataAnalysis"
             :loading="batchAnalyzing"
-            :disabled="analyzing || uploading"
+            :disabled="analyzing || uploading || batchRunning"
             @click="analyzeAllPending"
           >
             分析未分析（{{ unanalyzedCount }}）
@@ -1418,9 +1718,17 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div v-if="uploading || batchAnalyzing" class="material-upload-banner" role="status">
+      <div v-if="uploading || batchAnalyzing || batchRunning" class="material-upload-banner" role="status">
         <el-icon class="is-loading"><Refresh /></el-icon>
-        <span>{{ uploading ? (uploadingText || '正在上传并分析素材…') : batchProgress }}</span>
+        <span>
+          {{
+            uploading
+              ? (uploadingText || '正在上传并分析素材…')
+              : batchAnalyzing
+                ? batchProgress
+                : batchActionText || '正在批量处理素材…'
+          }}
+        </span>
       </div>
 
       <div v-if="loading && !loaded" class="list-panel">
@@ -1531,6 +1839,61 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <div v-if="lifecycle" class="overview-card">
+              <h3 class="overview-title">
+                素材健康度
+                <span class="md-section-hint">
+                  起量期 vs 近 3 天 · 衰减 ≥{{ Math.round(lifecycle.decay_thresholds.warn * 100) }}% 进入衰退
+                </span>
+              </h3>
+              <div class="lifecycle-stages">
+                <span
+                  v-for="(label, stage) in { new: '新品期', stable: '稳定期', declining: '衰退期', exhausted: '待换新' }"
+                  :key="stage"
+                  class="lifecycle-stage"
+                  :class="STAGE_TONE[stage]"
+                >
+                  {{ label }} <b>{{ lifecycle.summary[stage] || 0 }}</b>
+                </span>
+              </div>
+              <div v-if="lifecycle.need_refresh.length" class="lifecycle-list">
+                <div
+                  v-for="entry in lifecycle.need_refresh.slice(0, 6)"
+                  :key="entry.creative_id"
+                  class="lifecycle-row"
+                  :class="{ clickable: entry.linked }"
+                  @click="entry.linked && entry.material_id && openOverviewMaterial(entry.material_id)"
+                >
+                  <span class="rank-name" :title="entry.creative_title || entry.title">
+                    {{ entry.creative_title || entry.title }}
+                  </span>
+                  <span class="rank-metrics">
+                    ROI {{ entry.launch.roi }} → <b :class="STAGE_TONE[entry.stage]">{{ entry.recent.roi }}</b>
+                    <template v-if="entry.roi_decay !== null"> · 衰减 {{ Math.round(entry.roi_decay * 100) }}%</template>
+                    <template v-if="entry.days_to_floor"> · 约 {{ entry.days_to_floor }} 天触线</template>
+                  </span>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    @click.stop="generateRefresh(entry.brief)"
+                  >
+                    照特征换新
+                  </el-button>
+                  <el-button
+                    size="small"
+                    type="warning"
+                    plain
+                    @click.stop="markReplaced(entry)"
+                    title="新创意投放后在这里登记替换关系，系统会在满 7 个投放日时自动对比新旧表现并写通知"
+                  >
+                    登记换新替换
+                  </el-button>
+                </div>
+              </div>
+              <p v-else class="md-muted">没有处于衰退期的素材。</p>
+            </div>
+
             <div class="overview-grid two">
               <div class="overview-card">
                 <h3 class="overview-title">
@@ -1550,6 +1913,11 @@ onBeforeUnmount(() => {
                   <span class="rank-metrics">
                     ROI <b>{{ entry.roi ?? '—' }}</b> · CPL ¥{{ entry.cpl ?? '—' }} · 消耗 ¥{{ Math.round(entry.cost) }}
                   </span>
+                  <span
+                    v-if="sampleHint(entry)"
+                    class="rank-score pending sample"
+                    :title="`当前数据量下排名不可靠：${sampleHint(entry)}`"
+                  >⚠</span>
                   <span
                     v-if="entry.quality_score ?? entry.score"
                     class="rank-score"
@@ -1579,6 +1947,11 @@ onBeforeUnmount(() => {
                   <span class="rank-metrics">
                     ROI <b>{{ entry.roi ?? '—' }}</b> · CPL ¥{{ entry.cpl ?? '—' }} · 消耗 ¥{{ Math.round(entry.cost) }}
                   </span>
+                  <span
+                    v-if="sampleHint(entry)"
+                    class="rank-score pending sample"
+                    :title="`当前数据量下排名不可靠：${sampleHint(entry)}`"
+                  >⚠</span>
                   <span
                     v-if="entry.quality_score ?? entry.score"
                     class="rank-score"
@@ -1640,50 +2013,123 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="list-toolbar">
-            <el-input v-model="keyword" clearable placeholder="搜索素材文件名" class="list-search">
-              <template #prefix><el-icon><Search /></el-icon></template>
-            </el-input>
-            <el-select v-model="sourceFilter" class="list-filter">
-              <el-option label="全部来源" value="all" />
-              <el-option label="渲染成片" value="render" />
-              <el-option label="上传素材" value="upload" />
-            </el-select>
-            <el-select v-model="kindFilter" class="list-filter">
-              <el-option label="全部类型" value="all" />
-              <el-option label="视频" value="video" />
-              <el-option label="图片" value="image" />
-            </el-select>
-            <el-select v-model="gradeFilter" class="list-filter">
-              <el-option label="全部评级" value="all" />
-              <el-option label="优秀/良好" value="good" />
-              <el-option label="一般" value="fair" />
-              <el-option label="偏弱" value="weak" />
-              <el-option label="未分析" value="unanalyzed" />
-            </el-select>
-            <el-select v-model="linkedFilter" class="list-filter">
-              <el-option label="关联状态" value="all" />
-              <el-option label="已关联创意" value="linked" />
-              <el-option label="未关联" value="unlinked" />
-            </el-select>
-            <el-select v-model="sortBy" class="list-filter">
-              <el-option label="按时间" value="time" />
-              <el-option label="按体检分" value="score" />
-              <el-option label="按 ROI" value="roi" />
-              <el-option label="按消耗" value="cost" />
-            </el-select>
-            <el-button
-              size="small"
-              class="toolbar-end"
-              :disabled="compareIds.length < 2"
-              @click="compareVisible = true"
-            >
-              对比（{{ compareIds.length }}）
-            </el-button>
-            <span class="toolbar-end material-hint">
-              视频 ≤ {{ Math.round(limits.max_video_bytes / 1024 / 1024) }}MB / {{ limits.max_video_duration_sec }}s ·
-              图片 ≤ {{ Math.round(limits.max_image_bytes / 1024 / 1024) }}MB
-            </span>
+          <div class="list-toolbar material-toolbar">
+            <div class="material-toolbar-main">
+              <el-input
+                v-model="keyword"
+                clearable
+                placeholder="搜索素材文件名"
+                class="list-search material-search"
+              >
+                <template #prefix><el-icon><Search /></el-icon></template>
+              </el-input>
+              <div class="material-filters">
+                <el-select v-model="sourceFilter" class="list-filter">
+                  <el-option label="全部来源" value="all" />
+                  <el-option label="渲染成片" value="render" />
+                  <el-option label="上传素材" value="upload" />
+                </el-select>
+                <el-select v-model="kindFilter" class="list-filter">
+                  <el-option label="全部类型" value="all" />
+                  <el-option label="视频" value="video" />
+                  <el-option label="图片" value="image" />
+                </el-select>
+                <el-select v-model="gradeFilter" class="list-filter">
+                  <el-option label="全部评级" value="all" />
+                  <el-option label="优秀/良好" value="good" />
+                  <el-option label="一般" value="fair" />
+                  <el-option label="偏弱" value="weak" />
+                  <el-option label="未分析" value="unanalyzed" />
+                </el-select>
+                <el-select v-model="linkedFilter" class="list-filter">
+                  <el-option label="关联状态" value="all" />
+                  <el-option label="已关联创意" value="linked" />
+                  <el-option label="未关联" value="unlinked" />
+                </el-select>
+                <el-select v-model="sortBy" class="list-filter">
+                  <el-option label="按时间" value="time" />
+                  <el-option label="按体检分" value="score" />
+                  <el-option label="按 ROI" value="roi" />
+                  <el-option label="按消耗" value="cost" />
+                </el-select>
+              </div>
+            </div>
+            <div class="material-toolbar-tail">
+              <el-button
+                size="small"
+                class="toolbar-end"
+                :plain="batchMode"
+                :type="batchMode ? 'primary' : undefined"
+                @click="toggleBatchMode"
+              >
+                {{ batchMode ? '退出批量' : '批量管理' }}
+              </el-button>
+              <el-button
+                size="small"
+                class="toolbar-end"
+                :disabled="compareIds.length < 2"
+                @click="compareVisible = true"
+              >
+                对比（{{ compareIds.length }}）
+              </el-button>
+              <span class="toolbar-end material-hint">
+                视频 ≤ {{ Math.round(limits.max_video_bytes / 1024 / 1024) }}MB / {{ limits.max_video_duration_sec }}s ·
+                图片 ≤ {{ Math.round(limits.max_image_bytes / 1024 / 1024) }}MB
+              </span>
+            </div>
+          </div>
+
+          <div v-if="batchMode" class="batch-bar">
+            <div class="batch-bar-info">
+              <el-checkbox
+                :model-value="batchAllSelected"
+                :indeterminate="batchSomeSelected"
+                :disabled="!sortedItems.length || batchBusy"
+                @change="toggleBatchSelectAll"
+              >
+                全选当前（{{ sortedItems.length }}）
+              </el-checkbox>
+              <span class="batch-count">
+                已选 <strong>{{ batchSelectedMaterials.length }}</strong> 项
+                <template v-if="batchSelectedReadonlyCount">
+                  · {{ batchSelectedReadonlyCount }} 个成片只读（删除时跳过）
+                </template>
+              </span>
+            </div>
+            <div class="batch-bar-actions">
+              <el-button
+                size="small"
+                :disabled="!batchSelectedMaterials.length || batchBusy"
+                @click="clearBatchSelection"
+              >
+                取消选择
+              </el-button>
+              <el-button
+                size="small"
+                :disabled="!batchSelectedUnanalyzed.length || batchBusy"
+                @click="batchAnalyzeSelected"
+              >
+                批量分析{{ batchSelectedUnanalyzed.length ? `（${batchSelectedUnanalyzed.length}）` : '' }}
+              </el-button>
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :disabled="!batchSelectedVideos.length || batchBusy"
+                @click="batchQualitySelected"
+              >
+                批量 AI 评估{{ batchSelectedVideos.length ? `（${batchSelectedVideos.length}）` : '' }}
+              </el-button>
+              <el-button
+                size="small"
+                type="danger"
+                plain
+                :disabled="!batchSelectedDeletable.length || batchBusy"
+                @click="batchDeleteSelected"
+              >
+                批量删除{{ batchSelectedDeletable.length ? `（${batchSelectedDeletable.length}）` : '' }}
+              </el-button>
+            </div>
           </div>
 
           <div v-if="!sortedItems.length" class="list-panel">
@@ -1703,10 +2149,24 @@ onBeforeUnmount(() => {
               v-for="item in sortedItems"
               :key="item.id"
               class="material-card"
-              :class="{ active: drawerVisible && activeId === item.id }"
-              @click="openDetail(item)"
+              :class="{
+                active: drawerVisible && activeId === item.id,
+                selected: batchMode && isBatchSelected(item.id),
+                'batch-mode': batchMode,
+              }"
+              @click="onMaterialCardClick(item)"
             >
             <div class="material-thumb" :class="item.kind">
+              <button
+                v-if="batchMode"
+                type="button"
+                class="material-select-mark"
+                :class="{ checked: isBatchSelected(item.id) }"
+                :aria-label="isBatchSelected(item.id) ? '取消选择素材' : '选择素材'"
+                @click.stop="toggleBatchSelect(item.id)"
+              >
+                <el-icon v-if="isBatchSelected(item.id)"><CircleCheck /></el-icon>
+              </button>
               <img
                 v-if="item.thumbnail_url && mediaUrls[item.thumbnail_url]"
                 :src="mediaUrls[item.thumbnail_url]"
@@ -1764,7 +2224,7 @@ onBeforeUnmount(() => {
               </p>
               <div class="material-foot">
                 <span class="material-time">{{ formatTime(item.created_at) }}</span>
-                <div class="material-card-actions" @click.stop>
+                <div class="material-card-actions" v-if="!batchMode" @click.stop>
                   <label class="row-action compare-toggle" :class="{ checked: compareIds.includes(item.id) }">
                     <input
                       type="checkbox"
@@ -1803,7 +2263,41 @@ onBeforeUnmount(() => {
     <!-- 素材对比：最多 3 条并排看体检维度与关联效果 -->
     <el-dialog v-model="compareVisible" title="素材对比" width="860px" append-to-body>
       <div v-if="compareItems.length < 2" class="md-muted">请先在素材库勾选至少 2 条素材。</div>
-      <div v-else class="compare-table">
+      <div v-if="abPair" class="ab-bar">
+        <el-button size="small" type="primary" plain :loading="abLoading" @click="runAbVerdict">
+          A/B 显著性判定（{{ abPair[0].creative_title || abPair[0].name }} vs {{ abPair[1].creative_title || abPair[1].name }}）
+        </el-button>
+      </div>
+      <div v-if="abResult" class="ab-result" :class="{ significant: abResult.significant }">
+        <button
+          type="button"
+          class="ab-close"
+          aria-label="关闭 A/B 判定结果"
+          @click="abResult = null"
+        >×</button>
+        <p class="ab-conclusion">{{ abResult.conclusion }}</p>
+        <div class="ab-tests">
+          <div v-for="test in abResult.tests" :key="test.key" class="ab-test">
+            <span class="ab-test-label">{{ test.label }}</span>
+            <span v-if="test.testable">
+              p = {{ test.p_value }}
+              <el-tag
+                size="small"
+                :type="test.significant ? 'danger' : 'info'"
+                effect="light"
+              >
+                {{ test.significant ? `显著·${test.better} 更优` : '无显著差异' }}
+              </el-tag>
+              <span v-if="test.additional_cost_hint && test.additional_cost_hint > 0" class="muted">
+                约再跑 ¥{{ test.additional_cost_hint }} 可判定
+              </span>
+            </span>
+            <span v-else class="muted">{{ test.note }}</span>
+          </div>
+        </div>
+        <p class="muted ab-note">显著性水平 α=0.05（双侧 z 检验）；判定只看 CTR/CVR 比例指标，ROI 受客单价影响仅作参考</p>
+      </div>
+      <div v-if="compareItems.length >= 2" class="compare-table">
         <div class="compare-col compare-head">
           <div class="compare-cell compare-corner">维度</div>
           <div class="compare-cell">体检分</div>
@@ -2766,10 +3260,109 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
+.material-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
+}
+
+.material-toolbar-main {
+  flex: 1 1 620px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.material-toolbar .material-search {
+  width: 100%;
+  max-width: none;
+}
+
+.material-filters {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.material-filters .list-filter {
+  width: 100%;
+  min-width: 0;
+}
+
+.material-toolbar-tail {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 32px;
+  padding-top: 1px;
+}
+
+.material-toolbar .toolbar-end {
+  margin-left: 0;
+}
+
+.material-toolbar-tail :deep(.el-button + .el-button),
+.batch-bar-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--brand) 30%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--brand) 6%, var(--panel));
+}
+
+.batch-bar-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.batch-count {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.batch-count strong {
+  color: var(--brand);
+  font-size: 13px;
+}
+
+.batch-bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .material-hint {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
+  white-space: nowrap;
 }
 
 .material-grid {
@@ -2802,6 +3395,57 @@ onBeforeUnmount(() => {
 .material-card.active {
   border-color: var(--brand);
   box-shadow: 0 0 0 1px var(--brand);
+}
+
+.material-card.batch-mode {
+  user-select: none;
+}
+
+.material-card.selected {
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 5%, var(--panel));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 55%, transparent);
+}
+
+.material-card.selected:hover {
+  box-shadow: 0 0 0 2px var(--brand), var(--lift-shadow);
+}
+
+.material-select-mark {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1.5px solid rgba(255, 255, 255, 0.9);
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.42);
+  color: #fff;
+  font-size: 16px;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    transform 0.16s ease;
+}
+
+.material-select-mark:hover {
+  transform: scale(1.06);
+}
+
+.material-select-mark.checked {
+  background: var(--brand);
+  border-color: var(--brand);
+}
+
+.material-card.batch-mode .material-chip.duration {
+  right: 42px;
 }
 
 .material-thumb {
@@ -2980,8 +3624,44 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .material-toolbar {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .material-toolbar-main {
+    flex-basis: 100%;
+    order: 2;
+  }
+
+  .material-toolbar-tail {
+    order: 1;
+    width: 100%;
+    justify-content: space-between;
+    padding-top: 0;
+  }
+
+  .material-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .material-hint {
-    flex: 1 0 100%;
+    flex: 1 1 100%;
+    margin-left: 0;
+    white-space: normal;
+  }
+
+  .batch-bar {
+    align-items: flex-start;
+    padding: 10px 12px;
+  }
+
+  .batch-bar-actions {
+    width: 100%;
+  }
+
+  .batch-bar-actions :deep(.el-button) {
+    flex: 1 1 calc(50% - 4px);
     margin-left: 0;
   }
 
@@ -4325,6 +5005,129 @@ onBeforeUnmount(() => {
 .overview-note {
   font-size: 12px;
   margin-top: 4px;
+}
+
+/* ================= 素材健康度 ================= */
+.lifecycle-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.lifecycle-stage {
+  font-size: 12px;
+  border-radius: 999px;
+  padding: 3px 12px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.lifecycle-stage b {
+  font-size: 13px;
+  margin-left: 2px;
+}
+
+.lifecycle-stage.good { color: var(--success); border-color: color-mix(in srgb, var(--success) 40%, transparent); }
+.lifecycle-stage.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, transparent); }
+.lifecycle-stage.bad { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+.lifecycle-stage.info { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 40%, transparent); }
+
+.lifecycle-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.lifecycle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 4px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+}
+
+.lifecycle-row:last-child { border-bottom: none; }
+.lifecycle-row.clickable { cursor: pointer; }
+.lifecycle-row.clickable:hover { background: color-mix(in srgb, var(--brand) 6%, transparent); }
+.lifecycle-row .rank-metrics b.good { color: var(--success); }
+.lifecycle-row .rank-metrics b.warn { color: var(--warning); }
+.lifecycle-row .rank-metrics b.bad { color: var(--danger); }
+.lifecycle-row .el-button { flex-shrink: 0; }
+
+.rank-score.sample {
+  border: 1px dashed color-mix(in srgb, var(--warning) 55%, transparent);
+  color: var(--warning);
+}
+
+/* ================= A/B 判定 ================= */
+.ab-result {
+  position: relative;
+  padding-right: 30px;
+}
+
+.ab-close {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  appearance: none;
+  border: none;
+  background: none;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 4px;
+}
+
+.ab-close:hover {
+  color: var(--text);
+}
+
+.ab-bar {
+  margin-bottom: 10px;
+}
+
+.ab-result {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--muted);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+}
+
+.ab-result.significant {
+  border-left-color: var(--danger);
+}
+
+.ab-conclusion {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.ab-tests {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ab-test {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.ab-test-label {
+  font-weight: 600;
+  min-width: 80px;
+}
+
+.ab-note {
+  margin: 8px 0 0;
+  font-size: 11px;
 }
 
 /* ================= 抽屉 · 内容质量（主口径） ================= */

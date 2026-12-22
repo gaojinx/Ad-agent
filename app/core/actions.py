@@ -86,6 +86,23 @@ _TASK_INFO_RE = re.compile(
 )
 _TASK_ONLY_RE = re.compile(r"^(这个|该|这条|当前)?(定时)?任务[？?。.!！]?$")
 
+# ---------------- 预算建议 / 素材健康（确定性模块）指令 ----------------
+# 「预算建议」「预算怎么调」「哪些计划该加预算」→ 走 budget_advice 规则卡，不进 NL2SQL
+_BUDGET_REVIEW_RE = re.compile(
+    r"预算(建议|复盘|体检|诊断)"
+    r"|预算(该不该|要不要|怎么|如何)(调|加|降|减|分配)"
+    r"|(哪些|哪个|什么)(计划|渠道)?的?.{0,8}(该不该|要不要|可以|值得)?(加|升|增|降|减|砍|停)预算"
+    r"|(该不该|要不要|建议|可以)(给|为)?.{0,8}(计划|渠道)?(加|降|增|减)预算"
+)
+# 「有没有素材该换了」「素材疲劳」「素材健康度」→ 走 material_lifecycle，不进 NL2SQL
+_MATERIAL_HEALTH_RE = re.compile(
+    r"(素材|创意|视频).{0,8}(该不该换|要不要换|该换|要换新|需要换|衰退|衰减|疲劳|老化)"
+    r"|(该|要|可以|能)换(新)?素材了吗"
+    r"|素材(健康|生命周期|寿命)"
+    r"|(素材|创意).{0,6}什么时候(该)?换"
+    r"|换新(建议|提醒|需求|队列)"
+)
+
 
 @dataclass(frozen=True)
 class Action:
@@ -847,6 +864,20 @@ def detect_playbook_command(question: str) -> Action | None:
     return None
 
 
+def detect_budget_review_command(text: str) -> Action | None:
+    """预算建议类问句：四档建议（降/观察/稳/加）走确定性规则卡，不进 NL2SQL。"""
+    if _BUDGET_REVIEW_RE.search(text):
+        return Action("budget_review", _base_question(text))
+    return None
+
+
+def detect_material_health_command(text: str) -> Action | None:
+    """素材健康类问句：生命周期四阶段与换新队列走确定性模块，不进 NL2SQL。"""
+    if _MATERIAL_HEALTH_RE.search(text):
+        return Action("material_health", _base_question(text))
+    return None
+
+
 def detect_action(question: str, task_id: str = "") -> Action | None:
     text = (question or "").strip()
     if not text:
@@ -875,6 +906,16 @@ def detect_action(question: str, task_id: str = "") -> Action | None:
     playbook_action = detect_playbook_command(text)
     if playbook_action is not None:
         return playbook_action
+
+    # 预算建议 / 素材健康：确定性模块问句，优先于取数 SQL 链（放在流程/技能之后，
+    # 避免「预算复盘流程」这类教学话术被截走）
+    budget_review = detect_budget_review_command(text)
+    if budget_review is not None:
+        return budget_review
+
+    material_health = detect_material_health_command(text)
+    if material_health is not None:
+        return material_health
 
     if _SKILL_RE.search(text):
         return Action("create_skill", _base_question(text))

@@ -16,7 +16,7 @@ import statistics
 from datetime import date, timedelta
 from typing import Any
 
-from app.core import db
+from app.core import ab_stats, db
 from app.core.anomalies import detect_anomalies
 
 # 参与效果排名的最低消耗门槛（元）：低于该值的效果比率不稳定，不进入榜单
@@ -279,6 +279,10 @@ def overview(days: int = 7) -> dict[str, Any]:
                 "creative_title": "",
                 "video_type": "",
                 **metrics,
+                # 样本充足度角标：小消耗/少转化的比率排名大概率是噪音，结论需谨慎
+                "sample_note": ab_stats.sample_note(
+                    metrics["cost"], metrics["conversion"], metrics["leads"]
+                ),
                 "material_id": (material or {}).get("id") or "",
                 "material_name": (material or {}).get("name") or "",
                 "score": (material or {}).get("score"),
@@ -336,6 +340,7 @@ def overview(days: int = 7) -> dict[str, Any]:
         "summary": {
             "creatives_with_cost": len(items),
             "ranked": len(ranked),
+            "insufficient_sample": sum(1 for item in ranked if item.get("sample_note")),
             "linked": sum(1 for item in items if item["linked"]),
             "linked_with_score": sum(
                 1
@@ -419,6 +424,8 @@ def winning_patterns(days: int = 7, top_n: int = 8) -> dict[str, Any]:
         "material_duration_mean": _mean(material_durations),
         "roi_median": _median([_num(item.get("roi")) for item in tops]),
         "cpl_median": _median([_num(item.get("cpl")) for item in tops if item.get("cpl")]),
+        # 样本不足的 TOP 条数：占比高时共性提炼出的是噪音特征
+        "insufficient_sample_count": sum(1 for item in tops if item.get("sample_note")),
     }
 
     parts: list[str] = [f"参考近 {days} 天 ROI 最高的一批投流素材（中位 ROI {patterns['roi_median']}）："]
@@ -433,6 +440,12 @@ def winning_patterns(days: int = 7, top_n: int = 8) -> dict[str, Any]:
         parts.append(f"平均单镜 {patterns['shot_duration_mean']:.1f} 秒")
     if patterns["brightness_mean"]:
         parts.append(f"画面亮度中等偏亮（{patterns['brightness_mean']:.0f}/255）")
+    if patterns["insufficient_sample_count"]:
+        # 样本偏小时的免责说明：防止小消耗素材的噪音特征污染下游「按此特征生成」
+        parts.append(
+            f"注意 {patterns['insufficient_sample_count']}/{len(tops)} 条样本偏小"
+            "（消耗不足 300 或转化/线索偏少），以上特征仅供参考"
+        )
     parts.append("按以上节奏生成一条新的投流短视频分镜，前 3 秒强钩子、卖点前置、结尾带行动引导")
     brief = "，".join(parts[:-1]) + "。" + parts[-1] + "。"
 
@@ -448,6 +461,7 @@ def winning_patterns(days: int = 7, top_n: int = 8) -> dict[str, Any]:
                 "cost": item.get("cost"),
                 "video_type": item.get("video_type") or "",
                 "linked": item["linked"],
+                "sample_note": item.get("sample_note") or "",
             }
             for item in tops
         ],

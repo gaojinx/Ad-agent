@@ -152,6 +152,57 @@ def _fmt_cpl(value: Any) -> str:
         return "—"
 
 
+def _budget_section() -> str:
+    """简报「预算建议」一节：计划级降/加信号 + 计数（确定性模块，无模型调用）。"""
+    from app.core import budget_advice
+
+    result = budget_advice.build_suggestions(days=7)
+    items = result.get("items") or []
+    if not items:
+        return ""
+    summary = result.get("summary") or {}
+    segments = []
+    for action, label in (("reduce", "降"), ("scale", "加")):
+        group = [item for item in items if item.get("action") == action]
+        if not group:
+            continue
+        names = "、".join(
+            str(item.get("plan_name") or item.get("plan_id")) for item in group[:2]
+        )
+        suffix = f" 等 {len(group)} 条" if len(group) > 2 else ""
+        segments.append(f"{label}{names}{suffix}")
+    watch_count = int(summary.get("watch") or 0)
+    hold_count = int(summary.get("hold") or 0)
+    if not segments:
+        if watch_count or hold_count:
+            return f"预算建议：无降/加信号（观察 {watch_count} 条、保持 {hold_count} 条）"
+        return ""
+    tail = f"，观察 {watch_count} 条、保持 {hold_count} 条"
+    return "预算建议：" + "、".join(segments) + tail
+
+
+def _material_health_section() -> str:
+    """简报「素材健康」一节：待换新/衰退计数 + 最急的两条创意名。"""
+    from app.core import material_lifecycle
+
+    result = material_lifecycle.lifecycle_overview(days=7)
+    summary = result.get("summary") or {}
+    exhausted = int(summary.get("exhausted") or 0)
+    declining = int(summary.get("declining") or 0)
+    if not exhausted and not declining:
+        return ""
+    need_refresh = result.get("need_refresh") or []
+    names = "、".join(
+        str(item.get("creative_title") or item.get("title") or item.get("creative_id"))
+        for item in need_refresh[:2]
+    )
+    head = f"素材健康：待换新 {exhausted} 条、衰退 {declining} 条"
+    if names:
+        suffix = " 等" if len(need_refresh) > 2 else ""
+        head += f"（{names}{suffix}）"
+    return head
+
+
 def build_digest(
     frequency: str = "daily", ref_date: dt.date | None = None
 ) -> dict[str, Any]:
@@ -224,6 +275,21 @@ def build_digest(
         if segments:
             suffix = f" 等 {len(targets)} 项" if len(targets) > 4 else ""
             lines.append("目标达成：" + "；".join(segments) + suffix)
+
+    # 行动建议两节：预算四档 + 素材健康，让简报从「发生了什么」升级为「该做什么」。
+    # 均为确定性模块；单项失败只丢该节，不影响简报主体。
+    try:
+        budget_text = _budget_section()
+    except Exception:  # noqa: BLE001 - 预算建议失败不影响简报主体
+        budget_text = ""
+    if budget_text:
+        lines.append(budget_text)
+    try:
+        material_text = _material_health_section()
+    except Exception:  # noqa: BLE001 - 素材健康失败不影响简报主体
+        material_text = ""
+    if material_text:
+        lines.append(material_text)
 
     anomalies = summary.get("anomalies") or []
     if anomalies:

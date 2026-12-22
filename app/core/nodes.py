@@ -2756,13 +2756,17 @@ def _action_delete_alert_rule(state: AgentState, started: float) -> dict:
 
 
 def action_node(state: AgentState) -> dict:
-    """对话动作：创建技能 / 创建定时任务 / 通过任务标识操作任务 / 设置与删除目标 / 添加与删除巡检规则。"""
+    """对话动作：创建技能 / 创建定时任务 / 通过任务标识操作任务 / 设置与删除目标 / 添加与删除巡检规则 / 预算建议 / 素材健康。"""
     started = time.perf_counter()
     action_type = str(state.get("action_type") or "")
     if action_type == "create_task":
         return _action_create_task(state, started)
     if action_type == "create_skill":
         return _action_create_skill(state, started)
+    if action_type == "budget_review":
+        return _action_budget_review(state, started)
+    if action_type == "material_health":
+        return _action_material_health(state, started)
     if action_type == "scriptize_task":
         return _action_scriptize_task(state, started)
     if action_type == "set_target":
@@ -2786,6 +2790,126 @@ def action_node(state: AgentState) -> dict:
     if action_type in {"run_task", "enable_task", "disable_task", "view_task", "update_task"}:
         return _action_task_command(state, started)
     return _action_result(state, started, "暂不支持这个操作。", ok=False, summary="未知动作")
+
+
+# ---------------------------------------------------------------- 预算建议 / 素材健康
+def _fmt_metric_text(value: Any) -> str:
+    """报告里的指标文本：数值按 :g 展示，None 显示为 —。"""
+    return f"{float(value):g}" if isinstance(value, (int, float)) else "—"
+
+
+def _action_budget_review(state: AgentState, started: float) -> dict:
+    """对话里的预算建议：计划级降/观察/稳/加四档（确定性规则，只读）。"""
+    from app.core import budget_advice
+
+    try:
+        result = budget_advice.build_suggestions(days=7)
+    except Exception as exc:  # noqa: BLE001 - 数据库不可用等
+        return _action_result(
+            state, started, f"预算建议生成失败：{exc}", ok=False, summary="预算建议失败"
+        )
+    items = [item for item in result.get("items") or []]
+    summary = result.get("summary") or {}
+    if not items:
+        return _action_result(
+            state,
+            started,
+            "近 7 天没有窗口内消耗的计划，暂时给不出预算建议。",
+            summary="暂无预算数据",
+        )
+
+    def _entry(item: dict) -> str:
+        metrics = item.get("metrics") or {}
+        reasons = "；".join(item.get("reasons") or [])
+        impact = "；".join(item.get("impact") or [])
+        return (
+            f"- **{item.get('action_label')}** · {item.get('channel_label')} · {item.get('plan_name')}："
+            f"ROI {_fmt_metric_text(metrics.get('roi'))}、CPL ¥{_fmt_metric_text(metrics.get('cpl'))}"
+            f"——{reasons}（建议：{impact}）"
+        )
+
+    reduce_items = [item for item in items if item.get("action") == "reduce"]
+    scale_items = [item for item in items if item.get("action") == "scale"]
+    watch_count = int(summary.get("watch") or 0)
+    hold_count = int(summary.get("hold") or 0)
+
+    lines = ["近 7 天计划级预算建议（只读，调整需在投放平台人工执行）："]
+    if reduce_items:
+        lines.append(f"\n**降预算 {len(reduce_items)} 条**")
+        lines.extend(_entry(item) for item in reduce_items[:5])
+    if scale_items:
+        lines.append(f"\n**加预算 {len(scale_items)} 条**")
+        lines.extend(_entry(item) for item in scale_items[:5])
+    if watch_count or hold_count:
+        lines.append(
+            f"\n其余：观察 {watch_count} 条（信号矛盾或样本太小，先别动）、保持 {hold_count} 条（指标正常区间）。"
+        )
+    lines.append("\n完整理由与预期影响见数据看板「今日预算建议」。")
+
+    return _action_result(
+        state, started, "\n".join(lines), name="预算建议", summary="预算建议已生成"
+    )
+
+
+def _action_material_health(state: AgentState, started: float) -> dict:
+    """对话里的素材健康：生命周期四阶段 + 换新优先队列（确定性规则，只读）。"""
+    from app.core import material_lifecycle
+
+    try:
+        result = material_lifecycle.lifecycle_overview(days=7)
+    except Exception as exc:  # noqa: BLE001 - 数据库不可用等
+        return _action_result(
+            state, started, f"素材健康查询失败：{exc}", ok=False, summary="素材健康失败"
+        )
+    items = result.get("items") or []
+    if not items:
+        return _action_result(
+            state,
+            started,
+            "还没有可判定的投放数据，暂无素材健康结论。",
+            summary="暂无素材数据",
+        )
+
+    summary = result.get("summary") or {}
+    need_refresh = [item for item in result.get("need_refresh") or []][:5]
+    lines = [
+        "素材生命周期（基准：起量期 ROI vs 近 3 天）："
+        f"待换新 {int(summary.get('exhausted') or 0)} 条、"
+        f"衰退 {int(summary.get('declining') or 0)} 条、"
+        f"稳定 {int(summary.get('stable') or 0)} 条、"
+        f"新品 {int(summary.get('new') or 0)} 条。"
+    ]
+    if need_refresh:
+        lines.append("\n**换新优先队列**（素材分析 → 素材健康度可一键生成换新需求，跳工坊预填分镜）：")
+        for item in need_refresh:
+            launch = item.get("launch") or {}
+            recent = item.get("recent") or {}
+            decay = item.get("roi_decay")
+            decay_text = (
+                f"，较起量期衰减 {decay * 100:.0f}%"
+                if isinstance(decay, (int, float))
+                else ""
+            )
+            days_text = item.get("days_to_floor")
+            floor_text = (
+                f"，约 {int(days_text)} 天后跌破盈亏线"
+                if isinstance(days_text, (int, float))
+                else ""
+            )
+            title = (
+                item.get("creative_title")
+                or item.get("title")
+                or item.get("creative_id")
+            )
+            lines.append(
+                f"- 「{title}」{item.get('stage_label')}："
+                f"起量期 ROI {_fmt_metric_text(launch.get('roi'))}"
+                f" → 近期 {_fmt_metric_text(recent.get('roi'))}{decay_text}{floor_text}"
+            )
+
+    return _action_result(
+        state, started, "\n".join(lines), name="素材健康", summary="素材健康已生成"
+    )
 
 
 # ---------------------------------------------------------------- 自定义流程

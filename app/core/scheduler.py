@@ -19,12 +19,12 @@ import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import text
 
 from app.config import BASE_DIR, get_settings
-from app.core import data_alerts, db, metric_alerts, notifier, report_digest, targets
+from app.core import data_alerts, db, material_lifecycle, metric_alerts, notifier, report_digest, targets
 from app.core.notifier import build_payload
 
 logger = logging.getLogger("ad_agent.scheduler")
@@ -1690,6 +1690,26 @@ def execute_task(
         done.set()
 
 
+def _daily_routines() -> list[tuple[str, Callable[[], Any]]]:
+    """每日例行检查注册表：新增巡检模块在此登记一行即可接入每日调度。
+
+    每个 callable 自行负责「同日只跑一次」的去重（幂等），循环只负责
+    到点触发与异常隔离；单项失败记 warning，不影响其它项。
+    """
+    return [
+        # 数据质量告警：每天首轮检查一次，结果写入管理员站内通知并外发 webhook
+        ("数据质量告警", data_alerts.maybe_run_daily),
+        # 业务指标巡检：每天首轮按规则扫描 ad_stat，超标写通知并外发 webhook
+        ("业务指标巡检", metric_alerts.maybe_run_daily),
+        # 目标达成风险：周期尾声（月最后 3 天 / 周最后 2 天）仍未达成写通知，同一周期只提醒一次
+        ("目标达成风险", targets.maybe_run_daily),
+        # 素材换新提醒：新进入衰退/待换新的创意写管理员通知 + 换新替换回访，同日去重
+        ("素材换新提醒", material_lifecycle.check_declining_daily),
+        # 投放简报订阅：到点且当天未发送时生成日报/周报 → 管理员站内通知 + webhook 外发
+        ("投放简报", report_digest.maybe_run),
+    ]
+
+
 async def _loop() -> None:
     while True:
         try:
@@ -1709,26 +1729,12 @@ async def _loop() -> None:
                     child.add_done_callback(_BACKGROUND.discard)
         except Exception:  # pragma: no cover - 调度循环不应中断
             pass
-        try:
-            # 数据质量告警：每天首轮检查一次，结果写入管理员站内通知并外发 webhook
-            await asyncio.to_thread(data_alerts.maybe_run_daily)
-        except Exception:  # pragma: no cover - 告警失败不影响任务调度
-            pass
-        try:
-            # 业务指标巡检：每天首轮按规则扫描 ad_stat，超标写通知并外发 webhook
-            await asyncio.to_thread(metric_alerts.maybe_run_daily)
-        except Exception:  # pragma: no cover - 巡检失败不影响任务调度
-            pass
-        try:
-            # 目标达成风险：周期尾声（月最后 3 天 / 周最后 2 天）仍未达成写通知，同一周期只提醒一次
-            await asyncio.to_thread(targets.maybe_run_daily)
-        except Exception:  # pragma: no cover - 目标提醒失败不影响任务调度
-            pass
-        try:
-            # 投放简报订阅：到点且当天未发送时生成日报/周报 → 管理员站内通知 + webhook 外发
-            await asyncio.to_thread(report_digest.maybe_run)
-        except Exception:  # pragma: no cover - 简报发送失败不影响任务调度
-            pass
+        # 每日例行检查统一走注册表：单项失败互不影响，新增巡检模块在 _daily_routines 登记即可
+        for label, routine in _daily_routines():
+            try:
+                await asyncio.to_thread(routine)
+            except Exception:  # pragma: no cover - 单项巡检失败不影响其它项
+                logger.warning("每日例行检查「%s」执行失败", label, exc_info=True)
         await asyncio.sleep(20)
 
 
