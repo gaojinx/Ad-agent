@@ -216,6 +216,42 @@ def creative_performance(creative_id: int, days: int = 7) -> dict[str, Any] | No
     }
 
 
+def creative_window_metrics(
+    creative_id: int, date_start: str, date_end: str
+) -> dict[str, Any]:
+    """按任意日期窗口聚合单创意指标（工坊投放数据「从投放数据拉取」用）。"""
+    start = str(date_start or "").strip()[:10]
+    end = str(date_end or "").strip()[:10]
+    if not (start and end):
+        raise ValueError("请先选择开始与结束日期")
+    from datetime import date as _date
+
+    try:
+        _date.fromisoformat(start), _date.fromisoformat(end)
+    except ValueError as exc:
+        raise ValueError("日期格式不正确") from exc
+    if start > end:
+        raise ValueError("开始日期不能晚于结束日期")
+
+    rows = _query(
+        "SELECT SUM(cost) AS cost, SUM(impression) AS impression, SUM(click) AS click, "
+        "SUM(leads) AS leads, SUM(conversion) AS conversion, SUM(revenue) AS revenue "
+        f"FROM ad_stat WHERE creative_id = {int(creative_id)} "
+        f"AND stat_date BETWEEN '{start}' AND '{end}'",
+        max_rows=1,
+    )
+    if not rows:
+        raise ValueError("窗口内没有该创意的投放数据")
+    metrics = _derive(rows[0])
+    if metrics["cost"] <= 0 and metrics["impression"] <= 0:
+        return {
+            "ok": False,
+            "reason": f"{start} ~ {end} 该创意没有投放数据（可能未起量或已停投）",
+            "metrics": metrics,
+        }
+    return {"ok": True, "date_start": start, "date_end": end, "metrics": metrics}
+
+
 # ---------------------------------------------------------------- 效果总览
 def _linked_materials() -> dict[int, dict[str, Any]]:
     """creative_id → 已绑定素材（含体检分），供总览/榜单/象限关联。"""

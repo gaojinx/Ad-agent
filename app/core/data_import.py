@@ -14,6 +14,7 @@ LLM 生成的 SQL 仍只走只读账号，且仍受白名单校验。
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
@@ -201,6 +202,105 @@ def detect_platform(headers: list[str]) -> dict[str, Any]:
         "alias_hits": alias_hits,
         "alias_total": len(normalized),
         "alias_rate": round(alias_hits / len(normalized), 2) if normalized else 0.0,
+    }
+
+
+# 投放指标字段：语义列名 -> 工坊投放数据表单字段
+_METRICS_ROW_FIELDS = {
+    "impression": "impressions",
+    "click": "clicks",
+    "conversion": "conversions",
+    "cost": "spend",
+    "revenue": "revenue",
+    "stat_date": "date",
+}
+_PASTE_MAX_ROWS = 60
+
+
+def parse_metrics_row(text: str) -> dict[str, Any]:
+    """解析粘贴的平台报表片段（CSV/TSV/Excel 复制），返回表单可用的指标字段。
+
+    支持两种形态：
+    - 表头行 + 数据行（平台后台导出/复制）：按列名词典识别字段；
+    - 纯数据行（自己整理的顺序数据）：无表头时无法可靠识别，返回提示。
+    多个数据行时数值字段求和，日期取最小/最大。
+    """
+    raw_lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if not raw_lines:
+        raise DataImportError("没有可解析的内容")
+
+    def _split(line: str) -> list[str]:
+        if "\t" in line:
+            return [cell.strip() for cell in line.split("\t")]
+        return [cell.strip() for cell in next(csv.reader([line]))]
+
+    aliases = _header_aliases()
+    header_index = -1
+    field_columns: dict[str, int] = {}
+    for index, line in enumerate(raw_lines[:5]):
+        cells = _split(line)
+        hits: dict[str, int] = {}
+        for position, cell in enumerate(cells):
+            key = aliases.get(_normalize_header(cell), "")
+            if key in _METRICS_ROW_FIELDS:
+                hits.setdefault(_METRICS_ROW_FIELDS[key], position)
+        if len(hits) >= 2:
+            header_index = index
+            field_columns = hits
+            break
+    if header_index < 0:
+        raise DataImportError(
+            "未识别到表头行：请连同表头一起复制（例如从平台后台导出的 CSV 中复制两行），"
+            "或确认包含 消耗/展示/点击 等列名"
+        )
+
+    numbers = {"impressions": 0.0, "clicks": 0.0, "conversions": 0.0, "spend": 0.0, "revenue": 0.0}
+    dates: list[str] = []
+    used_rows = 0
+    for line in raw_lines[header_index + 1 : header_index + 1 + _PASTE_MAX_ROWS]:
+        cells = _split(line)
+        if not any(cells):
+            continue
+        date_pos = field_columns.get("date")
+        if date_pos is not None and date_pos < len(cells):
+            match = re.search(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}", cells[date_pos])
+            if match:
+                dates.append(match.group(0).replace("年", "-").replace("月", "-").replace("/", "-"))
+        touched = False
+        for field, total in numbers.items():
+            position = field_columns.get(field)
+            if position is None or position >= len(cells):
+                continue
+            match = re.search(r"-?\d+(?:,\d{3})*(?:\.\d+)?", cells[position])
+            if not match:
+                continue
+            numbers[field] = total + float(match.group(0).replace(",", ""))
+            touched = True
+        if touched:
+            used_rows += 1
+    if not used_rows:
+        raise DataImportError("表头下没有可识别的数据行")
+
+    def _norm_date(value: str) -> str:
+        parts = value.split("-")
+        if len(parts) == 3:
+            return f"{parts[0]}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+        return value
+
+    normalized_dates = sorted({_norm_date(item) for item in dates})
+    return {
+        "ok": True,
+        "rows": used_rows,
+        "matched_columns": {field: field for field in field_columns},
+        "metrics": {
+            "impressions": round(numbers["impressions"]),
+            "clicks": round(numbers["clicks"]),
+            "conversions": round(numbers["conversions"]),
+            "spend": round(numbers["spend"], 2),
+            "revenue": round(numbers["revenue"], 2),
+        },
+        "date_start": normalized_dates[0] if normalized_dates else "",
+        "date_end": normalized_dates[-1] if len(normalized_dates) > 1 else (normalized_dates[0] if normalized_dates else ""),
     }
 
 

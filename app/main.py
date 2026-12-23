@@ -3269,6 +3269,74 @@ def read_video_performance_insights() -> dict[str, Any]:
     return video_review.performance_insights()
 
 
+class PerformanceLinkRequest(BaseModel):
+    """成片 ↔ 投放创意绑定（creative_id 为空表示解绑）。"""
+
+    job_id: str = Field(..., min_length=1, max_length=80)
+    file: str = Field(..., min_length=1, max_length=255)
+    creative_id: int | None = Field(default=None, ge=1)
+    title: str = Field(default="", max_length=128)
+
+
+class PerformanceFetchRequest(BaseModel):
+    """按绑定创意 + 日期窗口从 ad_stat 聚合投放数据。"""
+
+    creative_id: int = Field(..., ge=1)
+    date_start: str = Field(..., max_length=10)
+    date_end: str = Field(..., max_length=10)
+
+
+class PerformanceParseRequest(BaseModel):
+    """粘贴平台报表片段解析为表单指标。"""
+
+    text: str = Field(..., min_length=4, max_length=8000)
+
+
+@app.get("/video-render/performance/link", dependencies=[Depends(require_api_token)])
+def read_video_performance_link(
+    job_id: str = Query(..., max_length=80),
+    file: str = Query(..., max_length=255),
+) -> dict[str, Any]:
+    """查询成片绑定的投放创意（经由素材库绑定，与素材分析同源）。"""
+    try:
+        return video_review.get_performance_link(job_id, file)
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/video-render/performance/link", dependencies=[Depends(require_api_token)])
+def bind_video_performance_link(payload: PerformanceLinkRequest) -> dict[str, Any]:
+    """绑定/解绑成片与投放创意。"""
+    try:
+        return video_review.set_performance_link(
+            payload.job_id, payload.file, payload.creative_id, title=payload.title
+        )
+    except video_review.ReviewError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/video-render/performance/fetch", dependencies=[Depends(require_api_token)])
+def fetch_video_performance_data(payload: PerformanceFetchRequest) -> dict[str, Any]:
+    """从投放数据（ad_stat）按绑定创意聚合窗口指标，回填工坊投放表单。"""
+    try:
+        return material_performance.creative_window_metrics(
+            payload.creative_id, payload.date_start, payload.date_end
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"投放数据查询失败：{exc}") from exc
+
+
+@app.post("/video-render/performance/parse-row", dependencies=[Depends(require_api_token)])
+def parse_video_performance_row(payload: PerformanceParseRequest) -> dict[str, Any]:
+    """解析粘贴的平台报表片段（CSV/TSV），返回曝光/点击/转化/消耗/成交与日期区间。"""
+    try:
+        return data_import.parse_metrics_row(payload.text)
+    except data_import.DataImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/video-render/performance", dependencies=[Depends(require_api_token)])
 def read_video_performance(
     job_id: str = Query(default="", max_length=80),

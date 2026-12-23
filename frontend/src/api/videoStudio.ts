@@ -1035,3 +1035,90 @@ export async function qualityCheckVideo(payload: {
   })
   return data
 }
+
+/* ---------- 投放数据联动：成片 ↔ 创意绑定 / 从投放数据拉取 / 粘贴报表解析 ---------- */
+
+export interface PerformanceLink {
+  ok: boolean
+  job_id: string
+  file: string
+  material_id: string
+  creative_id: number | null
+  creative_title: string
+}
+
+export interface WindowMetrics {
+  cost: number
+  impression: number
+  click: number
+  leads: number
+  conversion: number
+  revenue: number
+  cpl: number | null
+  ctr: number | null
+  cvr: number | null
+  roi: number | null
+  cpm: number | null
+}
+
+export interface PerformanceFetchResult {
+  ok: boolean
+  reason?: string
+  date_start: string
+  date_end: string
+  metrics: WindowMetrics
+}
+
+export interface ParsedMetricsRow {
+  ok: boolean
+  rows: number
+  metrics: {
+    impressions: number
+    clicks: number
+    conversions: number
+    spend: number
+    revenue: number
+  }
+  date_start: string
+  date_end: string
+}
+
+export async function getPerformanceLink(jobId: string, file: string): Promise<PerformanceLink> {
+  const { data } = await http.get<PerformanceLink>('/video-render/performance/link', {
+    params: { job_id: jobId, file },
+  })
+  return data
+}
+
+export async function bindPerformanceCreative(
+  jobId: string,
+  file: string,
+  creativeId: number | null,
+  title = '',
+): Promise<PerformanceLink> {
+  const { data } = await http.put<PerformanceLink>('/video-render/performance/link', {
+    job_id: jobId,
+    file,
+    creative_id: creativeId,
+    title,
+  })
+  return data
+}
+
+export async function fetchPerformanceData(
+  creativeId: number,
+  dateStart: string,
+  dateEnd: string,
+): Promise<PerformanceFetchResult> {
+  const { data } = await http.post<PerformanceFetchResult>('/video-render/performance/fetch', {
+    creative_id: creativeId,
+    date_start: dateStart,
+    date_end: dateEnd,
+  })
+  return data
+}
+
+export async function parsePerformanceRow(text: string): Promise<ParsedMetricsRow> {
+  const { data } = await http.post<ParsedMetricsRow>('/video-render/performance/parse-row', { text })
+  return data
+}

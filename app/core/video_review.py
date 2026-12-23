@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import BASE_DIR
-from app.core import shares, video_render, video_studio
+from app.core import material_analysis, shares, video_render, video_studio
 
 REVIEW_FILE = BASE_DIR / "config" / "video_reviews.json"
 PERFORMANCE_FILE = BASE_DIR / "config" / "video_render" / "performance.json"
@@ -602,6 +602,58 @@ def list_performance(job_id: str = "") -> dict[str, Any]:
     return {
         "items": public,
         "summary": _aggregate_performance(entries[:MAX_PERFORMANCE]),
+    }
+
+
+def _render_material_id(job_id: str, file_name: str) -> str:
+    """渲染成片在素材库中的 material_id（r_ 前缀，与 material_analysis 同一口径）。"""
+    return material_analysis._render_id(str(job_id), str(file_name))  # noqa: SLF001
+
+
+def _validate_render_file(job_id: str, file_name: str) -> None:
+    manifest = video_render.get_job(str(job_id or ""))
+    if manifest is None:
+        raise ReviewError(f"渲染任务不存在：{job_id}")
+    files = {
+        str(item.get("file") or "")
+        for item in (manifest.get("items") or [])
+        if isinstance(item, dict) and item.get("file")
+    }
+    if str(file_name) not in files:
+        raise ReviewError("成片文件不属于该渲染任务")
+
+
+def get_performance_link(job_id: str, file_name: str) -> dict[str, Any]:
+    """查询成片当前绑定的投放创意（经由素材库绑定表）。"""
+    _validate_render_file(job_id, file_name)
+    material_id = _render_material_id(job_id, file_name)
+    binding = material_analysis.get_creative_binding(material_id)
+    return {
+        "ok": True,
+        "job_id": str(job_id),
+        "file": str(file_name),
+        "material_id": material_id,
+        "creative_id": (binding or {}).get("creative_id"),
+        "creative_title": (binding or {}).get("title") or "",
+    }
+
+
+def set_performance_link(
+    job_id: str, file_name: str, creative_id: int | None, *, title: str = ""
+) -> dict[str, Any]:
+    """绑定/解绑成片与投放创意：写素材库绑定表（素材分析侧同源生效）。"""
+    _validate_render_file(job_id, file_name)
+    material_id = _render_material_id(job_id, file_name)
+    binding = material_analysis.set_creative_binding(
+        material_id, creative_id, title=title
+    )
+    return {
+        "ok": True,
+        "job_id": str(job_id),
+        "file": str(file_name),
+        "material_id": material_id,
+        "creative_id": (binding or {}).get("creative_id"),
+        "creative_title": (binding or {}).get("title") or "",
     }
 
 

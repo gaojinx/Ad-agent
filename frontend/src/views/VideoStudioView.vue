@@ -9,6 +9,7 @@ import {
   ArrowUp,
   CircleCheck,
   DataAnalysis,
+  Document,
   Delete,
   DocumentCopy,
   Download,
@@ -48,6 +49,13 @@ import {
   listVideoAssets,
   listVideoBrands,
   listVideoPerformance,
+  getPerformanceLink,
+  searchCreatives,
+  type CreativeOption,
+  bindPerformanceCreative,
+  fetchPerformanceData,
+  parsePerformanceRow,
+  type PerformanceLink,
   listVideoRenderJobs,
   listVideoReviewShares,
   listVideoTemplates,
@@ -1788,6 +1796,126 @@ const perfForm = reactive({
   note: '',
 })
 
+/* 投放数据联动：成片 ↔ 创意绑定 + 从 ad_stat 拉取 + 粘贴报表 */
+const perfLink = ref<PerformanceLink | null>(null)
+const perfLinkLoading = ref(false)
+const perfCreativeKeyword = ref('')
+const perfCreativeOptions = ref<CreativeOption[]>([])
+const perfCreativeSearching = ref(false)
+const perfFetchLoading = ref(false)
+const pasteVisible = ref(false)
+const pasteText = ref('')
+const pasteLoading = ref(false)
+
+async function loadPerfLink(): Promise<void> {
+  perfLink.value = null
+  if (!selectedJobId.value || !perfFile.value) return
+  perfLinkLoading.value = true
+  try {
+    perfLink.value = await getPerformanceLink(selectedJobId.value, perfFile.value)
+  } catch {
+    perfLink.value = null
+  } finally {
+    perfLinkLoading.value = false
+  }
+}
+
+let perfCreativeTimer: number | undefined
+function onPerfCreativeSearch(query: string): void {
+  perfCreativeKeyword.value = query
+  window.clearTimeout(perfCreativeTimer)
+  perfCreativeTimer = window.setTimeout(() => {
+    perfCreativeSearching.value = true
+    searchCreatives(query.trim(), 20)
+      .then((items) => {
+        perfCreativeOptions.value = items
+      })
+      .catch(() => {
+        perfCreativeOptions.value = []
+      })
+      .finally(() => {
+        perfCreativeSearching.value = false
+      })
+  }, 300)
+}
+
+async function onPerfCreativeSelect(creativeId: number | null): Promise<void> {
+  if (!selectedJobId.value || !perfFile.value) return
+  const option = perfCreativeOptions.value.find((item) => item.creative_id === creativeId)
+  try {
+    perfLink.value = await bindPerformanceCreative(
+      selectedJobId.value,
+      perfFile.value,
+      creativeId,
+      option?.title || perfCreativeKeyword.value || '',
+    )
+    ElMessage.success(creativeId ? '已关联投放创意' : '已解除关联')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '关联失败')
+  }
+}
+
+/** 从投放数据（ad_stat）按绑定创意聚合窗口指标，自动回填表单 */
+async function fetchFromPerformance(): Promise<void> {
+  const creativeId = perfLink.value?.creative_id
+  if (!creativeId) {
+    ElMessage.info('请先关联投放创意，再从投放数据拉取')
+    return
+  }
+  if (!perfForm.date_start || !perfForm.date_end) {
+    ElMessage.info('请先选择开始与结束日期')
+    return
+  }
+  perfFetchLoading.value = true
+  perfFormError.value = ''
+  try {
+    const res = await fetchPerformanceData(
+      creativeId,
+      String(perfForm.date_start),
+      String(perfForm.date_end),
+    )
+    if (!res.ok) {
+      ElMessage.warning(res.reason || '窗口内没有投放数据')
+      return
+    }
+    perfForm.impressions = res.metrics.impression
+    perfForm.clicks = res.metrics.click
+    perfForm.conversions = res.metrics.conversion
+    perfForm.spend = res.metrics.cost
+    perfForm.revenue = res.metrics.revenue
+    ElMessage.success(
+      `已按创意「${perfLink.value?.creative_title || creativeId}」聚合 ${res.date_start} ~ ${res.date_end} 的投放数据`,
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '拉取投放数据失败')
+  } finally {
+    perfFetchLoading.value = false
+  }
+}
+
+/** 粘贴平台报表片段（CSV/TSV）解析后自动填表 */
+async function applyPastedRow(): Promise<void> {
+  if (!pasteText.value.trim() || pasteLoading.value) return
+  pasteLoading.value = true
+  try {
+    const res = await parsePerformanceRow(pasteText.value)
+    perfForm.impressions = res.metrics.impressions
+    perfForm.clicks = res.metrics.clicks
+    perfForm.conversions = res.metrics.conversions
+    perfForm.spend = res.metrics.spend
+    perfForm.revenue = res.metrics.revenue
+    if (res.date_start) perfForm.date_start = res.date_start
+    if (res.date_end) perfForm.date_end = res.date_end
+    ElMessage.success(`已解析 ${res.rows} 行报表数据并填入表单`)
+    pasteVisible.value = false
+    pasteText.value = ''
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '解析失败')
+  } finally {
+    pasteLoading.value = false
+  }
+}
+
 const perfPlatforms = [
   { value: 'douyin', label: '抖音 / 巨量引擎' },
   { value: 'qianchuan', label: '巨量千川' },
@@ -2234,6 +2362,7 @@ function onPerfFileChange(): void {
   )
   if (existing) fillPerfForm(existing)
   else resetPerfForm()
+  void loadPerfLink()
 }
 
 async function onSelectedJobChange(): Promise<void> {
@@ -4141,6 +4270,31 @@ onBeforeUnmount(() => {
                   </el-select>
                 </label>
                 <label class="vh-field">
+                  <span>
+                    关联投放创意
+                    <span class="vh-muted">（绑定后可从投放数据自动拉取）</span>
+                  </span>
+                  <el-select
+                    :model-value="perfLink?.creative_id ?? null"
+                    filterable
+                    remote
+                    clearable
+                    :remote-method="onPerfCreativeSearch"
+                    :loading="perfCreativeSearching"
+                    :disabled="!selectedJobId || !perfFile || perfLinkLoading"
+                    :placeholder="perfLinkLoading ? '加载绑定中…' : '搜索创意标题绑定'"
+                    class="vh-creative-select"
+                    @change="onPerfCreativeSelect"
+                  >
+                    <el-option
+                      v-for="option in perfCreativeOptions"
+                      :key="option.creative_id"
+                      :label="`${option.title}（#${option.creative_id}${option.in_flight ? ' · 在投' : ''}）`"
+                      :value="option.creative_id"
+                    />
+                  </el-select>
+                </label>
+                <label class="vh-field">
                   <span>投放平台</span>
                   <el-select v-model="perfForm.platform">
                     <el-option v-for="p in perfPlatforms" :key="p.value" :label="p.label" :value="p.value" />
@@ -4238,6 +4392,16 @@ onBeforeUnmount(() => {
               <div v-if="perfFormError" class="vs-error-box">{{ perfFormError }}</div>
               <div class="vh-form-actions">
                 <el-button
+                  :icon="DataAnalysis"
+                  :loading="perfFetchLoading"
+                  :disabled="!selectedJobId || !perfFile || !perfLink?.creative_id"
+                  :title="perfLink?.creative_id ? '按绑定创意从 ad_stat 聚合窗口数据自动填表' : '请先关联投放创意'"
+                  @click="fetchFromPerformance"
+                >
+                  从投放数据拉取
+                </el-button>
+                <el-button :icon="Document" @click="pasteVisible = true">粘贴报表导入</el-button>
+                <el-button
                   type="primary"
                   :icon="Promotion"
                   :loading="perfSaving"
@@ -4247,6 +4411,31 @@ onBeforeUnmount(() => {
                   保存投放数据
                 </el-button>
               </div>
+
+              <el-dialog
+                v-model="pasteVisible"
+                title="粘贴平台报表导入"
+                width="560px"
+                append-to-body
+              >
+                <p class="vh-muted" style="margin: 0 0 8px; font-size: 12px">
+                  从投放平台后台（千川/巨量/腾讯/磁力）导出的 CSV 中，连同<b>表头行</b>一起复制一行或多行数据粘贴到下面；
+                  系统按列名自动识别 消耗 / 展示 / 点击 / 转化 / 成交 与日期，多行会自动求和。
+                </p>
+                <el-input
+                  v-model="pasteText"
+                  type="textarea"
+                  :rows="7"
+                  spellcheck="false"
+                  placeholder="投放日期,计划名称,消耗（元）,展示次数,点击量,转化数,成交金额（元）&#10;2026-12-01,计划A,300,10000,300,9,900"
+                />
+                <template #footer>
+                  <el-button @click="pasteVisible = false">取消</el-button>
+                  <el-button type="primary" :loading="pasteLoading" @click="applyPastedRow">
+                    解析并填入表单
+                  </el-button>
+                </template>
+              </el-dialog>
             </div>
 
             <div class="vh-section-title vh-history-title">
