@@ -468,3 +468,111 @@ def winning_patterns(days: int = 7, top_n: int = 8) -> dict[str, Any]:
         "patterns": patterns,
         "brief": brief,
     }
+
+
+# ---------------------------------------------------------------- 共性沉淀进知识库
+_KNOWLEDGE_NAME = "auto_material_winning_patterns"
+
+
+def save_winning_patterns_knowledge(days: int = 7, top_n: int = 8) -> dict[str, Any]:
+    """把高效素材共性提炼沉淀为一条知识（覆盖更新同名条目）。
+
+    沉淀后对话里问「高效素材有什么共性 / 按什么特征生成」会经知识库
+    关键词路由直接引用这份结论，不用再跑一遍提炼；共性随数据滚动，
+    每次沉淀删除旧条目写入新条目。
+    """
+    result = winning_patterns(days, top_n=top_n)
+    if not result.get("ok"):
+        reason = result.get("reason") or "窗口内没有满足消耗门槛的创意"
+        return {"ok": False, "reason": reason}
+
+    from app.core import knowledge
+
+    patterns = result["patterns"]
+    tops = result["tops"]
+    insufficient = int(patterns.get("insufficient_sample_count") or 0)
+    video_types = patterns.get("video_types") or {}
+    main_type = max(video_types.items(), key=lambda pair: pair[1])[0] if video_types else ""
+
+    feature_lines = [f"- 主类型：{main_type or '类型分散'}（{video_types or '{}'}）"]
+    for label, key in (
+        ("成片时长中位数", "creative_duration_median"),
+        ("镜头数均值", "shot_count_mean"),
+        ("平均单镜时长", "shot_duration_mean"),
+        ("画面亮度均值", "brightness_mean"),
+        ("素材总时长均值", "material_duration_mean"),
+        ("ROI 中位数", "roi_median"),
+        ("CPL 中位数", "cpl_median"),
+    ):
+        value = patterns.get(key)
+        if value is not None:
+            feature_lines.append(f"- {label}：{value}")
+    if insufficient:
+        feature_lines.append(
+            f"- 样本充足度：{len(tops) - insufficient}/{len(tops)} 条达标"
+            f"（{insufficient} 条消耗或转化偏小，结论以达标样本为准）"
+        )
+
+    top_lines = [
+        f"| {index + 1} | {item.get('title')} | {item.get('roi') or '—'} | "
+        f"{item.get('cpl') or '—'} | ¥{round(_num(item.get('cost'))):.0f} |"
+        f"{'⚠ ' + item.get('sample_note', '') if item.get('sample_note') else '—'} |"
+        for index, item in enumerate(tops)
+    ]
+    body = "\n".join(
+        [
+            f"## 高效素材共性（近 {days} 天 ROI TOP {len(tops)}）",
+            "",
+            *feature_lines,
+            "",
+            "**按此特征生成的注入需求**（视频工坊「AI 生成分镜」直接粘贴）：",
+            "",
+            f"> {result['brief']}",
+            "",
+            "**TOP 明细**（⚠ 为样本不足提示）",
+            "",
+            "| # | 创意 | ROI | CPL | 消耗 | 样本 |",
+            "| --- | --- | --- | --- | --- | --- |",
+            *top_lines,
+        ]
+    )
+    from datetime import date as _date
+
+    try:
+        # 同名旧条目先删后写：共性随数据滚动更新，不堆积历史版本
+        try:
+            knowledge.delete_auto(_KNOWLEDGE_NAME)
+        except FileNotFoundError:
+            pass
+        knowledge.write_auto(
+            name=_KNOWLEDGE_NAME,
+            title=f"高效素材共性（近{days}天TOP{len(tops)}）",
+            keywords=[
+                "高效素材",
+                "素材共性",
+                "素材特征",
+                "爆款素材",
+                "爆款特征",
+                "投流素材共性",
+                "按此特征生成",
+                "视频类型怎么选",
+                "成片多长",
+            ],
+            body=body,
+            sources=["material_performance.winning_patterns"],
+            created_at=_date.today().isoformat(),
+            learned_by="material_performance",
+        )
+    except ValueError as exc:
+        return {"ok": False, "reason": f"知识条目格式不合法：{exc}"}
+    docs = knowledge.load_knowledge()
+    saved = next((item for item in docs if item.name == _KNOWLEDGE_NAME), None)
+    return {
+        "ok": True,
+        "name": _KNOWLEDGE_NAME,
+        "title": saved.title if saved else "",
+        "keywords": list(saved.keywords) if saved else [],
+        "days": days,
+        "top_count": len(tops),
+        "note": "已沉淀为知识：对话里问「高效素材有什么共性 / 按什么特征生成」会直接引用这份结论",
+    }

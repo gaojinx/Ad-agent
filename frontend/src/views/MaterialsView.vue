@@ -36,6 +36,7 @@ import {
   getPerformanceOverview,
   getWinningPatterns,
   replaceCreative,
+  saveWinningPatternsKnowledge,
   type AbVerdict,
   type LifecycleOverview,
   listMaterials,
@@ -305,6 +306,25 @@ function generateFromPatterns(): void {
   const brief = patterns.value?.brief
   if (!brief) return
   void router.push({ path: '/video-studio', query: { aiBrief: brief.slice(0, 400) } })
+}
+
+/** 把高效素材共性沉淀为知识：对话里问「高效素材共性 / 按什么特征生成」直接引用这份结论 */
+const patternsSaving = ref(false)
+async function savePatternsAsKnowledge(): Promise<void> {
+  if (patternsSaving.value || !patterns.value?.ok) return
+  patternsSaving.value = true
+  try {
+    const result = await saveWinningPatternsKnowledge(overviewDays.value, 8)
+    if (result.ok) {
+      ElMessage.success('已沉淀为知识：对话里问「高效素材有什么共性 / 按什么特征生成」会直接引用这份结论')
+    } else {
+      ElMessage.warning(result.reason || '共性沉淀失败：窗口内暂无满足消耗门槛的创意')
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '共性沉淀失败')
+  } finally {
+    patternsSaving.value = false
+  }
 }
 
 /** 从效果区块带上下文去问数（NL2SQL） */
@@ -1833,6 +1853,15 @@ onBeforeUnmount(() => {
                   </div>
                   <el-button type="primary" size="small" class="patterns-generate" @click="generateFromPatterns">
                     照此特征生成新素材
+                  </el-button>
+                  <el-button
+                    size="small"
+                    class="patterns-generate"
+                    :loading="patternsSaving"
+                    title="沉淀为知识库条目：对话里问「高效素材有什么共性」会直接引用这份结论"
+                    @click="savePatternsAsKnowledge"
+                  >
+                    沉淀为知识
                   </el-button>
                 </template>
                 <p v-else class="md-muted">{{ patterns?.reason || '窗口内暂无满足消耗门槛的创意' }}</p>

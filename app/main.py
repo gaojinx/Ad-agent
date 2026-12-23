@@ -3391,6 +3391,27 @@ def read_material_winning_patterns(
         raise HTTPException(status_code=503, detail=f"高效素材特征提炼失败：{exc}") from exc
 
 
+class WinningPatternsSave(BaseModel):
+    """共性沉淀参数：窗口与 TOP 数（0 表示用接口默认值）。"""
+
+    days: int = Field(default=7, ge=1, le=90)
+    top_n: int = Field(default=0, ge=0, le=20)
+
+
+@app.post(
+    "/materials/performance/winning-patterns/knowledge",
+    dependencies=[Depends(require_api_token)],
+)
+def save_winning_patterns_as_knowledge(payload: WinningPatternsSave) -> dict[str, Any]:
+    """把高效素材共性沉淀为知识（覆盖更新）：对话里问共性时直接引用，不再重复提炼。"""
+    try:
+        return material_performance.save_winning_patterns_knowledge(
+            days=payload.days, top_n=payload.top_n or 8
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"共性沉淀失败：{exc}") from exc
+
+
 @app.get("/materials/lifecycle/overview", dependencies=[Depends(require_api_token)])
 def read_material_lifecycle(days: int = Query(default=7)) -> dict[str, Any]:
     """素材生命周期总览：起量/稳定/衰退/待换新四阶段 + 换新优先级与换新需求 brief。"""

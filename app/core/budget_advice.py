@@ -206,14 +206,35 @@ def build_suggestions(*, days: int = 7) -> dict[str, Any]:
 
     channel_labels = {"douyin": "抖音", "kuaishou": "快手", "xiaohongshu": "小红书"}
     plan_fatigue = _plan_fatigue()
+    # 分渠道阈值：metrics.yaml 的 platforms 覆盖，缺省回全局线（不配时行为不变）
+    platform_lines: dict[str, dict[str, Any]] = {}
+
+    def _channel_thresholds(channel: str) -> tuple[float, float]:
+        """按渠道取盈亏线 / CPL 阈值，并把生效的平台线记录进 platform_lines。"""
+        from app.core.meta_store import platform_threshold
+
+        roi_override = platform_threshold("roi", channel)
+        cpl_override = platform_threshold("cpl", channel)
+        if channel and (roi_override is not None or cpl_override is not None):
+            platform_lines.setdefault(
+                channel,
+                {
+                    "label": channel_labels.get(channel, channel),
+                    "roi_floor": roi_override or roi_floor,
+                    "cpl_threshold": cpl_override or cpl_threshold,
+                },
+            )
+        return (roi_override or roi_floor, cpl_override or cpl_threshold)
+
     items: list[dict[str, Any]] = []
     for row in current_rows:
         current = _metrics(row)
         if current["cost"] <= 0:
             continue
         previous = previous_map.get(int(row["plan_id"]), {"cost": 0, "leads": 0, "roi": None, "cpl": None})
-        action, reasons, impact = _verdict(current, previous, roi_floor, cpl_threshold)
         channel = str(row.get("channel") or "")
+        line_roi_floor, line_cpl_threshold = _channel_thresholds(channel)
+        action, reasons, impact = _verdict(current, previous, line_roi_floor, line_cpl_threshold)
         if action == "scale":
             # 交叉降档：计划内创意衰退中时先换素材再放量，避免两条建议打架
             fatigue = plan_fatigue.get(int(row.get("plan_id") or 0)) or {}
@@ -256,6 +277,8 @@ def build_suggestions(*, days: int = 7) -> dict[str, Any]:
         "date_end": anchor.isoformat(),
         "roi_floor": roi_floor,
         "cpl_threshold": cpl_threshold,
+        # 有平台覆盖时透出各渠道生效线（不配 platforms 时为空，行为不变）
+        "platform_thresholds": platform_lines,
         "summary": {**summary, "total": len(items)},
         "items": items,
         "note": "建议为只读参考：请在投放平台人工执行调整，本系统不代操作",

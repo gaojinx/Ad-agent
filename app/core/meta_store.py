@@ -62,6 +62,27 @@ def load_metrics_config() -> dict[str, dict[str, Any]]:
     return data.get("metrics", {})
 
 
+def platform_threshold(metric_key: str, channel: str) -> float | None:
+    """按渠道取指标阈值覆盖（metrics.yaml 的 platforms 节），缺省回全局 threshold。
+
+    不同投放平台的流量质量与竞争强度不同，CPL / ROI 盈亏线常有差异。
+    metrics.yaml 里这样配（不配则全局生效，行为不变）::
+
+        roi:
+          threshold: 1.2
+          platforms:
+            douyin: {threshold: 1.3}
+            kuaishou: {threshold: 1.1}
+    """
+    try:
+        metric = load_metrics_config().get(metric_key) or {}
+        override = (metric.get("platforms") or {}).get(str(channel or "").strip().lower()) or {}
+        value = override.get("threshold")
+        return float(value) if value is not None else None
+    except Exception:  # noqa: BLE001 - 配置异常回退调用方的全局阈值
+        return None
+
+
 @lru_cache
 def load_tables_config() -> dict[str, dict[str, Any]]:
     path = get_settings().config_dir / "tables.yaml"

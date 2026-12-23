@@ -744,3 +744,17 @@ export async function replaceCreative(
   )
   return data
 }
+
+/** 把高效素材共性沉淀为知识（覆盖更新）：对话里问「高效素材共性 / 按什么特征生成」直接引用 */
+export async function saveWinningPatternsKnowledge(
+  days = 7,
+  topN = 8,
+): Promise<{ ok: boolean; name?: string; note?: string; reason?: string }> {
+  const { data } = await http.post<
+    { ok: boolean; name?: string; note?: string; reason?: string }
+  >('/materials/performance/winning-patterns/knowledge', {
+    days,
+    top_n: topN,
+  })
+  return data
+}

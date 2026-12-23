@@ -155,3 +155,50 @@ def test_creative_binding_roundtrip(tmp_path, monkeypatch):
     # 解绑
     assert material_analysis.set_creative_binding("u_x1", None) is None
     assert material_analysis.get_creative_binding("u_x1") is None
+
+
+def test_save_winning_patterns_knowledge_overwrites(tmp_path, monkeypatch):
+    """高效素材共性沉淀：写入知识库、关键词可路由、重复沉淀覆盖更新。"""
+    from app.core import knowledge
+
+    _fake_db(monkeypatch)
+    monkeypatch.setattr(material_performance, "_linked_materials", lambda: {})
+    monkeypatch.setattr(material_analysis, "_resolve_material", lambda _mid: None)
+    monkeypatch.setattr(knowledge, "KNOWLEDGE_DIR", tmp_path / "knowledge")
+    monkeypatch.setattr(knowledge, "PENDING_DIR", tmp_path / "knowledge" / "_pending")
+    knowledge.reload_knowledge()
+
+    result = material_performance.save_winning_patterns_knowledge(days=7, top_n=2)
+    assert result["ok"] is True
+    assert result["name"] == "auto_material_winning_patterns"
+    docs = knowledge.load_knowledge()
+    doc = next(d for d in docs if d.name == "auto_material_winning_patterns")
+    assert "高效素材共性" in doc.title
+    assert "投流素材共性" in doc.keywords
+    # 注入需求（brief）与 TOP 明细都进了正文
+    assert "按以上节奏生成" in doc.body
+    assert "| 1 | 口播-痛点开场 |" in doc.body
+
+    # 重复沉淀：覆盖更新同一条目，不堆积历史版本
+    again = material_performance.save_winning_patterns_knowledge(days=7, top_n=2)
+    assert again["ok"] is True
+    names = [d.name for d in knowledge.load_knowledge()]
+    assert names.count("auto_material_winning_patterns") == 1
+
+
+def test_save_winning_patterns_knowledge_without_data(monkeypatch):
+    """窗口内无满足门槛的创意时沉淀失败并给出原因，不写知识。"""
+
+    def empty(sql, max_rows=None):
+        if "max(stat_date)" in sql.lower():
+            return ["anchor"], [{"anchor": ANCHOR}]
+        if "from ad_stat" in sql.lower():
+            return ["creative_id"], []
+        if "from ad_creative" in sql.lower():
+            return ["creative_id"], list(CREATIVE_META.values())
+        return [], []
+
+    monkeypatch.setattr(material_performance.db, "execute_select", empty)
+    result = material_performance.save_winning_patterns_knowledge(days=7, top_n=8)
+    assert result["ok"] is False
+    assert result["reason"]

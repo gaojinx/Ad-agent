@@ -172,3 +172,63 @@ def test_plan_fatigue_groups_by_plan(fake_db):
     assert entry["title"] == "衰退中的口播"
     assert entry["stage"] == "declining"
     assert entry["roi_decay"] == 0.2
+
+
+# ---------------------------------------------------------------- 平台阈值分治
+def test_platform_threshold_override_and_fallback(monkeypatch):
+    from app.core import meta_store
+
+    metrics = {
+        "roi": {"threshold": 1.2, "platforms": {"douyin": {"threshold": 1.3}}},
+        "cpl": {"threshold": 120},
+    }
+    monkeypatch.setattr(meta_store, "load_metrics_config", lambda: metrics)
+    assert meta_store.platform_threshold("roi", "douyin") == 1.3
+    # 未覆盖的渠道 / 未配置 platforms 的指标都回退 None（调用方用全局线）
+    assert meta_store.platform_threshold("roi", "kuaishou") is None
+    assert meta_store.platform_threshold("cpl", "douyin") is None
+    assert meta_store.platform_threshold("roi", "") is None
+
+
+def test_build_suggestions_applies_channel_thresholds(fake_db, monkeypatch):
+    from app.core import meta_store
+
+    # 抖音 CPL 线收紧到 80：计划 10（抖音，CPL 116.7、ROI 2.2）会从「观察」变「降预算」
+    monkeypatch.setattr(
+        meta_store,
+        "load_metrics_config",
+        lambda: {
+            "roi": {"threshold": 1.2},
+            "cpl": {"threshold": 120, "platforms": {"douyin": {"threshold": 80}}},
+        },
+    )
+    result = budget_advice.build_suggestions(days=7)
+    by_plan = {item["plan_id"]: item for item in result["items"]}
+    # 抖音线生效：CPL 116.7 超过 80×1.3=104 → 降预算，理由里写明按抖音线
+    assert by_plan[10]["action"] == "reduce"
+    assert any("¥80" in reason for reason in by_plan[10]["reasons"])
+    # 快手未覆盖 → 全局 120 线，计划 11 依旧加预算（CPL 100 健康）
+    assert by_plan[11]["action"] == "scale"
+    # 返回结构透出抖音的平台生效线
+    assert result["platform_thresholds"]["douyin"] == {
+        "label": "抖音",
+        "roi_floor": 1.2,
+        "cpl_threshold": 80,
+    }
+
+
+def test_build_suggestions_without_platform_override_unchanged(fake_db, monkeypatch):
+    """不配 platforms 时与全局线行为一致，platform_thresholds 为空。"""
+    from app.core import meta_store
+
+    monkeypatch.setattr(
+        meta_store,
+        "load_metrics_config",
+        lambda: {"roi": {"threshold": 1.2}, "cpl": {"threshold": 120}},
+    )
+    result = budget_advice.build_suggestions(days=7)
+    by_plan = {item["plan_id"]: item for item in result["items"]}
+    # 无覆盖：与 test_build_suggestions_cross_downgrade_on_fatigue 相同的判定
+    assert by_plan[10]["action"] == "watch"
+    assert by_plan[11]["action"] == "scale"
+    assert result["platform_thresholds"] == {}
