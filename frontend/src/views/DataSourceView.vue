@@ -1,41 +1,46 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
-import { CircleCheck, Connection, Delete, EditPen, Plus, Refresh, RefreshLeft, Upload, View, WarningFilled } from '@element-plus/icons-vue'
+import { CircleCheck, Delete, EditPen, Plus, Refresh, RefreshLeft, Upload, View, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
+import McpPanel from '@/components/admin/McpPanel.vue'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
+import { handleSettingsAuthError as handleAuthError } from '@/utils/settingsAuth'
 
 import {
   checkDataQuality,
   cleanupAttachmentTables,
+  createBilibiliAuthorizeUrl,
   createMetricAlert,
   createTask,
   deleteImportedTable,
   deleteMetricAlert,
+  exchangeBilibiliCode,
   generateDemoData,
+  getBilibiliAccounts,
   getDataQuality,
   getImportHistory,
   getImportedTables,
-  getMcpServers,
   getMetricAlerts,
   getSettings,
   getTasks,
   importData,
   previewImportFile,
   previewImportedTable,
+  refreshBilibiliToken,
   runMetricAlerts,
   setTaskMode,
   testDbConnection,
-  testMcpServer,
   undoImportBatch,
-  updateMcpServers,
   updateMetricAlert,
   updateSettings,
   updateTask,
 } from '@/api'
-import { ApiError, setSettingsToken } from '@/api/http'
-import { useAuthStore } from '@/stores/auth'
+import type { BilibiliAccountsResult } from '@/api/bilibili'
+import { ApiError } from '@/api/http'
 import type {
   DataQualityResponse,
   DbTestResult,
@@ -46,8 +51,6 @@ import type {
   ImportPreviewQuality,
   ImportResult,
   ImportedTableItem,
-  McpServerProfile,
-  McpTestResult,
   MetricAlertPayload,
   MetricAlertRule,
   MetricAlertsOverview,
@@ -57,9 +60,52 @@ import type {
 } from '@/api/types'
 
 const settings = ref<SettingsResponse | null>(null)
+const mcpPanelRef = ref<InstanceType<typeof McpPanel> | null>(null)
+const route = useRoute()
+const router = useRouter()
+/** 数据源页按业务域拆分为子页签（M09）：连接配置 / 数据接入 / 巡检与告警 / MCP 服务 */
+type DataSourceSection = 'connect' | 'ingest' | 'alerts' | 'mcp'
+const DATA_SOURCE_SECTIONS: Array<{ key: DataSourceSection; label: string; hint: string }> = [
+  { key: 'connect', label: '连接配置', hint: '数据库连接、查询约束、巨量引擎 / 哔哩哔哩 API' },
+  { key: 'ingest', label: '数据接入', hint: '导入真实数据、模拟数据' },
+  { key: 'alerts', label: '巡检与告警', hint: '数据健康、指标异常巡检' },
+  { key: 'mcp', label: 'MCP 服务', hint: '内置工具目录、外部工具连接与测试' },
+]
+const activeSection = computed<DataSourceSection>(() => {
+  const wanted = typeof route.query.section === 'string' ? route.query.section : ''
+  return DATA_SOURCE_SECTIONS.some((item) => item.key === wanted)
+    ? (wanted as DataSourceSection)
+    : 'connect'
+})
+function selectSection(key: DataSourceSection): void {
+  void router.replace({ path: route.path, query: { ...route.query, section: key } })
+}
+
+const dsTabsEl = ref<HTMLElement | null>(null)
+const {
+  indicator: dsTabIndicator,
+  pulse: dsTabPulse,
+  measure: measureDsTabs,
+  pulseIndicator: pulseDsTab,
+  observe: observeDsTabs,
+} = useCapsuleIndicator(dsTabsEl, '.ds-section-tab.active')
+
+watch(activeSection, async () => {
+  await nextTick()
+  measureDsTabs()
+  pulseDsTab()
+})
+
+onMounted(() => {
+  observeDsTabs()
+  measureDsTabs()
+})
+
 const loading = ref(false)
 const saving = ref(false)
 const testingDb = ref(false)
+const batchTesting = ref(false)
+const mcpTestingName = ref('')
 let dbToast: { close: () => void } | null = null
 
 const form = reactive({
@@ -72,8 +118,97 @@ const form = reactive({
   oceanengine_access_token: '',
   oceanengine_advertiser_id: '',
   oceanengine_timeout_sec: 30,
+  bilibili_base_url: 'https://cm.bilibili.com',
+  bilibili_client_id: '',
+  bilibili_client_secret: '',
+  bilibili_redirect_uri: '',
+  bilibili_account_ids: '',
+  bilibili_subject_type: '',
+  bilibili_subject_id: '',
+  bilibili_scope: '',
+  bilibili_timeout_sec: 30,
+  bilibili_access_token: '',
+  bilibili_refresh_token: '',
 })
 const oeTokenClear = ref(false)
+const bilibiliSecretClear = ref(false)
+const bilibiliAccessTokenClear = ref(false)
+const bilibiliRefreshTokenClear = ref(false)
+const showBilibiliTokenInputs = ref(false)
+const bilibiliBusy = ref<'' | 'url' | 'exchange' | 'refresh' | 'accounts' | 'clear'>('')
+const bilibiliAuthorizeUrl = ref('')
+const bilibiliCodeInput = ref('')
+const bilibiliAccounts = ref<BilibiliAccountsResult | null>(null)
+const bilibiliAccountsError = ref('')
+
+const bilibiliAppConfigured = computed(() => {
+  const data = settings.value
+  return Boolean(
+    data?.bilibili_client_id && data?.bilibili_client_secret_configured && data?.bilibili_redirect_uri,
+  )
+})
+const bilibiliAuthorized = computed(() => {
+  const data = settings.value
+  return Boolean(data?.bilibili_access_token_configured || data?.bilibili_refresh_token_configured)
+})
+const bilibiliStatusText = computed(() => {
+  if (!bilibiliAppConfigured.value) return '未配置完整'
+  if (!bilibiliAuthorized.value) return '待授权'
+  return '已授权'
+})
+const bilibiliMissingFields = computed(() => {
+  const missing: string[] = []
+  if (!form.bilibili_client_id.trim()) missing.push('应用 ID')
+  if (!form.bilibili_client_secret.trim() && !settings.value?.bilibili_client_secret_configured) {
+    missing.push('应用密钥')
+  }
+  if (!form.bilibili_redirect_uri.trim()) missing.push('回调地址')
+  return missing
+})
+const bilibiliAccountCount = computed(() => {
+  const ids = form.bilibili_account_ids
+    .split(/[,，\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  return new Set(ids).size
+})
+
+function formatBilibiliTime(value?: string): string {
+  if (!value) return '未记录'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return value
+  return parsed.toLocaleString('zh-CN', { hour12: false })
+}
+
+function parseBilibiliAccountIds(raw: string): string[] {
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const token of raw.split(/[,，\s]+/)) {
+    const value = token.trim()
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    ids.push(value)
+  }
+  return ids
+}
+
+function isBilibiliAccountSelected(accountId: string | number): boolean {
+  return parseBilibiliAccountIds(form.bilibili_account_ids).includes(String(accountId))
+}
+
+function toggleBilibiliAccount(accountId: string | number): void {
+  const id = String(accountId)
+  const current = parseBilibiliAccountIds(form.bilibili_account_ids)
+  const next = current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+  form.bilibili_account_ids = next.join(',')
+}
+
+function fillAllBilibiliAccounts(): void {
+  const rows = bilibiliAccounts.value?.accounts || []
+  form.bilibili_account_ids = parseBilibiliAccountIds(
+    rows.map((item) => String(item.account_id)).join(','),
+  ).join(',')
+}
 
 const baseline = ref('')
 
@@ -102,7 +237,26 @@ function applySettings(data: SettingsResponse): void {
   form.oceanengine_access_token = ''
   form.oceanengine_advertiser_id = data.oceanengine_advertiser_id || ''
   form.oceanengine_timeout_sec = data.oceanengine_timeout_sec || 30
+  form.bilibili_base_url = data.bilibili_base_url || 'https://cm.bilibili.com'
+  form.bilibili_client_id = data.bilibili_client_id || ''
+  form.bilibili_client_secret = ''
+  form.bilibili_redirect_uri = data.bilibili_redirect_uri || ''
+  form.bilibili_account_ids = data.bilibili_account_ids || ''
+  form.bilibili_subject_type = data.bilibili_subject_type || ''
+  form.bilibili_subject_id = data.bilibili_subject_id || ''
+  form.bilibili_scope = data.bilibili_scope || ''
+  form.bilibili_timeout_sec = data.bilibili_timeout_sec || 30
+  form.bilibili_access_token = ''
+  form.bilibili_refresh_token = ''
   oeTokenClear.value = false
+  bilibiliSecretClear.value = false
+  bilibiliAccessTokenClear.value = false
+  bilibiliRefreshTokenClear.value = false
+  showBilibiliTokenInputs.value = false
+  bilibiliAuthorizeUrl.value = ''
+  bilibiliCodeInput.value = ''
+  bilibiliAccounts.value = null
+  bilibiliAccountsError.value = ''
   baseline.value = formSnapshot()
 }
 
@@ -122,31 +276,6 @@ async function load(): Promise<void> {
   }
 }
 
-/** 单机模式开启 SETTINGS_TOKEN 鉴权且令牌无效时，弹窗收集令牌并允许重试一次；账号模式 401 交给登录失效流程。 */
-async function handleAuthError(error: unknown): Promise<boolean> {
-  if (!(error instanceof ApiError) || error.status !== 401) return false
-  if (useAuthStore().authEnabled) return false
-  try {
-    const { value } = await ElMessageBox.prompt(
-      '后端已开启设置访问鉴权（SETTINGS_TOKEN），请输入访问令牌后重试。令牌仅保存在当前标签页。',
-      '需要访问令牌',
-      {
-        confirmButtonText: '确认',
-        cancelButtonText: '取消',
-        inputType: 'password',
-        inputPlaceholder: 'X-Settings-Token',
-      },
-    )
-    if (value?.trim()) {
-      setSettingsToken(value.trim())
-      return true
-    }
-  } catch {
-    /* 用户取消 */
-  }
-  return false
-}
-
 function validateForm(): string | null {
   if (form.sql_timeout_sec < 1 || form.sql_timeout_sec > 120) return '查询超时需在 1~120 秒之间'
   if (form.sql_max_rows < 1 || form.sql_max_rows > 5000) return '最大结果行数需在 1~5000 之间'
@@ -157,6 +286,21 @@ function validateForm(): string | null {
   if (oeBase && !/^https?:\/\//i.test(oeBase)) return '巨量引擎 API 地址需以 http:// 或 https:// 开头'
   if (form.oceanengine_timeout_sec < 5 || form.oceanengine_timeout_sec > 120) {
     return '巨量引擎请求超时需在 5~120 秒之间'
+  }
+  const biliBase = form.bilibili_base_url.trim()
+  if (biliBase && !/^https?:\/\//i.test(biliBase)) return '哔哩哔哩 MAPI 地址需以 http:// 或 https:// 开头'
+  if (form.bilibili_timeout_sec < 5 || form.bilibili_timeout_sec > 120) {
+    return '哔哩哔哩请求超时需在 5~120 秒之间'
+  }
+  const biliSubType = form.bilibili_subject_type.trim()
+  const biliSubId = form.bilibili_subject_id.trim()
+  if (Boolean(biliSubType) !== Boolean(biliSubId)) {
+    return '哔哩哔哩主体类型与主体 ID 需成对填写'
+  }
+  if (biliSubId && !/^\d+$/.test(biliSubId)) return '哔哩哔哩主体 ID 需为数字'
+  const biliAccountIds = parseBilibiliAccountIds(form.bilibili_account_ids)
+  if (biliAccountIds.some((id) => !/^\d+$/.test(id))) {
+    return '哔哩哔哩广告账户 ID 需为逗号分隔的数字'
   }
   return null
 }
@@ -180,7 +324,24 @@ async function save(silent = false): Promise<boolean> {
     oceanengine_base_url: form.oceanengine_base_url.trim() || 'https://ad.oceanengine.com',
     oceanengine_advertiser_id: form.oceanengine_advertiser_id.trim(),
     oceanengine_timeout_sec: form.oceanengine_timeout_sec,
+    bilibili_base_url: form.bilibili_base_url.trim() || 'https://cm.bilibili.com',
+    bilibili_client_id: form.bilibili_client_id.trim(),
+    bilibili_redirect_uri: form.bilibili_redirect_uri.trim(),
+    bilibili_account_ids: parseBilibiliAccountIds(form.bilibili_account_ids).join(','),
+    bilibili_subject_type: form.bilibili_subject_type.trim(),
+    bilibili_subject_id: form.bilibili_subject_id.trim(),
+    bilibili_scope: form.bilibili_scope.trim(),
+    bilibili_timeout_sec: form.bilibili_timeout_sec,
   }
+  const bilibiliSecret = form.bilibili_client_secret.trim()
+  if (bilibiliSecretClear.value) payload.bilibili_client_secret = '-'
+  else if (bilibiliSecret) payload.bilibili_client_secret = bilibiliSecret
+  const biliAccess = form.bilibili_access_token.trim()
+  if (bilibiliAccessTokenClear.value) payload.bilibili_access_token = '-'
+  else if (biliAccess) payload.bilibili_access_token = biliAccess
+  const biliRefresh = form.bilibili_refresh_token.trim()
+  if (bilibiliRefreshTokenClear.value) payload.bilibili_refresh_token = '-'
+  else if (biliRefresh) payload.bilibili_refresh_token = biliRefresh
   const oeToken = form.oceanengine_access_token.trim()
   if (oeTokenClear.value) payload.oceanengine_access_token = '-'
   else if (oeToken) payload.oceanengine_access_token = oeToken
@@ -200,6 +361,147 @@ async function save(silent = false): Promise<boolean> {
     return false
   } finally {
     saving.value = false
+  }
+}
+
+/* ---------- 哔哩哔哩 MAPI OAuth 授权与账户读取 ---------- */
+
+async function ensureBilibiliSaved(showWarning = true): Promise<boolean> {
+  if (!dirty.value) return true
+  const message = validateForm()
+  if (message) {
+    if (showWarning) ElMessage.warning(message)
+    return false
+  }
+  return save(true)
+}
+
+async function generateBilibiliAuthorizeUrl(): Promise<void> {
+  if (bilibiliBusy.value) return
+  if (!(await ensureBilibiliSaved())) return
+  if (!form.bilibili_client_id.trim()) {
+    ElMessage.warning('请先填写并保存哔哩哔哩 MAPI 应用 ID（client_id）')
+    return
+  }
+  if (!form.bilibili_redirect_uri.trim()) {
+    ElMessage.warning('请先填写并保存回调地址 redirect_uri')
+    return
+  }
+  bilibiliBusy.value = 'url'
+  try {
+    const result = await createBilibiliAuthorizeUrl({
+      redirect_uri: form.bilibili_redirect_uri.trim(),
+      scope: form.bilibili_scope.trim(),
+    })
+    bilibiliAuthorizeUrl.value = result.authorize_url
+    ElMessage.success('授权链接已生成，请打开链接完成授权')
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : '生成授权链接失败，请稍后重试')
+  } finally {
+    bilibiliBusy.value = ''
+  }
+}
+
+async function copyBilibiliAuthorizeUrl(): Promise<void> {
+  if (!bilibiliAuthorizeUrl.value) return
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(bilibiliAuthorizeUrl.value)
+    ElMessage.success('授权链接已复制')
+  } catch {
+    ElMessage.warning('复制失败，请手动选中链接复制')
+  }
+}
+
+function openBilibiliAuthorizeUrl(): void {
+  if (!bilibiliAuthorizeUrl.value) return
+  window.open(bilibiliAuthorizeUrl.value, '_blank', 'noopener,noreferrer')
+}
+
+async function submitBilibiliCode(): Promise<void> {
+  if (bilibiliBusy.value) return
+  const raw = bilibiliCodeInput.value.trim()
+  if (!raw) {
+    ElMessage.warning('请粘贴授权码或授权后的完整回调地址')
+    return
+  }
+  if (!(await ensureBilibiliSaved())) return
+  bilibiliBusy.value = 'exchange'
+  let authorized = false
+  try {
+    const result = await exchangeBilibiliCode(raw)
+    applySettings(await getSettings())
+    ElMessage.success(result.message || '授权成功，访问令牌与刷新令牌已保存')
+    authorized = true
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : '换取令牌失败，请检查授权码后重试')
+  } finally {
+    bilibiliBusy.value = ''
+  }
+  if (authorized) await loadBilibiliAccounts(true)
+}
+
+async function refreshBilibiliAuthorization(): Promise<void> {
+  if (bilibiliBusy.value) return
+  if (!(await ensureBilibiliSaved())) return
+  bilibiliBusy.value = 'refresh'
+  try {
+    const result = await refreshBilibiliToken()
+    applySettings(await getSettings())
+    ElMessage.success(result.message || '访问令牌已刷新')
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : '刷新令牌失败，请重新授权')
+  } finally {
+    bilibiliBusy.value = ''
+  }
+}
+
+async function loadBilibiliAccounts(silent = false): Promise<void> {
+  if (bilibiliBusy.value) return
+  if (!(await ensureBilibiliSaved())) return
+  bilibiliBusy.value = 'accounts'
+  bilibiliAccountsError.value = ''
+  try {
+    const result = await getBilibiliAccounts()
+    bilibiliAccounts.value = result
+    if (!result.accounts.length) {
+      const message = '当前授权范围内没有可用广告账户，请在 B站授权页勾选要授权的账户后重新授权'
+      bilibiliAccountsError.value = message
+      if (!silent) ElMessage.warning(message)
+    } else if (!silent) {
+      ElMessage.success(`已读取 ${result.accounts.length} 个授权广告账户`)
+    }
+  } catch (error) {
+    const message = error instanceof ApiError ? error.message : '读取授权账户失败，请稍后重试'
+    bilibiliAccountsError.value = message
+    if (!silent) ElMessage.error(message)
+  } finally {
+    bilibiliBusy.value = ''
+  }
+}
+
+async function clearBilibiliAuthorization(): Promise<void> {
+  if (bilibiliBusy.value) return
+  try {
+    await ElMessageBox.confirm(
+      '清除后需重新生成授权链接完成授权，确定清除已保存的 B站访问令牌与刷新令牌？',
+      '清除 B站授权',
+      { type: 'warning', confirmButtonText: '清除授权', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  if (!(await ensureBilibiliSaved())) return
+  bilibiliBusy.value = 'clear'
+  try {
+    applySettings(
+      await updateSettings({ bilibili_access_token: '-', bilibili_refresh_token: '-' }),
+    )
+    ElMessage.success('B站授权令牌已清除')
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : '清除授权失败，请稍后重试')
+  } finally {
+    bilibiliBusy.value = ''
   }
 }
 
@@ -320,7 +622,6 @@ async function runDataHealthCheck(): Promise<void> {
 
 onMounted(() => {
   void load()
-  void loadMcp()
   void loadImported()
   void loadDemoTask()
   void loadDataHealth()
@@ -1225,380 +1526,9 @@ async function undoImport(batch: ImportBatchItem): Promise<void> {
   }
 }
 
-/* ---------- MCP 外部工具 ---------- */
 
-const mcpServers = ref<McpServerProfile[]>([])
-const mcpLoading = ref(false)
-const mcpTestingName = ref('')
-const mcpTestResult = ref<{ name: string; result: McpTestResult } | null>(null)
-const batchTesting = ref(false)
-const mcpTestStatuses = ref<Record<string, McpTestResult>>({})
-
-const mcpEditorVisible = ref(false)
-const mcpEditingIndex = ref(-1)
-const mcpSaving = ref(false)
-const mcpDraft = reactive<McpServerProfile>({
-  name: '',
-  transport: 'stdio',
-  command: '',
-  args: [],
-  env: {},
-  url: '',
-  headers: {},
-  enabled: true,
-  timeout_sec: 30,
-  allowed_tools: [],
-})
-/** 列表型字段用多行文本编辑：一行一项 / KEY=VALUE */
-const mcpArgsText = ref('')
-const mcpEnvText = ref('')
-const mcpHeadersText = ref('')
-const mcpAllowedText = ref('')
-
-async function loadMcp(): Promise<void> {
-  mcpLoading.value = true
-  try {
-    mcpServers.value = (await getMcpServers()).items
-  } catch (error) {
-    if (!(await handleAuthError(error))) {
-      ElMessage.error(error instanceof Error ? error.message : 'MCP 服务加载失败')
-    }
-  } finally {
-    mcpLoading.value = false
-  }
-}
-
-/** 掩码值原样提交会把掩码存成真值：含 **** 的值提交空串，由后端继承旧密钥 */
-function stripMasked(value: string): string {
-  return value.includes('****') ? '' : value
-}
-
-function parseLines(text: string): string[] {
-  return text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-}
-
-function parseKeyValue(text: string): Record<string, string> {
-  const map: Record<string, string> = {}
-  for (const line of parseLines(text)) {
-    const index = line.indexOf('=')
-    if (index <= 0) continue
-    const key = line.slice(0, index).trim()
-    map[key] = stripMasked(line.slice(index + 1).trim())
-  }
-  return map
-}
-
-function formatKeyValue(map: Record<string, string>): string {
-  return Object.entries(map)
-    .map(([key, value]) => `${key}=${value}`)
-    .join('\n')
-}
-
-function resetMcpDraft(): void {
-  mcpDraft.name = ''
-  mcpDraft.transport = 'stdio'
-  mcpDraft.command = ''
-  mcpDraft.args = []
-  mcpDraft.env = {}
-  mcpDraft.url = ''
-  mcpDraft.headers = {}
-  mcpDraft.enabled = true
-  mcpDraft.timeout_sec = 30
-  mcpDraft.allowed_tools = []
-  mcpArgsText.value = ''
-  mcpEnvText.value = ''
-  mcpHeadersText.value = ''
-  mcpAllowedText.value = ''
-}
-
-function openAddMcp(): void {
-  mcpEditingIndex.value = -1
-  resetMcpDraft()
-  mcpEditorVisible.value = true
-}
-
-function openEditMcp(index: number): void {
-  const server = mcpServers.value[index]
-  if (!server) return
-  mcpEditingIndex.value = index
-  Object.assign(mcpDraft, JSON.parse(JSON.stringify(server)) as McpServerProfile)
-  mcpArgsText.value = server.args.join('\n')
-  mcpEnvText.value = formatKeyValue(server.env)
-  mcpHeadersText.value = formatKeyValue(server.headers)
-  mcpAllowedText.value = server.allowed_tools.join('\n')
-  mcpEditorVisible.value = true
-}
-
-/** 飞书官方 MCP（stdio）：拿到企业应用 App ID/Secret 后替换占位即可 */
-function fillFeishuTemplate(): void {
-  mcpDraft.name = mcpDraft.name || 'feishu'
-  mcpDraft.transport = 'stdio'
-  mcpDraft.command = 'npx'
-  mcpArgsText.value = ['-y', '@larksuiteoapi/lark-mcp', 'mcp', '-a', '<App ID>', '-s', '<App Secret>'].join('\n')
-  mcpEnvText.value = ''
-  ElMessage.info('已填入飞书模板：请到飞书开放平台创建企业应用，替换 <App ID> 与 <App Secret>')
-}
-
-/** 粘贴官方 mcp.json 片段（mcpServers / 单个 server 都支持）自动填表 */
-const mcpJsonText = ref('')
-const mcpJsonOpen = ref(false)
-
-function pickMcpConfig(raw: unknown): { name: string; conf: Record<string, unknown> } | null {
-  if (!raw || typeof raw !== 'object') return null
-  const root = raw as Record<string, unknown>
-  const servers = (root.mcpServers ?? root.servers) as Record<string, unknown> | undefined
-  if (servers && typeof servers === 'object' && !Array.isArray(servers)) {
-    const first = Object.keys(servers)[0]
-    const conf = first ? (servers[first] as Record<string, unknown>) : undefined
-    if (conf && typeof conf === 'object') return { name: first, conf }
-  }
-  if (typeof root.command === 'string' || typeof root.url === 'string') {
-    return { name: '', conf: root }
-  }
-  const firstKey = Object.keys(root)[0]
-  const value = firstKey ? root[firstKey] : undefined
-  if (value && typeof value === 'object') {
-    const conf = value as Record<string, unknown>
-    if (typeof conf.command === 'string' || typeof conf.url === 'string') {
-      return { name: firstKey, conf }
-    }
-  }
-  return null
-}
-
-function applyMcpJson(): void {
-  const raw = mcpJsonText.value.trim()
-  if (!raw) return
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    ElMessage.error('JSON 解析失败，请检查是否多粘贴了注释或逗号')
-    return
-  }
-  const picked = pickMcpConfig(parsed)
-  if (!picked) {
-    ElMessage.error('没找到 command 或 url 字段，这段内容不是 MCP 服务配置')
-    return
-  }
-  const { name, conf } = picked
-  if (name) mcpDraft.name = name
-  const url =
-    typeof conf.url === 'string'
-      ? conf.url
-      : typeof conf.serverUrl === 'string'
-        ? conf.serverUrl
-        : ''
-  const args = Array.isArray(conf.args) ? conf.args.map((item) => String(item)) : []
-  const env =
-    conf.env && typeof conf.env === 'object' ? (conf.env as Record<string, unknown>) : {}
-  const headers =
-    conf.headers && typeof conf.headers === 'object'
-      ? (conf.headers as Record<string, unknown>)
-      : {}
-  if (url) {
-    mcpDraft.transport = 'http'
-    mcpDraft.url = url
-    mcpHeadersText.value = formatKeyValue(
-      Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, String(value)])),
-    )
-  } else {
-    mcpDraft.transport = 'stdio'
-    mcpDraft.command = typeof conf.command === 'string' ? conf.command : ''
-    mcpArgsText.value = args.join('\n')
-    mcpEnvText.value = formatKeyValue(
-      Object.fromEntries(Object.entries(env).map(([key, value]) => [key, String(value)])),
-    )
-  }
-  if (!mcpDraft.name.trim()) mcpDraft.name = 'mcp'
-  mcpJsonOpen.value = false
-  mcpJsonText.value = ''
-  ElMessage.success(`已按 JSON 填好${name ? `「${name}」` : '配置'}，核对后保存即可`)
-}
-
-function validateMcpDraft(): string | null {
-  if (!mcpDraft.name.trim()) return '服务名称不能为空'
-  const duplicate = mcpServers.value.some(
-    (item, index) => index !== mcpEditingIndex.value && item.name === mcpDraft.name.trim(),
-  )
-  if (duplicate) return `服务名称重复：${mcpDraft.name.trim()}`
-  if (mcpDraft.transport === 'stdio' && !mcpDraft.command.trim()) return 'stdio 方式需要填写启动命令'
-  if (mcpDraft.transport === 'http' && !/^https?:\/\//i.test(mcpDraft.url.trim())) {
-    return 'HTTP 方式的地址需以 http:// 或 https:// 开头'
-  }
-  return null
-}
-
-async function saveMcp(): Promise<void> {
-  const message = validateMcpDraft()
-  if (message) {
-    ElMessage.warning(message)
-    return
-  }
-  mcpSaving.value = true
-  try {
-    const draft: McpServerProfile = {
-      ...mcpDraft,
-      name: mcpDraft.name.trim(),
-      command: mcpDraft.command.trim(),
-      args: parseLines(mcpArgsText.value),
-      env: parseKeyValue(mcpEnvText.value),
-      url: mcpDraft.url.trim(),
-      headers: parseKeyValue(mcpHeadersText.value),
-      allowed_tools: parseLines(mcpAllowedText.value),
-    }
-    const next = [...mcpServers.value]
-    if (mcpEditingIndex.value >= 0) {
-      // env/headers 只按编辑框内容提交：掩码项已由 parseKeyValue 转成空串（后端继承旧密钥），
-      // 被删除的键不能从 old 里合并回来——否则掩码字面量会被存成真密钥，且永远删不掉
-      next[mcpEditingIndex.value] = draft
-    } else {
-      next.push(draft)
-    }
-    mcpServers.value = (await updateMcpServers(next)).items
-    mcpEditorVisible.value = false
-    ElMessage.success('MCP 服务已保存')
-  } catch (error) {
-    if (!(await handleAuthError(error))) {
-      ElMessage.error(error instanceof ApiError ? error.message : '保存失败，请稍后重试')
-    }
-  } finally {
-    mcpSaving.value = false
-  }
-}
-
-async function removeMcp(index: number): Promise<void> {
-  const server = mcpServers.value[index]
-  if (!server) return
-  try {
-    await ElMessageBox.confirm(
-      `删除 MCP 服务「${server.name}」？删除后域外问题不再路由到该服务的工具。`,
-      '删除 MCP 服务',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
-  try {
-    const next = mcpServers.value.filter((_, i) => i !== index)
-    mcpServers.value = (await updateMcpServers(next)).items
-    ElMessage.success('已删除')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '删除失败')
-  }
-}
-
-async function toggleMcp(index: number): Promise<void> {
-  const next = [...mcpServers.value]
-  next[index] = { ...next[index], enabled: !next[index].enabled }
-  try {
-    mcpServers.value = (await updateMcpServers(next)).items
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '切换状态失败')
-  }
-}
-
-function rememberMcpTest(name: string, result: McpTestResult): void {
-  mcpTestStatuses.value = { ...mcpTestStatuses.value, [name]: result }
-}
-
-async function runMcpTest(index: number): Promise<void> {
-  const server = mcpServers.value[index]
-  if (!server) return
-  mcpTestingName.value = server.name
-  mcpTestResult.value = null
-  try {
-    const result = await testMcpServer(server.name)
-    rememberMcpTest(server.name, result)
-    mcpTestResult.value = { name: server.name, result }
-  } catch (error) {
-    if (!(await handleAuthError(error))) {
-      const result: McpTestResult = {
-        ok: false,
-        latency_ms: 0,
-        tools: [],
-        error: error instanceof Error ? error.message : '连接失败',
-      }
-      rememberMcpTest(server.name, result)
-      mcpTestResult.value = { name: server.name, result }
-    }
-  } finally {
-    mcpTestingName.value = ''
-  }
-}
-
-/** 一键测试数据库和全部启用的 MCP 服务，结果保留在每行状态里 */
-async function runAllTests(): Promise<void> {
-  if (batchTesting.value || mcpTestingName.value || testingDb.value || saving.value) return
-  const targets = mcpServers.value.filter((server) => server.enabled)
-
-  batchTesting.value = true
-  const failed: string[] = []
-  let passed = 0
-  try {
-    // 数据库测试读取后端已保存的配置；表单有改动时先静默保存
-    if (!settings.value || dirty.value) {
-      const saved = await save(true)
-      if (!saved) {
-        ElMessage.warning('数据库配置保存失败，已取消一键测试')
-        return
-      }
-    }
-
-    testingDb.value = true
-    try {
-      const dbResult = await testDbConnection()
-      if (dbResult.ok) passed += 1
-      else failed.push('数据库')
-    } catch {
-      failed.push('数据库')
-    } finally {
-      testingDb.value = false
-    }
-
-    for (const server of targets) {
-      mcpTestingName.value = server.name
-      try {
-        const result = await testMcpServer(server.name)
-        rememberMcpTest(server.name, result)
-        if (result.ok) passed += 1
-        else failed.push(server.name)
-      } catch (error) {
-        rememberMcpTest(server.name, {
-          ok: false,
-          latency_ms: 0,
-          tools: [],
-          error: error instanceof Error ? error.message : '连接失败',
-        })
-        failed.push(server.name)
-      }
-    }
-  } finally {
-    mcpTestingName.value = ''
-    testingDb.value = false
-    batchTesting.value = false
-  }
-
-  const total = 1 + targets.length
-  if (!failed.length) {
-    ElMessage({
-      type: 'success',
-      message: `已测试 ${total} 项服务（数据库 + MCP），全部通过`,
-      duration: 2600,
-      grouping: true,
-    })
-    return
-  }
-  ElMessage({
-    type: passed ? 'warning' : 'error',
-    message: `已测试 ${total} 项服务：${passed} 个通过，${failed.length} 个失败（${failed.join('、')}）`,
-    duration: 4600,
-    showClose: true,
-    grouping: true,
-  })
+async function ensureSavedForMcp(): Promise<boolean> {
+  return save(true)
 }
 </script>
 
@@ -1628,7 +1558,7 @@ async function runAllTests(): Promise<void> {
             title="测试数据库和全部启用的 MCP 服务"
             :loading="batchTesting"
             :disabled="batchTesting || Boolean(mcpTestingName) || testingDb || saving"
-            @click="runAllTests"
+            @click="mcpPanelRef?.runAllTests()"
           >
             一键测试
           </el-button>
@@ -1643,7 +1573,33 @@ async function runAllTests(): Promise<void> {
         </div>
       </header>
 
-      <el-form label-position="top" class="settings-form">
+      <div ref="dsTabsEl" class="mode-capsule ds-section-tabs" role="tablist" aria-label="数据源配置分组">
+        <span
+          class="mode-indicator"
+          :class="{ ready: dsTabIndicator.ready, moving: dsTabPulse }"
+          aria-hidden="true"
+          :style="{
+            width: `${dsTabIndicator.width}px`,
+            height: `${dsTabIndicator.height}px`,
+            transform: `translate(${dsTabIndicator.left}px, ${dsTabIndicator.top}px)`,
+          }"
+        ></span>
+        <button
+          v-for="item in DATA_SOURCE_SECTIONS"
+          :key="item.key"
+          type="button"
+          class="mode-btn ds-section-tab"
+          :class="{ active: activeSection === item.key }"
+          role="tab"
+          :aria-selected="activeSection === item.key"
+          :title="item.hint"
+          @click="selectSection(item.key)"
+        >
+          <span class="mode-btn-label">{{ item.label }}</span>
+        </button>
+      </div>
+
+      <el-form v-show="activeSection === 'connect'" label-position="top" class="settings-form">
         <div class="settings-columns">
           <section class="settings-card">
             <div class="settings-card-head">
@@ -1712,7 +1668,7 @@ async function runAllTests(): Promise<void> {
         </div>
       </el-form>
 
-      <section class="settings-card oceanengine-card">
+      <section v-show="activeSection === 'connect'" class="settings-card oceanengine-card">
         <div class="settings-card-head">
           <h2>巨量引擎 API</h2>
           <el-tag
@@ -1787,7 +1743,471 @@ async function runAllTests(): Promise<void> {
         </div>
       </section>
 
-      <section class="settings-card data-health-card">
+      <section v-show="activeSection === 'connect'" class="settings-card bilibili-card">
+        <div class="settings-card-head bilibili-head">
+          <div class="bilibili-head-main">
+            <span class="bilibili-mark" aria-hidden="true">B</span>
+            <div class="bilibili-head-text">
+              <div class="bilibili-title-line">
+                <h2>哔哩哔哩 MAPI</h2>
+                <el-tag size="small" :type="bilibiliAuthorized ? 'success' : 'warning'" effect="light">
+                  {{ bilibiliStatusText }}
+                </el-tag>
+              </div>
+              <div class="field-hint bilibili-intro">
+                <span>
+                  接入 B站商业化广告数据：填写应用凭据 → 完成 OAuth 授权 → 选择同步账户。还没有应用凭据？前往
+                  <a
+                    class="bilibili-doc-link"
+                    href="https://ad.bilibili.com/developer/onboard"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >B站商业化开发者中心</a>
+                  注册并创建应用。
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bilibili-progress" role="list" aria-label="哔哩哔哩 MAPI 接入进度">
+          <div
+            class="bilibili-progress-step"
+            :class="bilibiliMissingFields.length ? 'is-todo' : 'is-done'"
+            role="listitem"
+          >
+            <span class="bilibili-step-badge">{{ bilibiliMissingFields.length ? '1' : '✓' }}</span>
+            <div class="bilibili-step-text">
+              <div class="bilibili-step-title">填写应用凭据</div>
+              <div class="bilibili-step-desc">
+                {{
+                  bilibiliMissingFields.length
+                    ? `待填写：${bilibiliMissingFields.join('、')}`
+                    : '应用凭据已填写完整'
+                }}
+              </div>
+            </div>
+          </div>
+          <div
+            class="bilibili-progress-step"
+            :class="bilibiliAuthorized ? 'is-done' : bilibiliMissingFields.length ? '' : 'is-active'"
+            role="listitem"
+          >
+            <span class="bilibili-step-badge">{{ bilibiliAuthorized ? '✓' : '2' }}</span>
+            <div class="bilibili-step-text">
+              <div class="bilibili-step-title">完成 OAuth 授权</div>
+              <div class="bilibili-step-desc">
+                {{ bilibiliAuthorized ? '授权令牌已保存' : '生成授权链接并换取令牌' }}
+              </div>
+            </div>
+          </div>
+          <div
+            class="bilibili-progress-step"
+            :class="bilibiliAccountCount ? 'is-done' : bilibiliAuthorized ? 'is-active' : ''"
+            role="listitem"
+          >
+            <span class="bilibili-step-badge">{{ bilibiliAccountCount ? '✓' : '3' }}</span>
+            <div class="bilibili-step-text">
+              <div class="bilibili-step-title">选择同步账户</div>
+              <div class="bilibili-step-desc">
+                {{ bilibiliAccountCount ? `已指定 ${bilibiliAccountCount} 个账户` : '默认同步全部授权账户' }}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <el-form label-position="top" :model="form" class="bilibili-form">
+          <div class="settings-columns bilibili-columns">
+            <div class="bilibili-config-col">
+              <div class="bilibili-col-head">
+                <span class="bilibili-col-title">应用配置</span>
+                <span class="bilibili-col-note">回调地址需与开发者后台完全一致</span>
+              </div>
+            <el-form-item label="MAPI 地址">
+              <el-input
+                v-model="form.bilibili_base_url"
+                placeholder="https://cm.bilibili.com"
+                autocomplete="off"
+              />
+            </el-form-item>
+            <div class="form-grid">
+              <el-form-item label="应用 ID（Client ID）">
+                <el-input
+                  v-model="form.bilibili_client_id"
+                  placeholder="B站开发者后台创建应用后获得"
+                  maxlength="128"
+                  autocomplete="off"
+                />
+              </el-form-item>
+              <el-form-item label="应用密钥（Client Secret）">
+                <el-input
+                  v-model="form.bilibili_client_secret"
+                  type="password"
+                  show-password
+                  name="bilibili-client-secret"
+                  autocomplete="new-password"
+                  :placeholder="
+                    settings?.bilibili_client_secret_configured
+                      ? `已保存：${settings.bilibili_client_secret_masked || '****'}（留空不修改）`
+                      : 'B站开发者后台创建应用后获得'
+                  "
+                />
+                <div v-if="bilibiliSecretClear" class="field-hint">
+                  <span>保存后将清除已保存的应用密钥。</span>
+                </div>
+              </el-form-item>
+            </div>
+            <div v-if="settings?.bilibili_client_secret_configured" class="field-hint bilibili-secret-hint">
+              <span>
+                应用密钥仅保存在服务端并只回显掩码，留空保存不会覆盖。
+                <el-button link type="primary" size="small" @click="bilibiliSecretClear = !bilibiliSecretClear">
+                  {{ bilibiliSecretClear ? '取消清除' : '清除已保存密钥' }}
+                </el-button>
+              </span>
+            </div>
+            <el-form-item label="回调地址（redirect_uri）">
+              <el-input
+                v-model="form.bilibili_redirect_uri"
+                placeholder="需与 B站开发者后台配置完全一致，例如 https://你的域名/callback"
+                maxlength="500"
+                autocomplete="off"
+              />
+              <div class="field-hint">
+                <span>授权成功后浏览器会跳转到该地址；页面打不开也没关系，复制地址栏完整 URL 粘贴到右侧即可。</span>
+              </div>
+            </el-form-item>
+            <div class="form-grid">
+              <el-form-item label="权限范围（scope，可选）">
+                <el-input
+                  v-model="form.bilibili_scope"
+                  placeholder="留空按应用后台配置，例如 1,3"
+                  maxlength="512"
+                  autocomplete="off"
+                />
+              </el-form-item>
+              <el-form-item label="请求超时（秒）">
+                <el-input-number
+                  v-model="form.bilibili_timeout_sec"
+                  :min="5"
+                  :max="120"
+                  controls-position="right"
+                  class="full-width"
+                />
+              </el-form-item>
+            </div>
+            <div class="form-grid">
+              <el-form-item label="主体类型（可选）">
+                <el-select v-model="form.bilibili_subject_type" placeholder="自动读取授权主体" clearable>
+                  <el-option label="自动（按授权范围）" value="" />
+                  <el-option label="品牌银行组织（1）" value="1" />
+                  <el-option label="代理商（3）" value="3" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="主体 ID（可选）">
+                <el-input
+                  v-model="form.bilibili_subject_id"
+                  placeholder="可与主体类型搭配过滤授权账户"
+                  maxlength="64"
+                  autocomplete="off"
+                />
+              </el-form-item>
+            </div>
+          </div>
+          <div class="bilibili-auth-col">
+            <div class="bilibili-auth-panel">
+            <div class="bilibili-panel-head">
+                <div>
+                  <div class="bilibili-col-title">授权与令牌</div>
+                  <div class="bilibili-col-note">访问令牌约 24 小时，刷新令牌 30 天</div>
+                </div>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  @click="showBilibiliTokenInputs = !showBilibiliTokenInputs"
+                >
+                  {{ showBilibiliTokenInputs ? '收起手动填写' : '已有令牌？手动填写' }}
+                </el-button>
+              </div>
+
+              <div class="bilibili-token-grid">
+                <div
+                  class="bilibili-token-card"
+                  :class="{ configured: settings?.bilibili_access_token_configured }"
+                >
+                  <div class="bilibili-token-card-head">
+                    <span>访问令牌</span>
+                    <span class="bilibili-status-dot" aria-hidden="true"></span>
+                  </div>
+                  <div class="bilibili-token-value">
+                    {{
+                      settings?.bilibili_access_token_configured
+                        ? settings.bilibili_access_token_masked || '已保存'
+                        : '未配置'
+                    }}
+                  </div>
+                  <div class="bilibili-token-meta">
+                    到期：{{ formatBilibiliTime(settings?.bilibili_token_expires_at) }}
+                  </div>
+                </div>
+                <div
+                  class="bilibili-token-card"
+                  :class="{ configured: settings?.bilibili_refresh_token_configured }"
+                >
+                  <div class="bilibili-token-card-head">
+                    <span>刷新令牌</span>
+                    <span class="bilibili-status-dot" aria-hidden="true"></span>
+                  </div>
+                  <div class="bilibili-token-value">
+                    {{
+                      settings?.bilibili_refresh_token_configured
+                        ? settings.bilibili_refresh_token_masked || '已保存'
+                        : '未配置'
+                    }}
+                  </div>
+                  <div class="bilibili-token-meta">
+                    到期：{{ formatBilibiliTime(settings?.bilibili_refresh_expires_at) }}
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="showBilibiliTokenInputs" class="bilibili-manual-tokens">
+                <div class="field-hint">
+                  <span>完成 OAuth 授权后令牌会自动保存；仅在已持有令牌时需要手动填写。</span>
+                </div>
+                <div class="form-grid">
+                  <div class="bilibili-manual-field">
+                    <el-form-item label="访问令牌（Access Token）">
+                      <el-input
+                        v-model="form.bilibili_access_token"
+                        type="password"
+                        show-password
+                        name="bilibili-access-token"
+                        autocomplete="new-password"
+                        :placeholder="
+                          settings?.bilibili_access_token_configured
+                            ? `已保存：${settings.bilibili_access_token_masked || '****'}（留空不修改）`
+                            : '粘贴已有的访问令牌'
+                        "
+                      />
+                    </el-form-item>
+                    <div v-if="bilibiliAccessTokenClear" class="field-hint">
+                      <span>
+                        保存后将清除已保存令牌。
+                        <el-button link type="primary" size="small" @click="bilibiliAccessTokenClear = false">
+                          取消
+                        </el-button>
+                      </span>
+                    </div>
+                    <div v-else-if="settings?.bilibili_access_token_configured" class="field-hint">
+                      <span>
+                        留空保存不覆盖。
+                        <el-button link type="primary" size="small" @click="bilibiliAccessTokenClear = true">
+                          清除
+                        </el-button>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="bilibili-manual-field">
+                    <el-form-item label="刷新令牌（Refresh Token）">
+                      <el-input
+                        v-model="form.bilibili_refresh_token"
+                        type="password"
+                        show-password
+                        name="bilibili-refresh-token"
+                        autocomplete="new-password"
+                        :placeholder="
+                          settings?.bilibili_refresh_token_configured
+                            ? `已保存：${settings.bilibili_refresh_token_masked || '****'}（留空不修改）`
+                            : '用于自动刷新访问令牌'
+                        "
+                      />
+                    </el-form-item>
+                    <div v-if="bilibiliRefreshTokenClear" class="field-hint">
+                      <span>
+                        保存后将清除已保存令牌。
+                        <el-button link type="primary" size="small" @click="bilibiliRefreshTokenClear = false">
+                          取消
+                        </el-button>
+                      </span>
+                    </div>
+                    <div v-else-if="settings?.bilibili_refresh_token_configured" class="field-hint">
+                      <span>
+                        留空保存不覆盖。
+                        <el-button link type="primary" size="small" @click="bilibiliRefreshTokenClear = true">
+                          清除
+                        </el-button>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="bilibili-auth-actions">
+                <el-button
+                  type="primary"
+                  :loading="bilibiliBusy === 'url'"
+                  :disabled="!!bilibiliBusy"
+                  @click="generateBilibiliAuthorizeUrl"
+                >
+                  生成授权链接
+                </el-button>
+                <el-button
+                  :loading="bilibiliBusy === 'refresh'"
+                  :disabled="!!bilibiliBusy || !settings?.bilibili_refresh_token_configured"
+                  @click="refreshBilibiliAuthorization"
+                >
+                  刷新令牌
+                </el-button>
+                <el-button
+                  v-if="bilibiliAuthorized"
+                  link
+                  type="danger"
+                  :loading="bilibiliBusy === 'clear'"
+                  :disabled="!!bilibiliBusy"
+                  @click="clearBilibiliAuthorization"
+                >
+                  清除授权
+                </el-button>
+              </div>
+
+              <div v-if="bilibiliAuthorizeUrl" class="bilibili-auth-link">
+                <div class="bilibili-auth-link-head">
+                  <span class="bilibili-auth-link-title">授权链接已生成</span>
+                  <span class="bilibili-inline-actions">
+                    <el-button size="small" type="primary" plain @click="openBilibiliAuthorizeUrl">
+                      打开授权页
+                    </el-button>
+                    <el-button size="small" @click="copyBilibiliAuthorizeUrl">复制链接</el-button>
+                  </span>
+                </div>
+                <el-input
+                  :model-value="bilibiliAuthorizeUrl"
+                  type="textarea"
+                  :rows="2"
+                  resize="none"
+                  readonly
+                  class="bilibili-url-input"
+                />
+                <div class="field-hint">
+                  <span>打开授权页并登录 B站账号完成授权，然后把浏览器地址栏的完整 URL（含 code）复制到下方。</span>
+                </div>
+              </div>
+
+              <div class="bilibili-exchange">
+                <div class="bilibili-exchange-head">
+                  <span class="bilibili-exchange-title">粘贴授权结果</span>
+                  <span class="bilibili-pill">10 分钟内有效 · 仅可使用一次</span>
+                </div>
+                <el-input
+                  v-model="bilibiliCodeInput"
+                  type="textarea"
+                  :rows="3"
+                  resize="none"
+                  placeholder="粘贴授权后的完整回调 URL，或直接粘贴授权码 code"
+                />
+                <div class="bilibili-exchange-foot">
+                  <span class="field-hint"><span>换取成功后自动读取授权范围内的广告账户</span></span>
+                  <el-button
+                    type="primary"
+                    :loading="bilibiliBusy === 'exchange'"
+                    :disabled="!!bilibiliBusy"
+                    @click="submitBilibiliCode"
+                  >
+                    换取并保存令牌
+                  </el-button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bilibili-account-block">
+          <div class="bilibili-account-head">
+            <div class="bilibili-account-title-wrap">
+              <div class="bilibili-account-title">同步广告账户</div>
+              <div class="field-hint">
+                <span>留空表示同步当前授权范围内的全部账户；也可手动填写或勾选下方读取到的账户 ID（多个用逗号分隔）。</span>
+              </div>
+            </div>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :loading="bilibiliBusy === 'accounts'"
+              :disabled="!!bilibiliBusy || !bilibiliAuthorized"
+              @click="loadBilibiliAccounts()"
+            >
+              读取授权账户
+            </el-button>
+          </div>
+          <el-form-item label="广告账户 ID">
+            <el-input
+              v-model="form.bilibili_account_ids"
+              placeholder="逗号分隔，例如 123456,234567；留空同步全部授权账户"
+            />
+          </el-form-item>
+          <div v-if="bilibiliAccountsError" class="bilibili-accounts-error" role="alert">
+            {{ bilibiliAccountsError }}
+          </div>
+          <div v-if="bilibiliAccounts" class="bilibili-accounts-panel">
+            <div class="bilibili-accounts-summary">
+              <span>
+                授权主体 {{ bilibiliAccounts.subjects.length }} 个 · 授权账户 {{ bilibiliAccounts.count }} 个
+              </span>
+              <span v-if="bilibiliAccounts.accounts.length">
+                <el-button link type="primary" size="small" @click="fillAllBilibiliAccounts">
+                  全部填入
+                </el-button>
+                <el-button link type="primary" size="small" @click="form.bilibili_account_ids = ''">
+                  清空选择
+                </el-button>
+              </span>
+            </div>
+            <div v-if="bilibiliAccounts.subjects.length" class="bilibili-subjects">
+              <el-tag
+                v-for="subject in bilibiliAccounts.subjects"
+                :key="`${subject.subject_type}-${subject.subject_id}`"
+                size="small"
+                type="info"
+                effect="plain"
+              >
+                {{ subject.subject_name || `主体 ${subject.subject_id}` }}（{{
+                  String(subject.subject_type) === '1' ? '品牌银行组织' : '代理商'
+                }}）
+              </el-tag>
+            </div>
+            <div v-if="bilibiliAccounts.accounts.length" class="bilibili-account-list">
+              <button
+                v-for="account in bilibiliAccounts.accounts"
+                :key="String(account.account_id)"
+                type="button"
+                class="bilibili-account-item"
+                :class="{ selected: isBilibiliAccountSelected(account.account_id) }"
+                @click="toggleBilibiliAccount(account.account_id)"
+              >
+                <span class="bilibili-account-check">
+                  {{ isBilibiliAccountSelected(account.account_id) ? '✓' : '+' }}
+                </span>
+                <span class="bilibili-account-name">
+                  {{ account.account_name || `账户 ${account.account_id}` }}
+                </span>
+                <span class="bilibili-account-id">{{ account.account_id }}</span>
+              </button>
+            </div>
+            <div class="field-hint">
+              <span>勾选后请点击页面右上角「保存设置」；同步任务会按所选账户拉取每日投放报表。</span>
+            </div>
+          </div>
+        </div>
+        </el-form>
+        <div class="field-hint bilibili-footnote">
+          <span class="bilibili-footnote-dot" aria-hidden="true">i</span>
+          <span>访问令牌有效期约 24 小时，同步时会自动用刷新令牌续期并回写；刷新令牌 30 天未刷新会过期，请定期同步或手动刷新。</span>
+        </div>
+      </section>
+
+      <section v-show="activeSection === 'alerts'" class="settings-card data-health-card">
         <div class="settings-card-head">
           <div class="data-health-title">
             <h2>数据健康</h2>
@@ -1862,7 +2282,7 @@ async function runAllTests(): Promise<void> {
         </template>
       </section>
 
-      <section class="settings-card metric-alert-card">
+      <section v-show="activeSection === 'alerts'" class="settings-card metric-alert-card">
         <div class="settings-card-head">
           <div class="data-health-title">
             <h2>指标异常巡检</h2>
@@ -1958,7 +2378,7 @@ async function runAllTests(): Promise<void> {
         </template>
       </section>
 
-      <section class="settings-card import-card">
+      <section v-show="activeSection === 'ingest'" class="settings-card import-card">
         <div class="settings-card-head">
           <h2>导入真实数据</h2>
           <div class="import-head-actions">
@@ -2611,7 +3031,7 @@ async function runAllTests(): Promise<void> {
         </template>
       </el-dialog>
 
-      <section class="settings-card demo-card">
+      <section v-show="activeSection === 'ingest'" class="settings-card demo-card">
         <div class="settings-card-head">
           <h2>模拟数据</h2>
           <span class="muted">一键重建 90 天演示数据（固定种子可复现，埋 5 类可验证异常）</span>
@@ -2650,199 +3070,38 @@ async function runAllTests(): Promise<void> {
         </div>
       </section>
 
-      <section class="settings-card mcp-card">
-        <div class="settings-card-head">
-          <h2>MCP 外部工具</h2>
-          <span class="muted">域外问题自动路由：命中工具时调用飞书等外部服务取数</span>
-          <el-button
-            class="mcp-add-btn"
-            size="small"
-            type="primary"
-            plain
-            :icon="Plus"
-            :disabled="batchTesting"
-            @click="openAddMcp"
-          >
-            添加服务
-          </el-button>
-        </div>
 
-        <div v-loading="mcpLoading" class="mcp-list">
-          <div v-for="(server, index) in mcpServers" :key="server.name" class="mcp-row">
-            <div class="mcp-main">
-              <div class="mcp-name-line">
-                <span class="mcp-name">{{ server.name }}</span>
-                <el-tag size="small" effect="plain" round>
-                  {{ server.transport === 'stdio' ? '本地进程' : '远程 HTTP' }}
-                </el-tag>
-                <el-tag
-                  size="small"
-                  :type="server.enabled ? 'success' : 'info'"
-                  effect="light"
-                >
-                  {{ server.enabled ? '启用中' : '已停用' }}
-                </el-tag>
-                <span
-                  v-if="mcpTestStatuses[server.name]"
-                  class="mcp-status"
-                  :class="mcpTestStatuses[server.name].ok ? 'ok' : 'bad'"
-                >
-                  {{
-                    mcpTestStatuses[server.name].ok
-                      ? `测试通过 · ${mcpTestStatuses[server.name].latency_ms} ms`
-                      : '测试失败'
-                  }}
-                </span>
-              </div>
-              <p class="mcp-desc" :title="server.transport === 'stdio' ? `${server.command} ${server.args.join(' ')}` : server.url">
-                {{ server.transport === 'stdio' ? `${server.command} ${server.args.join(' ')}` : server.url }}
-              </p>
-            </div>
-            <div class="mcp-actions">
-              <el-button
-                size="small"
-                :loading="mcpTestingName === server.name"
-                :disabled="batchTesting"
-                @click="runMcpTest(index)"
-              >
-                <el-icon><Connection /></el-icon>测试
-              </el-button>
-              <el-button size="small" :disabled="batchTesting" @click="toggleMcp(index)">
-                {{ server.enabled ? '停用' : '启用' }}
-              </el-button>
-              <el-button
-                size="small"
-                :icon="EditPen"
-                :disabled="batchTesting"
-                @click="openEditMcp(index)"
-              />
-              <el-button
-                size="small"
-                :icon="Delete"
-                type="danger"
-                plain
-                :disabled="batchTesting"
-                @click="removeMcp(index)"
-              />
-            </div>
-          </div>
-          <p v-if="!mcpServers.length && !mcpLoading" class="muted mcp-empty">
-            暂无 MCP 服务，添加后可调用外部工具取数。
-          </p>
-        </div>
-
-        <div v-if="mcpTestResult" class="mcp-test-result" :class="mcpTestResult.result.ok ? 'ok' : 'bad'">
-          <template v-if="mcpTestResult.result.ok">
-            <strong>「{{ mcpTestResult.name }}」连接成功 · {{ mcpTestResult.result.latency_ms }} ms · {{ mcpTestResult.result.tools.length }} 个工具</strong>
-            <ul class="mcp-tool-list">
-              <li v-for="tool in mcpTestResult.result.tools" :key="tool.name">
-                <code>{{ tool.name }}</code>
-                <span class="muted">{{ tool.description || '（无描述）' }}</span>
-              </li>
-            </ul>
-          </template>
-          <template v-else>
-            <strong>「{{ mcpTestResult.name }}」连接失败</strong>
-            <p class="muted">{{ mcpTestResult.result.error }}</p>
-          </template>
-        </div>
-      </section>
+      <McpPanel
+        ref="mcpPanelRef"
+        v-show="activeSection === 'mcp'"
+        :active="activeSection === 'mcp'"
+        :busy="saving || testingDb"
+        :ensure-saved="ensureSavedForMcp"
+        v-model:db-testing="testingDb"
+        v-model:batch-testing="batchTesting"
+        v-model:mcp-testing-name="mcpTestingName"
+      />
     </div>
 
-    <el-dialog
-      v-model="mcpEditorVisible"
-      :title="mcpEditingIndex >= 0 ? '编辑 MCP 服务' : '添加 MCP 服务'"
-      width="620px"
-      append-to-body
-    >
-      <el-form label-position="top" class="mcp-editor">
-        <el-form-item>
-          <div class="mcp-templates">
-            <span class="muted">快速模板：</span>
-            <el-button size="small" @click="fillFeishuTemplate">飞书（官方 lark-mcp）</el-button>
-            <el-button size="small" @click="mcpJsonOpen = !mcpJsonOpen">粘贴 mcp.json</el-button>
-          </div>
-          <div v-if="mcpJsonOpen" class="mcp-json-import">
-            <el-input
-              v-model="mcpJsonText"
-              type="textarea"
-              :rows="5"
-              placeholder='{"mcpServers":{"feishu":{"command":"npx","args":["-y","@larksuiteoapi/lark-mcp"],"env":{"APP_ID":"..."}}}}'
-            />
-            <div class="mcp-json-actions">
-              <el-button size="small" type="primary" @click="applyMcpJson">解析填充</el-button>
-              <el-button size="small" @click="mcpJsonOpen = false">取消</el-button>
-            </div>
-          </div>
-        </el-form-item>
-        <div class="form-grid">
-          <el-form-item label="服务名称">
-            <el-input v-model="mcpDraft.name" maxlength="64" placeholder="如 feishu" />
-          </el-form-item>
-          <el-form-item label="连接方式">
-            <el-select v-model="mcpDraft.transport" class="full-width">
-              <el-option label="stdio（本地命令）" value="stdio" />
-              <el-option label="HTTP（远程端点）" value="http" />
-            </el-select>
-          </el-form-item>
-        </div>
 
-        <template v-if="mcpDraft.transport === 'stdio'">
-          <el-form-item label="启动命令">
-            <el-input v-model="mcpDraft.command" placeholder="如 npx 或 python 的绝对路径" />
-          </el-form-item>
-          <el-form-item label="命令参数（每行一个）">
-            <el-input
-              v-model="mcpArgsText"
-              type="textarea"
-              :rows="4"
-              placeholder="-y&#10;@larksuiteoapi/lark-mcp&#10;mcp&#10;-a <App ID>&#10;-s <App Secret>"
-            />
-          </el-form-item>
-          <el-form-item label="环境变量（KEY=VALUE，每行一个；密钥保存后只显示掩码，不改则沿用）">
-            <el-input v-model="mcpEnvText" type="textarea" :rows="2" placeholder="APP_SECRET=xxx" />
-          </el-form-item>
-        </template>
-
-        <template v-else>
-          <el-form-item label="服务地址">
-            <el-input v-model="mcpDraft.url" placeholder="https://example.com/mcp" />
-          </el-form-item>
-          <el-form-item label="请求头（KEY=VALUE，每行一个；令牌保存后只显示掩码，不改则沿用）">
-            <el-input v-model="mcpHeadersText" type="textarea" :rows="2" placeholder="Authorization=Bearer xxx" />
-          </el-form-item>
-        </template>
-
-        <div class="form-grid">
-          <el-form-item label="调用超时（秒）">
-            <el-input-number
-              v-model="mcpDraft.timeout_sec"
-              :min="5"
-              :max="120"
-              controls-position="right"
-              class="full-width"
-            />
-          </el-form-item>
-          <el-form-item label="启用状态">
-            <el-switch v-model="mcpDraft.enabled" active-text="启用" />
-          </el-form-item>
-        </div>
-
-        <el-form-item label="允许的工具（每行一个名称；留空表示全部允许）">
-          <el-input v-model="mcpAllowedText" type="textarea" :rows="2" placeholder="留空允许全部" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="mcpEditorVisible = false">取消</el-button>
-        <el-button type="primary" :loading="mcpSaving" @click="saveMcp">
-          {{ mcpEditingIndex >= 0 ? '保存' : '添加' }}
-        </el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.ds-section-tabs {
+  margin-bottom: 16px;
+}
+
+.ds-section-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ds-section-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .wizard-platform {
   font-size: 12px;
   border-radius: 999px;
@@ -2855,5 +3114,563 @@ async function runAllTests(): Promise<void> {
 .wizard-platform.detected {
   color: var(--success);
   border-color: color-mix(in srgb, var(--success) 40%, transparent);
+}
+
+.bilibili-card {
+  margin-bottom: 16px;
+}
+
+.bilibili-head {
+  align-items: flex-start;
+  margin-bottom: 12px;
+}
+
+.bilibili-head-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bilibili-mark {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 11px;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 26%, transparent);
+}
+
+.bilibili-head-text {
+  min-width: 0;
+}
+
+.bilibili-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bilibili-title-line h2 {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.bilibili-intro {
+  margin: 4px 0 0;
+  line-height: 1.55;
+}
+
+.bilibili-doc-link {
+  color: var(--el-color-primary);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.bilibili-doc-link:hover {
+  text-decoration: underline;
+}
+
+.bilibili-progress {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--el-color-primary) 2.5%, transparent);
+  overflow: hidden;
+}
+
+.bilibili-progress-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 14px;
+}
+
+.bilibili-progress-step + .bilibili-progress-step {
+  border-left: 1px solid var(--border);
+}
+
+.bilibili-step-badge {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  border: 1px solid transparent;
+  transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+}
+
+.bilibili-progress-step.is-active .bilibili-step-badge {
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+  border-color: color-mix(in srgb, var(--el-color-primary) 35%, transparent);
+}
+
+.bilibili-progress-step.is-todo .bilibili-step-badge {
+  color: var(--el-color-warning);
+  background: color-mix(in srgb, var(--el-color-warning) 14%, transparent);
+  border-color: color-mix(in srgb, var(--el-color-warning) 35%, transparent);
+}
+
+.bilibili-progress-step.is-done .bilibili-step-badge {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  border-color: color-mix(in srgb, var(--success) 32%, transparent);
+}
+
+.bilibili-step-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.bilibili-step-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.bilibili-step-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.bilibili-progress-step.is-todo .bilibili-step-desc {
+  color: var(--el-color-warning);
+}
+
+.bilibili-form {
+  margin: 0;
+}
+
+.bilibili-columns {
+  margin-bottom: 0;
+}
+
+.bilibili-config-col,
+.bilibili-auth-col {
+  min-width: 0;
+}
+
+.bilibili-col-head,
+.bilibili-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.bilibili-panel-head {
+  align-items: flex-start;
+}
+
+.bilibili-col-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.bilibili-col-note {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.bilibili-form :deep(.el-form-item) {
+  margin-bottom: 14px;
+}
+
+.bilibili-form :deep(.el-form-item__label) {
+  margin-bottom: 6px;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.bilibili-secret-hint {
+  margin: -8px 0 12px;
+}
+
+.bilibili-auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--el-color-primary) 3%, transparent);
+}
+
+.bilibili-token-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.bilibili-token-card {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card, transparent);
+}
+
+.bilibili-token-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.bilibili-status-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
+}
+
+.bilibili-token-card.configured .bilibili-status-dot {
+  background: var(--success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 16%, transparent);
+}
+
+.bilibili-token-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.bilibili-token-card:not(.configured) .bilibili-token-value {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.bilibili-token-meta {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.bilibili-manual-tokens {
+  padding: 10px 12px 0;
+  border: 1px dashed color-mix(in srgb, var(--el-color-primary) 35%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--el-color-primary) 3%, transparent);
+}
+
+.bilibili-manual-tokens > .field-hint {
+  margin: 0 0 8px;
+}
+
+.bilibili-manual-field {
+  min-width: 0;
+}
+
+.bilibili-manual-field > .field-hint {
+  margin: -8px 0 10px;
+  font-size: 11.5px;
+}
+
+.bilibili-auth-actions,
+.bilibili-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bilibili-auth-link {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 26%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--el-color-primary) 5%, transparent);
+}
+
+.bilibili-auth-link-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bilibili-auth-link-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.bilibili-url-input :deep(.el-textarea__inner) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.bilibili-exchange {
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.bilibili-exchange-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bilibili-exchange-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.bilibili-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+}
+
+.bilibili-exchange-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bilibili-exchange-foot .field-hint {
+  flex: 1 1 180px;
+  margin-top: 0;
+}
+
+.bilibili-account-block {
+  margin-top: 2px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--el-color-primary) 2%, transparent);
+}
+
+.bilibili-account-block :deep(.el-form-item) {
+  margin-bottom: 0;
+}
+
+.bilibili-account-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.bilibili-account-title-wrap {
+  min-width: 0;
+}
+
+.bilibili-account-title {
+  font-size: 13px;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
+.bilibili-accounts-error {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--el-color-danger);
+  background: color-mix(in srgb, var(--el-color-danger) 8%, transparent);
+}
+
+.bilibili-accounts-panel {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card, transparent);
+}
+
+.bilibili-accounts-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.bilibili-subjects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bilibili-account-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.bilibili-account-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card, transparent);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease;
+}
+
+.bilibili-account-item:hover {
+  border-color: var(--el-color-primary);
+}
+
+.bilibili-account-item.selected {
+  border-color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+}
+
+.bilibili-account-check {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
+}
+
+.bilibili-account-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.bilibili-account-id {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bilibili-footnote {
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  background: color-mix(in srgb, var(--el-color-primary) 4%, transparent);
+}
+
+.bilibili-footnote-dot {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+  font-style: normal;
+  line-height: 1;
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+}
+
+@media (max-width: 720px) {
+  .bilibili-progress {
+    grid-template-columns: 1fr;
+  }
+
+  .bilibili-progress-step + .bilibili-progress-step {
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+
+  .bilibili-token-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .bilibili-progress-step {
+    padding: 10px 12px;
+  }
+
+  .bilibili-account-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .bilibili-exchange-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 </style>

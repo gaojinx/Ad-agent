@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import { Aim, Bell, Delete, EditPen, Plus, Refresh } from '@element-plus/icons-vue'
 import type { EChartsCoreOption } from 'echarts/core'
@@ -10,6 +11,8 @@ import {
   deleteTarget,
   getBudgetSuggestions,
   getDashboardSummary,
+  searchPlans,
+  submitSuggestionAction,
   getDigestOverview,
   getTargetsOverview,
   getTargetTrend,
@@ -18,12 +21,15 @@ import {
   sendDigestNow,
   updateTarget,
 } from '@/api'
+import type { PlanOption } from '@/api/chat'
 import type {
   Anomaly,
+  AnalysisContext,
   DashboardSummary,
   DigestOverview,
   DigestResult,
   KpiItem,
+  PlanStat,
   TargetEvaluation,
   TargetItem,
   TargetPayload,
@@ -36,14 +42,22 @@ import EChart from '@/components/charts/EChart.vue'
 import ExportMenu from '@/components/common/ExportMenu.vue'
 import RollingNumber from '@/components/common/RollingNumber.vue'
 import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
+import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { usePreferencesStore } from '@/stores/preferences'
 import { useThemeStore } from '@/stores/theme'
 import { tooltipAboveCursor } from '@/utils/chartTooltip'
+import { can, capabilityReason } from '@/utils/permissions'
 
 const themeStore = useThemeStore()
 const chatStore = useChatStore()
+const authStore = useAuthStore()
 const preferences = usePreferencesStore()
+const route = useRoute()
+const router = useRouter()
+/* 目标 / 简报写接口要求管理员（M05）：普通用户看板只读，按钮禁用并说明原因 */
+const canManageTargets = computed(() => can(authStore, 'targetManage'))
+const canManageDigest = computed(() => can(authStore, 'digestManage'))
 const skin = computed(() => {
   const dark = themeStore.resolved === 'dark'
   return {
@@ -118,6 +132,67 @@ async function loadAdvice(): Promise<void> {
     adviceLoading.value = false
   }
 }
+
+/* 预算建议接入建议级采纳闭环（M02）：与回答卡片里的建议共用同一套记录 */
+const adviceActionBusy = ref('')
+
+/** 预算建议的验证指标：降预算/观察看 CPL 是否回落，加预算看 ROI 是否维持 */
+/** 预算建议的验证指标：降预算/观察看 CPL 是否回落，加预算看 ROI 是否维持 */
+function adviceMetric(item: BudgetSuggestion): string {
+  if (item.action === 'reduce') return 'cpl'
+  if (item.action === 'scale') return 'roi'
+  return 'roi'
+}
+
+async function onAdviceAction(item: BudgetSuggestion, action: 'adopted' | 'ignored'): Promise<void> {
+  const busyKey = `${item.plan_id}:${action}`
+  if (adviceActionBusy.value) return
+  adviceActionBusy.value = busyKey
+  try {
+    await submitSuggestionAction({
+      suggestion_id: '',
+      question: '今日预算建议',
+      label: `${item.action_label}·${item.plan_name}`,
+      suggestion_text: `计划「${item.plan_name}」${item.action_label}：${(item.reasons || []).slice(0, 2).join('；')}`,
+      origin: 'dashboard',
+      status: action,
+      target_object: item.plan_name,
+      metric: adviceMetric(item),
+      date_start: item.date_start,
+      date_end: item.date_end,
+    })
+    if (action === 'ignored') {
+      ElMessage.success('已忽略这条预算建议')
+    } else {
+      ElMessage.success(`已采纳「${item.plan_name}」${item.action_label}：7 天后可在建议明细里回访核对指标`)
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '建议动作记录失败')
+  } finally {
+    adviceActionBusy.value = ''
+  }
+}
+
+/** 查看依据：完整理由、影响与阈值口径 */
+const adviceDetail = ref<BudgetSuggestion | null>(null)
+
+/** 从预算建议定位到计划明细中的对应计划（M13） */
+function locatePlan(planName: string): void {
+  if (!planName) return
+  planChannel.value = 'all'
+  planSearch.value = planName
+  adviceDetail.value = null
+  void nextTick(() => {
+    document.getElementById('dashboard-plan-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+const adviceDetailVisible = computed({
+  get: () => adviceDetail.value !== null,
+  set: (value: boolean) => {
+    if (!value) return
+    adviceDetail.value = null
+  },
+})
 
 async function load(): Promise<void> {
   // 刚切到自定义、还没选日期时不要拿旧区间/预设天数去查
@@ -223,16 +298,53 @@ function formatUpdated(iso: string): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${time}`
 }
 
+/** 全局搜索跳转（M12）：?plan=<计划名> 过滤计划明细并滚动定位 */
+function focusPlanFromQuery(): void {
+  const plan = typeof route.query.plan === 'string' ? route.query.plan.trim() : ''
+  if (!plan) return
+  planSearch.value = plan
+  planChannel.value = 'all'
+  void nextTick(() => {
+    document.getElementById('dashboard-plan-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+/** 从通知跳转（M06）：?digest=1 打开简报正文；?target=<id> 打开对应目标的趋势图 */
+function openFromRouteQuery(): void {
+  if (route.query.digest === '1') {
+    void openDigest()
+    return
+  }
+  const targetId = typeof route.query.target === 'string' ? route.query.target : ''
+  if (!targetId) return
+  const item = (summary.value?.targets || []).find((target) => target.id === targetId)
+  if (item) {
+    void openTargetTrend(item)
+  } else {
+    targetManageVisible.value = true
+    void loadTargetOptions()
+  }
+}
+
 onMounted(() => {
   restoreView()
   void nextTick(() => {
     viewRestoring = false
   })
-  void load()
+  void load().then(() => {
+    openFromRouteQuery()
+    focusPlanFromQuery()
+  })
   void loadAdvice()
   void loadTargetOptions()
   void loadDigestBadge()
 })
+
+// 从通知中心点击已打开看板的简报 / 目标通知时，路由复用同一组件也要响应 query 变化（M06）
+watch(
+  () => [route.query.digest, route.query.target],
+  () => openFromRouteQuery(),
+)
 
 const kpis = computed<KpiItem[]>(() => summary.value?.kpis ?? [])
 const trend = computed(() => summary.value?.trend ?? [])
@@ -253,23 +365,58 @@ const anomalies = computed<Anomaly[]>(() =>
   })),
 )
 
-/** KPI 卡片点击下钻：跳到问数页，把问题填进输入框，由用户确认发送 */
+/** KPI 卡片点击下钻：跳到问数页，把问题填进输入框，由用户确认发送。
+ *  问题时间跟随看板当前区间（近 N 天 / 自定义起止日期），不再固定写「最近 7 天」（M01）。 */
 const KPI_DRILL_QUESTIONS: Record<string, string> = {
-  cost: '最近 7 天各渠道的消耗对比',
-  leads: '最近 7 天线索数最多的 5 个计划',
-  cpl: '最近 7 天线索成本最高的 5 个计划',
-  roi: '最近 7 天投产比最低的 5 个计划',
-  ctr: '最近 7 天点击率最低的 5 个计划',
-  cvr: '最近 7 天转化率最低的 5 个计划',
+  cost: '{range}各渠道的消耗对比',
+  leads: '{range}线索数最多的 5 个计划',
+  cpl: '{range}线索成本最高的 5 个计划',
+  roi: '{range}投产比最低的 5 个计划',
+  ctr: '{range}点击率最低的 5 个计划',
+  cvr: '{range}转化率最低的 5 个计划',
+}
+
+/** 下钻问题的时间表述：预设天数 →「近 N 天」；自定义区间 →「起 到 止 期间」 */
+const drillRangeLabel = computed(() => {
+  if (custom.value && customRange.value) {
+    const [start, end] = customRange.value
+    if (start && end) return start === end ? `${start}当天` : `${start} 到 ${end} 期间`
+  }
+  return `近 ${days.value} 天`
+})
+
+/** 看板下钻携带的分析上下文：与页面当前统计范围/筛选一致，问题不带时间表达时后端按它统计（M01） */
+function drillContext(planName?: string, planChannelValue?: string): AnalysisContext {
+  const context: AnalysisContext = { data_source: 'ad_stat' }
+  const start = summary.value?.start_date || ''
+  const end = summary.value?.end_date || ''
+  if (start && end) {
+    context.date_start = start
+    context.date_end = end
+  }
+  if (planName) context.plan = planName
+  if (planChannelValue) context.channel = planChannelValue
+  return context
 }
 
 function drillKpi(kpi: KpiItem): void {
-  const question = KPI_DRILL_QUESTIONS[kpi.key]
-  if (question) chatStore.navigateCompose(question)
+  const template = KPI_DRILL_QUESTIONS[kpi.key]
+  if (!template) return
+  chatStore.navigateCompose(template.replace('{range}', drillRangeLabel.value), drillContext())
 }
 
 function drillPlan(planName: string): void {
-  if (planName) chatStore.navigateCompose(`近 7 天计划「${planName}」的每日消耗和线索成本趋势`)
+  if (!planName) return
+  const channel = plans.value.find((item) => item.plan_name === planName)?.channel
+  chatStore.navigateCompose(
+    `${drillRangeLabel.value}计划「${planName}」的每日消耗和线索成本趋势`,
+    drillContext(planName, channel),
+  )
+}
+
+/** 异常项下钻同样携带当前统计范围；异常对象已在问题文本里（M01） */
+function drillAnomaly(question: string): void {
+  chatStore.navigateCompose(question, drillContext())
 }
 
 const rangeText = computed(() => {
@@ -359,6 +506,46 @@ const filteredPlans = computed(() => {
   )
 })
 
+/** 图表 ↔ 明细表联动（M13）：点击图表筛选明细表，点击明细行在图表中高亮 */
+const highlightedPlan = ref('')
+
+function scrollToPlanDetail(): void {
+  void nextTick(() => {
+    document.getElementById('dashboard-plan-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+function onChannelChartClick(params: Record<string, unknown>): void {
+  const label = String(params.name || '')
+  const match = channels.value.find((item) => item.label === label || item.channel === label)
+  if (!match) return
+  planChannel.value = planChannel.value === match.channel ? 'all' : match.channel
+  planSearch.value = ''
+  scrollToPlanDetail()
+}
+
+function onPlanChartClick(params: Record<string, unknown>): void {
+  const name = String(params.name || '')
+  if (!name) return
+  planSearch.value = planSearch.value === name ? '' : name
+  planChannel.value = 'all'
+  scrollToPlanDetail()
+}
+
+function onPlanRowClick(row: PlanStat): void {
+  highlightedPlan.value = highlightedPlan.value === row.plan_name ? '' : row.plan_name
+}
+
+function onPlanRowClass({ row }: { row: PlanStat }): string {
+  return row.plan_name === highlightedPlan.value ? 'plan-row-active' : ''
+}
+
+function clearPlanFilters(): void {
+  planSearch.value = ''
+  planChannel.value = 'all'
+  highlightedPlan.value = ''
+}
+
 function fmtNum(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined) return '—'
   return value.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
@@ -400,6 +587,8 @@ function deltaText(kpi: KpiItem): string {
 
 function deltaClass(kpi: KpiItem): string {
   if (kpi.delta === null || kpi.delta === 0) return 'flat'
+  // 消耗是预算执行指标，涨跌用中性色表达，避免「消耗上涨标绿」误导投放判断
+  if (kpi.key === 'cost') return 'flat'
   const rising = kpi.delta > 0
   const good = (kpi.good_when === 'up') === rising
   return good ? 'good' : 'bad'
@@ -571,8 +760,16 @@ const planOption = computed<EChartsCoreOption>(() => ({
     {
       type: 'bar',
       barWidth: 14,
-      data: plans.value.map((item) => Math.round(item.cost)),
-      itemStyle: { color: skin.value.blue, borderRadius: [0, 7, 7, 0] },
+      data: plans.value.map((item) => ({
+        value: Math.round(item.cost),
+        itemStyle: {
+          color: skin.value.blue,
+          borderRadius: [0, 7, 7, 0],
+          // 明细表点击行时高亮对应计划，其余柱条淡化
+          opacity:
+            highlightedPlan.value && highlightedPlan.value !== item.plan_name ? 0.3 : 1,
+        },
+      })),
       label: {
         show: true,
         position: 'right',
@@ -639,6 +836,51 @@ interface TargetDraft {
   note: string
   enabled: boolean
 }
+
+/* 计划选择器（M08）：目标范围选「计划」时按计划名远程搜索，不再手输完整名称 */
+const targetPlanOptions = ref<PlanOption[]>([])
+const targetPlanSearching = ref(false)
+let targetPlanSeq = 0
+let targetPlanTimer: number | undefined
+
+async function searchTargetPlans(query: string): Promise<void> {
+  window.clearTimeout(targetPlanTimer)
+  targetPlanTimer = window.setTimeout(() => {
+    void (async () => {
+      const seq = ++targetPlanSeq
+      targetPlanSearching.value = true
+      try {
+        const items = await searchPlans(query.trim(), 20)
+        if (seq === targetPlanSeq) targetPlanOptions.value = items
+      } catch {
+        if (seq === targetPlanSeq) targetPlanOptions.value = []
+      } finally {
+        if (seq === targetPlanSeq) targetPlanSearching.value = false
+      }
+    })()
+  }, 260)
+}
+
+const targetPlanVisibleOptions = computed<PlanOption[]>(() => {
+  const current = targetDraft.scope_value.trim()
+  if (current && !targetPlanOptions.value.some((item) => item.plan_name === current)) {
+    return [
+      {
+        plan_id: 0,
+        plan_name: current,
+        channel: '',
+        channel_label: '',
+        status: '',
+        status_label: '',
+        budget: 0,
+        start_date: '',
+        end_date: '',
+      },
+      ...targetPlanOptions.value,
+    ]
+  }
+  return targetPlanOptions.value
+})
 
 const targetDraft = reactive<TargetDraft>({
   name: '',
@@ -716,6 +958,8 @@ function openTargetForm(item?: TargetItem): void {
     targetEditingId.value = ''
     resetTargetDraft()
   }
+  // 打开表单时若范围为计划，先按当前值预拉计划列表（显示渠道 / 状态）
+  if (targetDraft.scope_type === 'plan') void searchTargetPlans(targetDraft.scope_value)
   targetFormVisible.value = true
 }
 
@@ -725,6 +969,7 @@ function onTargetMetricChange(value: string): void {
 }
 
 function onTargetScopeChange(): void {
+  if (targetDraft.scope_type === 'plan') void searchTargetPlans('')
   targetDraft.scope_value = ''
 }
 
@@ -1161,7 +1406,11 @@ async function sendDigest(): Promise<void> {
               <el-icon><Aim /></el-icon>
               目标
             </el-button>
-            <el-button class="digest-btn" :class="{ 'is-on': digestEnabled }" @click="openDigest">
+            <el-button
+              class="digest-btn"
+              :class="{ 'is-on': digestEnabled }"
+              @click="openDigest"
+            >
               <el-icon><Bell /></el-icon>
               {{ digestEnabled ? '简报 · 开' : '简报' }}
             </el-button>
@@ -1235,31 +1484,67 @@ async function sendDigest(): Promise<void> {
         </section>
 
         <section v-if="advice && advice.length" class="chart-card advice-card">
-          <div class="advice-head">
-            <h3>今日预算建议</h3>
-            <span class="muted">近 7 天 · 只读参考，请在投放平台人工执行</span>
+          <div class="chart-head advice-head">
+            <h2>今日预算建议</h2>
+            <span class="muted advice-note">近 7 天 · 只读参考，请在投放平台人工执行；采纳后可回访核对指标</span>
           </div>
-          <div class="advice-grid">
+          <div class="advice-list">
             <article
               v-for="item in advice.slice(0, 6)"
               :key="item.plan_id"
-              class="advice-item"
+              class="advice-row"
               :class="ACTION_TONE[item.action]"
             >
-              <div class="advice-item-head">
-                <span class="advice-action">{{ item.action_label }}</span>
-                <span class="advice-plan" :title="item.plan_name">{{ item.plan_name }}</span>
-                <span class="muted advice-channel">{{ item.channel_label }}</span>
+              <span class="advice-action">{{ item.action_label }}</span>
+              <div class="advice-main">
+                <div class="advice-row-head">
+                  <button
+                    type="button"
+                    class="advice-plan"
+                    :title="`定位到计划明细：${item.plan_name}`"
+                    @click.stop="locatePlan(item.plan_name)"
+                  >{{ item.plan_name }}</button>
+                  <span class="advice-channel">{{ item.channel_label }}</span>
+                </div>
+                <p class="advice-reason" :title="item.reasons.slice(0, 2).join(' · ')">
+                  {{ item.reasons[0] }}<template v-if="item.reasons[1]"> · {{ item.reasons[1] }}</template>
+                </p>
+                <p class="advice-impact" :title="item.impact[0]">{{ item.impact[0] }}</p>
               </div>
-              <ul class="advice-reasons">
-                <li v-for="(reason, index) in item.reasons.slice(0, 2)" :key="index">{{ reason }}</li>
-              </ul>
-              <p class="advice-impact">→ {{ item.impact[0] }}</p>
-              <p class="muted advice-metrics">
-                消耗 ¥{{ Math.round(item.metrics.cost) }}
-                <template v-if="item.metrics.roi !== null"> · ROI {{ item.metrics.roi }}</template>
-                <template v-if="item.metrics.cpl !== null"> · CPL ¥{{ item.metrics.cpl }}</template>
-              </p>
+              <div class="advice-metrics">
+                <span class="advice-metric">
+                  <span class="advice-metric-label">消耗</span>
+                  <strong>¥{{ Math.round(item.metrics.cost).toLocaleString('zh-CN') }}</strong>
+                </span>
+                <span v-if="item.metrics.roi !== null" class="advice-metric">
+                  <span class="advice-metric-label">ROI</span>
+                  <strong>{{ item.metrics.roi }}</strong>
+                </span>
+                <span v-if="item.metrics.cpl !== null" class="advice-metric">
+                  <span class="advice-metric-label">CPL</span>
+                  <strong>¥{{ item.metrics.cpl }}</strong>
+                </span>
+              </div>
+              <div class="advice-actions">
+                <button
+                  type="button"
+                  class="advice-act primary"
+                  title="采纳这条预算建议：进入建议明细，可回访核对指标变化"
+                  @click="onAdviceAction(item, 'adopted')"
+                >采纳</button>
+                <button
+                  type="button"
+                  class="advice-act"
+                  title="忽略这条预算建议"
+                  @click="onAdviceAction(item, 'ignored')"
+                >忽略</button>
+                <button
+                  type="button"
+                  class="advice-act ghost"
+                  title="查看完整理由、影响与阈值口径"
+                  @click="adviceDetail = item"
+                >查看依据</button>
+              </div>
             </article>
           </div>
         </section>
@@ -1376,7 +1661,13 @@ async function sendDigest(): Promise<void> {
               <h2>渠道消耗占比</h2>
               <span class="muted">按消耗</span>
             </div>
-            <EChart v-if="channels.length" :option="channelOption" height="280px" merge-on-update />
+            <EChart
+              v-if="channels.length"
+              :option="channelOption"
+              height="280px"
+              merge-on-update
+              @chart-click="onChannelChartClick"
+            />
             <el-empty v-else description="暂无渠道数据" />
           </section>
 
@@ -1385,12 +1676,18 @@ async function sendDigest(): Promise<void> {
               <h2>计划消耗 TOP</h2>
               <span class="muted">按消耗降序</span>
             </div>
-            <EChart v-if="plans.length" :option="planOption" height="300px" merge-on-update />
+            <EChart
+              v-if="plans.length"
+              :option="planOption"
+              height="300px"
+              merge-on-update
+              @chart-click="onPlanChartClick"
+            />
             <el-empty v-else description="暂无计划数据" />
           </section>
         </div>
 
-        <section class="chart-card">
+        <section id="dashboard-plan-detail" class="chart-card">
           <div class="chart-head">
             <h2>计划明细</h2>
             <span class="muted">筛选后 {{ filteredPlans.length }} / {{ plans.length }} 条</span>
@@ -1406,6 +1703,14 @@ async function sendDigest(): Promise<void> {
                 placeholder="搜索计划名称"
                 class="toolbar-input"
               />
+              <el-button
+                v-if="planSearch || planChannel !== 'all'"
+                size="small"
+                text
+                @click="clearPlanFilters"
+              >
+                清除筛选
+              </el-button>
               <ExportMenu
                 :columns="planExportColumns"
                 :rows="planExportRows"
@@ -1417,7 +1722,17 @@ async function sendDigest(): Promise<void> {
               />
             </div>
           </div>
-          <el-table v-if="plans.length" :data="filteredPlans" size="small" max-height="420">
+          <p class="plan-link-hint muted">点击「渠道消耗占比」扇区或「计划消耗 TOP」柱条可筛选下表；点击表格行可在图中高亮对应计划。</p>
+          <el-table
+            v-if="plans.length"
+            :data="filteredPlans"
+            size="small"
+            max-height="420"
+            row-key="plan_name"
+            :row-class-name="onPlanRowClass"
+            class="plan-detail-table"
+            @row-click="onPlanRowClick"
+          >
             <el-table-column prop="plan_name" label="计划名称" min-width="190" show-overflow-tooltip />
             <el-table-column label="渠道" width="90">
               <template #default="{ row }">{{ row.channel_label || row.channel }}</template>
@@ -1455,7 +1770,7 @@ async function sendDigest(): Promise<void> {
 
         <section class="chart-card anomaly-card">
           <!-- drill 只跳转并填入输入框，由用户修改后手动发送 -->
-          <AnomalyList :anomalies="anomalies" @drill="chatStore.navigateCompose" />
+          <AnomalyList :anomalies="anomalies" @drill="drillAnomaly" />
         </section>
       </div>
     </div>
@@ -1464,10 +1779,20 @@ async function sendDigest(): Promise<void> {
       <div class="target-manage">
         <div class="target-manage-head">
           <span class="muted">设定目标后，看板展示当前值与达成率，问答也会自动对照目标。</span>
-          <el-button size="small" type="primary" plain :icon="Plus" @click="openTargetForm()">
+          <el-button
+            v-if="canManageTargets"
+            size="small"
+            type="primary"
+            plain
+            :icon="Plus"
+            @click="openTargetForm()"
+          >
             添加目标
           </el-button>
         </div>
+        <p v-if="!canManageTargets" class="field-hint target-manage-hint">
+          <span>{{ capabilityReason('targetManage') }}，可查看当前目标与达成率。</span>
+        </p>
         <p class="field-hint target-manage-hint">
           <span>
             也可以直接在对话框说：「本月线索成本目标不超过 80」「本周抖音 ROI 目标不低于 2」，我会自动设置或更新目标；说「删除本月线索成本目标」可删除对应目标。
@@ -1493,7 +1818,7 @@ async function sendDigest(): Promise<void> {
                   {{ item.description }}{{ item.note ? ` · ${item.note}` : '' }}
                 </span>
               </div>
-              <div class="target-rule-actions">
+              <div v-if="canManageTargets" class="target-rule-actions">
                 <el-switch
                   :model-value="item.enabled"
                   size="small"
@@ -1608,9 +1933,33 @@ async function sendDigest(): Promise<void> {
         </el-form-item>
         <el-form-item
           v-else-if="targetDraft.scope_type === 'plan'"
-          label="计划名称（需与 ad_plan.plan_name 完全一致）"
+          label="目标计划（搜索选择，显示计划名 / 渠道 / 状态）"
         >
-          <el-input v-model="targetDraft.scope_value" maxlength="128" placeholder="如：抖音-计划3" />
+          <el-select
+            v-model="targetDraft.scope_value"
+            filterable
+            remote
+            :remote-method="searchTargetPlans"
+            :loading="targetPlanSearching"
+            placeholder="输入计划名关键词搜索"
+            class="full-width"
+            @visible-change="(visible: boolean) => visible && searchTargetPlans('')"
+          >
+            <el-option
+              v-for="plan in targetPlanVisibleOptions"
+              :key="`${plan.plan_id}-${plan.plan_name}`"
+              :label="plan.plan_name"
+              :value="plan.plan_name"
+            >
+              <div class="plan-option">
+                <span class="plan-option-name">{{ plan.plan_name }}</span>
+                <span class="plan-option-meta">
+                  {{ plan.channel_label || '—' }}
+                  <template v-if="plan.status_label"> · {{ plan.status_label }}</template>
+                </span>
+              </div>
+            </el-option>
+          </el-select>
         </el-form-item>
         <el-form-item label="备注（可选）">
           <el-input v-model="targetDraft.note" maxlength="120" placeholder="如：客户 12 月 KPI" />
@@ -1624,6 +1973,35 @@ async function sendDigest(): Promise<void> {
         <el-button type="primary" :loading="targetSaving" @click="saveTarget">
           {{ targetEditingId ? '保存' : '添加' }}
         </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="adviceDetailVisible" :title="adviceDetail ? `预算依据 · ${adviceDetail.plan_name}` : '预算依据'" width="520px" append-to-body>
+      <template v-if="adviceDetail">
+        <div class="advice-detail-meta">
+          <el-tag size="small" :type="ACTION_TONE[adviceDetail.action]">{{ adviceDetail.action_label }}</el-tag>
+          <span>{{ adviceDetail.channel_label }} · 基线窗口 {{ adviceDetail.date_start }} ~ {{ adviceDetail.date_end }}</span>
+        </div>
+        <ul class="advice-detail-reasons">
+          <li v-for="(reason, index) in adviceDetail.reasons" :key="index">{{ reason }}</li>
+        </ul>
+        <p class="advice-detail-impact">
+          <strong>预期影响</strong>
+          <span v-for="(line, index) in adviceDetail.impact" :key="index">· {{ line }}</span>
+        </p>
+        <p class="advice-detail-metrics muted">
+          当前消耗 ¥{{ Math.round(adviceDetail.metrics.cost) }}
+          <template v-if="adviceDetail.metrics.roi !== null"> · ROI {{ adviceDetail.metrics.roi }}</template>
+          <template v-if="adviceDetail.metrics.cpl !== null"> · CPL ¥{{ adviceDetail.metrics.cpl }}</template>
+          <template v-if="adviceDetail.previous_cost"> · 上期消耗 ¥{{ Math.round(adviceDetail.previous_cost) }}</template>
+        </p>
+        <p class="muted advice-detail-note">
+          阈值口径见「设置 → AI 与数据」的指标配置（ROI 盈亏线 / CPL 阈值，支持按渠道覆盖）。
+          采纳后按验证指标（{{ adviceMetric(adviceDetail) === 'cpl' ? 'CPL 回落' : 'ROI 维持' }}）回访核对。
+          <el-button link type="primary" size="small" @click="locatePlan(adviceDetail.plan_name)">
+            定位到计划明细
+          </el-button>
+        </p>
       </template>
     </el-dialog>
 
@@ -1698,6 +2076,9 @@ async function sendDigest(): Promise<void> {
         <p class="field-hint digest-intro">
           <span>
             按设定的时间自动生成日报 / 周报并写入管理员通知中心，同时沿「设置 → 通知」里已配置的外发通道（企业微信 / 飞书 / 钉钉 / 通用 webhook）推送。
+            <el-link type="primary" underline="never" class="digest-automation-link" @click="router.push('/automation?tab=digest')">
+              在「自动化与告警」中统一管理
+            </el-link>
           </span>
         </p>
         <div class="digest-switch-row">
@@ -1707,12 +2088,30 @@ async function sendDigest(): Promise<void> {
               最近发送：{{ digestOverview?.last_sent_date || '尚未发送' }}
             </span>
           </div>
-          <el-switch v-model="digestDraft.enabled" inline-prompt active-text="开" inactive-text="关" :width="46" />
+          <el-tooltip
+            :content="capabilityReason('digestManage')"
+            :disabled="canManageDigest"
+            placement="top"
+            :show-after="0"
+            :enterable="false"
+            :hide-after="0"
+          >
+            <span>
+              <el-switch
+                v-model="digestDraft.enabled"
+                :disabled="!canManageDigest"
+                inline-prompt
+                active-text="开"
+                inactive-text="关"
+                :width="46"
+              />
+            </span>
+          </el-tooltip>
         </div>
         <el-form label-position="top" class="digest-form">
           <div class="form-grid">
             <el-form-item label="简报频率">
-              <el-radio-group v-model="digestDraft.frequency">
+              <el-radio-group v-model="digestDraft.frequency" :disabled="!canManageDigest">
                 <el-radio-button
                   v-for="item in digestFrequencyOptions"
                   :key="String(item.value)"
@@ -1738,6 +2137,7 @@ async function sendDigest(): Promise<void> {
                 format="HH:mm"
                 value-format="HH:mm"
                 :clearable="false"
+                :disabled="!canManageDigest"
                 placeholder="选择时间"
                 class="digest-time-picker"
               />
@@ -1769,12 +2169,50 @@ async function sendDigest(): Promise<void> {
       <template #footer>
         <div class="digest-footer">
           <div class="digest-footer-left">
-            <el-button :loading="digestPreviewing" @click="runDigestPreview">预览内容</el-button>
-            <el-button :loading="digestSending" @click="sendDigest">立即发送</el-button>
+            <el-tooltip
+              :content="capabilityReason('digestManage')"
+              :disabled="canManageDigest"
+              placement="top"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
+            >
+              <span>
+                <el-button :disabled="!canManageDigest" @click="runDigestPreview">预览内容</el-button>
+              </span>
+            </el-tooltip>
+            <el-tooltip
+              :content="capabilityReason('digestManage')"
+              :disabled="canManageDigest"
+              placement="top"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
+            >
+              <span>
+                <el-button :disabled="!canManageDigest" @click="sendDigest">立即发送</el-button>
+              </span>
+            </el-tooltip>
           </div>
           <div class="digest-footer-right">
             <el-button @click="digestVisible = false">关闭</el-button>
-            <el-button type="primary" :loading="digestSaving" @click="saveDigest">保存订阅</el-button>
+            <el-tooltip
+              :content="capabilityReason('digestManage')"
+              :disabled="canManageDigest"
+              placement="top"
+              :show-after="0"
+              :enterable="false"
+              :hide-after="0"
+            >
+              <span>
+                <el-button
+                  type="primary"
+                  :disabled="!canManageDigest"
+                  :loading="digestSaving && canManageDigest"
+                  @click="saveDigest"
+                >保存订阅</el-button>
+              </span>
+            </el-tooltip>
           </div>
         </div>
       </template>
@@ -1783,6 +2221,22 @@ async function sendDigest(): Promise<void> {
 </template>
 
 <style scoped>
+.plan-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.4;
+}
+
+.plan-option-name {
+  font-size: 13px;
+}
+
+.plan-option-meta {
+  font-size: 11.5px;
+  color: var(--muted, #6b7280);
+}
+
 .target-head-right {
   display: flex;
   align-items: center;
@@ -2050,6 +2504,19 @@ async function sendDigest(): Promise<void> {
 }
 
 /* 投产比红绿标示 */
+.plan-link-hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+
+.plan-detail-table :deep(.el-table__row) {
+  cursor: pointer;
+}
+
+.plan-detail-table :deep(.plan-row-active) {
+  --el-table-tr-bg-color: var(--el-color-primary-light-9);
+}
+
 .roi-good {
   color: var(--success);
 }
@@ -2088,13 +2555,13 @@ async function sendDigest(): Promise<void> {
   .dash-action-row {
     width: 100%;
     gap: 8px;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
-  /* 窄屏把预设区间等分铺满，与刷新按钮保持同一行，避免刷新按钮单独换行 */
+  /* 窄屏预设区间独占一行，目标/简报/刷新三等分铺满，宽度与高度完全一致 */
   .dash-range-capsule {
     display: flex;
-    flex: 1 1 auto;
+    flex: 1 1 100%;
     min-width: 0;
   }
 
@@ -2105,29 +2572,16 @@ async function sendDigest(): Promise<void> {
     padding-left: 4px;
   }
 
-  .refresh-btn {
-    min-width: 64px;
-    padding-right: 10px;
-    padding-left: 10px;
-  }
-
-  /* 多一个按钮后：预设区间独占一行，目标/简报/刷新三等分，避免挤出换行 */
-  .dash-action-row {
-    flex-wrap: wrap;
-  }
-
-  .dash-range-capsule {
-    flex: 1 1 100%;
-  }
-
   .dash-action-row .target-manage-btn,
   .dash-action-row .digest-btn,
   .dash-action-row .refresh-btn {
     flex: 1 1 0;
     min-width: 0;
+    height: 32px;
     padding-right: 8px;
     padding-left: 8px;
-    margin-left: 0;
+    margin-left: 0 !important;
+    border-radius: 10px;
   }
 
   /* 未选自定义区间时不再保留隐藏的日期选择器占位，收回 40px 空白 */
@@ -2176,92 +2630,275 @@ async function sendDigest(): Promise<void> {
 
 /* ================= 今日预算建议 ================= */
 .advice-card {
-  margin-top: 14px;
+  margin-top: 0;
 }
 
 .advice-head {
-  display: flex;
   align-items: baseline;
-  gap: 10px;
-  margin-bottom: 10px;
 }
 
-.advice-head h3 {
-  margin: 0;
-  font-size: 14px;
-}
-
-.advice-head .muted {
+.advice-note {
   font-size: 12px;
 }
 
-.advice-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px;
-}
-
-.advice-item {
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--muted);
-  border-radius: 10px;
-  padding: 10px 12px;
-  font-size: 13px;
-}
-
-.advice-item.good { border-left-color: var(--success); }
-.advice-item.warn { border-left-color: var(--warning); }
-.advice-item.bad { border-left-color: var(--danger); }
-.advice-item.info { border-left-color: var(--brand); }
-
-.advice-item-head {
+.advice-list {
   display: flex;
+  flex-direction: column;
+}
+
+.advice-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-  min-width: 0;
+  gap: 14px;
+  padding: 12px 4px;
+  border-top: 1px solid var(--border-muted);
+  font-size: 13px;
+  transition: background 0.15s ease;
+}
+
+.advice-row:first-child {
+  border-top: none;
+}
+
+.advice-row:hover {
+  background: var(--hover-bg);
 }
 
 .advice-action {
   flex-shrink: 0;
+  padding: 3px 10px;
+  border-radius: 999px;
   font-size: 12px;
-  font-weight: 700;
-  border-radius: 6px;
-  padding: 2px 8px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
-.advice-item.good .advice-action { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
-.advice-item.warn .advice-action { color: var(--warning); background: color-mix(in srgb, var(--warning) 14%, transparent); }
-.advice-item.bad .advice-action { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
-.advice-item.info .advice-action { color: var(--brand); background: color-mix(in srgb, var(--brand) 10%, transparent); }
+.advice-row.good .advice-action {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 11%, transparent);
+}
+.advice-row.warn .advice-action {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+.advice-row.bad .advice-action {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 11%, transparent);
+}
+.advice-row.info .advice-action {
+  color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 10%, transparent);
+}
+
+.advice-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.advice-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 
 .advice-plan {
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13.5px;
   font-weight: 600;
+  cursor: pointer;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  transition: color 0.15s ease;
+}
+
+.advice-plan:hover {
+  color: var(--brand);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .advice-channel {
   flex-shrink: 0;
-  font-size: 12px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
-.advice-reasons {
-  margin: 0 0 6px;
-  padding-left: 16px;
-  color: var(--muted);
-  font-size: 12px;
+.advice-reason,
+.advice-impact {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
   line-height: 1.6;
 }
 
+.advice-reason {
+  color: var(--muted);
+}
+
 .advice-impact {
-  margin: 0 0 4px;
-  font-size: 12px;
+  color: var(--text);
 }
 
 .advice-metrics {
-  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.advice-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.advice-metric-label {
+  color: var(--muted);
   font-size: 11px;
+}
+
+.advice-metric strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.advice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.advice-act {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.advice-act:hover {
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--border));
+  color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 6%, var(--panel));
+}
+
+.advice-act.primary {
+  border-color: color-mix(in srgb, var(--brand) 30%, transparent);
+  background: color-mix(in srgb, var(--brand) 10%, var(--panel));
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.advice-act.primary:hover {
+  border-color: color-mix(in srgb, var(--brand) 55%, transparent);
+  background: color-mix(in srgb, var(--brand) 16%, var(--panel));
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--brand) 18%, transparent);
+}
+
+.advice-act.ghost {
+  border-color: var(--border);
+  background: var(--panel);
+  color: var(--muted);
+}
+
+.advice-act.ghost:hover {
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--border));
+  background: color-mix(in srgb, var(--brand) 6%, var(--panel));
+  color: var(--brand);
+}
+
+.advice-detail-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.advice-detail-reasons {
+  margin: 0 0 12px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.advice-detail-impact {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--hover-bg);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.advice-detail-metrics {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.advice-detail-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+@media (max-width: 960px) {
+  .advice-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .advice-metrics {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+
+  .advice-metrics .advice-metric {
+    align-items: flex-start;
+  }
+
+  .advice-actions {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
 }
 </style>

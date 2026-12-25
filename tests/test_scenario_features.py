@@ -1,7 +1,7 @@
-"""场景功能测试：素材生命周期 / 预算建议 / A/B 显著性 / 导入平台识别。"""
+"""场景功能测试：预算建议 / A/B 显著性 / 导入平台识别。"""
 
 
-from app.core import ab_stats, budget_advice, data_import, material_lifecycle
+from app.core import ab_stats, budget_advice, data_import
 
 
 # ---------------------------------------------------------------- A/B 显著性
@@ -126,83 +126,6 @@ def test_build_suggestions_with_fake_db(monkeypatch):
     assert by_action["reduce"][0]["plan_name"] == "快手-05"
     assert result["summary"]["total"] == 3
     assert "人工执行" in result["note"]
-
-
-# ---------------------------------------------------------------- 素材生命周期
-def _lifecycle_fake_db(monkeypatch):
-    """三条创意：新品（3 天）/ 稳定（ROI 未衰减）/ 衰退（起量 2.0 → 近期 1.2）。"""
-    rows = []
-    # 101：投放 14 天，起量期 ROI 2.0，近期 3 天 ROI 1.2（衰减 40% → 待换新）
-    for day in range(14):
-        stat_date = f"2026-11-{25 + day:02d}" if day < 5 else f"2026-12-{day - 5 + 1:02d}"
-        roi = 2.0 if day < 7 else 1.2
-        rows.append({"creative_id": 101, "stat_date": stat_date, "cost": 100.0,
-                     "leads": 4, "revenue": 100.0 * roi, "click": 60, "impression": 2000})
-    # 102：投放 14 天，ROI 恒定 2.0 → 稳定
-    for day in range(14):
-        stat_date = f"2026-11-{25 + day:02d}" if day < 5 else f"2026-12-{day - 5 + 1:02d}"
-        rows.append({"creative_id": 102, "stat_date": stat_date, "cost": 100.0,
-                     "leads": 4, "revenue": 200.0, "click": 60, "impression": 2000})
-    # 103：只投了 3 天 → 新品期
-    for day in range(3):
-        rows.append({"creative_id": 103, "stat_date": f"2026-12-{day + 6:02d}", "cost": 100.0,
-                     "leads": 4, "revenue": 180.0, "click": 60, "impression": 2000})
-
-    def fake_execute_select(sql, max_rows=None):
-        text = sql.lower()
-        if "group by creative_id, stat_date" in text:
-            return [], list(rows)
-        if "from ad_creative" in text:
-            return [], [
-                {"creative_id": 101, "title": "口播-痛点开场"},
-                {"creative_id": 102, "title": "剧情-反转"},
-                {"creative_id": 103, "title": "图文-新品"},
-            ]
-        return [], []
-
-    monkeypatch.setattr(material_lifecycle.db, "execute_select", fake_execute_select)
-    monkeypatch.setattr(
-        "app.core.material_performance._linked_materials", lambda: {}
-    )
-    return rows
-
-
-def test_lifecycle_overview_stages(monkeypatch):
-    _lifecycle_fake_db(monkeypatch)
-    result = material_lifecycle.lifecycle_overview(days=7)
-    stages = {item["creative_id"]: item["stage"] for item in result["items"]}
-    assert stages[101] == "exhausted"  # 衰减 40% 且近期 ROI 1.2 = 盈亏线
-    assert stages[102] == "stable"
-    assert stages[103] == "new"
-    by_id = {item["creative_id"]: item for item in result["items"]}
-    assert by_id[101]["roi_decay"] == 0.4
-    assert result["summary"]["exhausted"] == 1
-    # 换新队列包含 101 且 brief 可用
-    refresh = result["need_refresh"]
-    assert any(item["creative_id"] == 101 for item in refresh)
-    brief = material_lifecycle.refresh_brief(by_id[101])
-    assert "口播-痛点开场" in brief
-    assert "钩子" in brief
-
-
-def test_check_declining_dedupes_same_day(monkeypatch, tmp_path):
-    _lifecycle_fake_db(monkeypatch)
-    monkeypatch.setattr(material_lifecycle, "STATE_FILE", tmp_path / "lifecycle.json")
-    sent: list[tuple] = []
-    monkeypatch.setattr(
-        "app.core.notices.add_notice",
-        lambda owner, kind, title, detail: sent.append((owner, kind, title)),
-    )
-    monkeypatch.setattr(
-        "app.core.metric_alerts._admin_owners", lambda: ["admin-1"]
-    )
-    first = material_lifecycle.check_declining(notify=True, force=True)
-    assert first["new_count"] == 1
-    assert len(sent) == 1
-    # 同日重复执行：去重，不再发
-    second = material_lifecycle.check_declining(notify=True, force=False)
-    assert second.get("skipped") is True
-    assert len(sent) == 1
 
 
 # ---------------------------------------------------------------- 导入平台识别

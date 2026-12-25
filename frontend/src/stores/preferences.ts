@@ -6,6 +6,9 @@ import { getApiToken, getAuthToken, getUserId, http } from '@/api/http'
 
 export type ThemePreference = 'light' | 'dark' | 'system'
 export type ThinkingPreference = 'fast' | 'deep' | 'auto'
+export type SendKeyPreference = 'enter' | 'ctrl_enter'
+export type DefaultPagePreference = 'chat' | 'dashboard' | 'tasks' | 'automation' | 'skills'
+export type TableDensityPreference = 'comfortable' | 'compact'
 
 export interface DashboardViewPreference {
   days?: number
@@ -17,6 +20,14 @@ export interface DashboardViewPreference {
 export interface UserPreferences {
   theme?: ThemePreference
   thinking_mode?: ThinkingPreference
+  send_key?: SendKeyPreference
+  auto_scroll?: boolean
+  reasoning_expanded?: boolean
+  default_page?: DefaultPagePreference
+  table_page_size?: number
+  table_density?: TableDensityPreference
+  reduced_motion?: boolean
+  show_trace_rows?: boolean
   sider_collapsed?: boolean
   onboarding_seen?: boolean
   dashboard_view?: DashboardViewPreference
@@ -28,6 +39,14 @@ export interface UserPreferences {
 const LEGACY_KEYS: Record<keyof UserPreferences, string> = {
   theme: 'ad-agent:theme',
   thinking_mode: 'ad-agent:thinking-mode',
+  send_key: '',
+  auto_scroll: '',
+  reasoning_expanded: '',
+  default_page: '',
+  table_page_size: '',
+  table_density: '',
+  reduced_motion: '',
+  show_trace_rows: '',
   sider_collapsed: 'ad-agent:sider-collapsed',
   onboarding_seen: '',
   dashboard_view: 'ad-agent:dashboard-view',

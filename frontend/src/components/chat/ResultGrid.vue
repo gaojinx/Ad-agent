@@ -16,6 +16,7 @@ import type { EChartsCoreOption } from 'echarts/core'
 import type { ColumnMeta } from '@/api/types'
 import ExportMenu from '@/components/common/ExportMenu.vue'
 import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
+import { usePreferencesStore } from '@/stores/preferences'
 import { AG_GRID_LOCALE_CN } from '@/constants/agGridLocale'
 import { cellLabel, displayLabel } from '@/constants/fieldLabels'
 import { columnsFromMeta } from '@/utils/exportFile'
@@ -111,12 +112,20 @@ const defaultColDef: ColDef = { sortable: true, resizable: false, minWidth: 110 
 
 const localeText = AG_GRID_LOCALE_CN
 
-const pagination = computed(() => props.rows.length > 50)
+/* 通用设置：表格每页行数与密度（舒适 / 紧凑）按账号保存，问数结果表统一跟随 */
+const preferences = usePreferencesStore()
+const pageSize = computed(() => {
+  const saved = Number(preferences.prefs.table_page_size)
+  return [20, 50, 100].includes(saved) ? saved : 50
+})
+const compact = computed(() => preferences.prefs.table_density === 'compact')
+const rowHeight = computed(() => (compact.value ? 32 : 41))
+const headerHeight = computed(() => (compact.value ? 40 : 48))
+
+const pagination = computed(() => props.rows.length > pageSize.value)
 
 /* ---------- 表格高度策略：1~5 行贴合数据（无滚动条），超过 5 行固定 5 行高、内部滚动 ---------- */
 const MAX_TABLE_ROWS = 5
-const HEADER_H = 48
-const ROW_H = 41
 
 /** 1~5 行：高度精确贴合内容；列多出现横向滚动条时按需补足，避免挤压行高冒出纵向滚动条 */
 const autoFitRows = computed(() => props.rows.length > 0 && props.rows.length <= MAX_TABLE_ROWS)
@@ -137,19 +146,25 @@ function syncHScrollPad(): void {
 }
 
 /** 行数或列变化后重测（新结果先按 0 占位，渲染完成再校正） */
-watch([() => props.columns, () => props.rows], () => {
+watch([() => props.columns, () => props.rows, compact, pageSize], () => {
   hScrollPad.value = 0
 })
 
 /** 超过 5 行：固定显示 5 行高度（表头 48 + 5×41 + 滚动条与边框余量） */
-const tableScrollHeight = HEADER_H + MAX_TABLE_ROWS * ROW_H + 16
+const tableScrollHeight = computed(
+  () => headerHeight.value + MAX_TABLE_ROWS * rowHeight.value + 16,
+)
 
 /** 1~5 行的贴合高度：表头 + 行高 + 边框与内框余量 6 + 横向滚动条占用 */
 const tableFitHeight = computed(
-  () => HEADER_H + Math.min(props.rows.length, MAX_TABLE_ROWS) * ROW_H + 6 + hScrollPad.value,
+  () =>
+    headerHeight.value +
+    Math.min(props.rows.length, MAX_TABLE_ROWS) * rowHeight.value +
+    6 +
+    hScrollPad.value,
 )
 const chartHeight = computed(
-  () => Math.min(520, Math.max(280, HEADER_H + props.rows.length * ROW_H + 4)),
+  () => Math.min(520, Math.max(280, headerHeight.value + props.rows.length * rowHeight.value + 4)),
 )
 
 /** 图表 / 表格切换瞬间两种模式并存，先按较高者撑住舞台，避免交叉淡入时挤压变形 */
@@ -160,7 +175,7 @@ const stageStyle = computed(() => {
   }
   if (viewMode.value === 'chart') return { height: `${chartHeight.value}px` }
   if (autoFitRows.value) return { height: `${tableFitHeight.value}px` }
-  return { height: `${tableScrollHeight}px` }
+  return { height: `${tableScrollHeight.value}px` }
 })
 
 function onGridReady(event: GridReadyEvent): void {
@@ -414,9 +429,9 @@ function focusRow(index: number): void {
   if (!api || index < 0 || index >= props.rows.length) return
   if (viewMode.value !== 'table') viewMode.value = 'table'
   const target = Math.floor(index)
-  const pageSize = Number(api.paginationGetPageSize?.() || 50)
-  if (pagination.value && pageSize > 0) {
-    api.paginationGoToPage?.(Math.floor(target / pageSize))
+  const currentPageSize = Number(api.paginationGetPageSize?.() || pageSize.value)
+  if (pagination.value && currentPageSize > 0) {
+    api.paginationGoToPage?.(Math.floor(target / currentPageSize))
   }
   window.setTimeout(() => {
     try {
@@ -533,14 +548,16 @@ defineExpose({ focusRow })
           <EChart :option="chartOption" height="100%" />
         </div>
 
-        <div v-else ref="gridEl" key="table" class="ag-theme-quartz grid-box view-pane">
+        <div v-else ref="gridEl" key="table" class="ag-theme-quartz grid-box view-pane" :class="{ compact }">
           <AgGridVue
             :column-defs="columnDefs"
             :row-data="rows"
             :default-col-def="defaultColDef"
             :locale-text="localeText"
             :pagination="pagination"
-            :pagination-page-size="50"
+            :pagination-page-size="pageSize"
+            :row-height="rowHeight"
+            :header-height="headerHeight"
             :suppress-cell-focus="true"
             :suppress-movable-columns="true"
             :suppress-drag-leave-hides-columns="true"
@@ -565,6 +582,10 @@ defineExpose({ focusRow })
 </template>
 
 <style scoped>
+.grid-box.compact {
+  --ag-font-size: 12px;
+}
+
 .grid-tools {
   display: flex;
   align-items: center;

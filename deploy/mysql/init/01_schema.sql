@@ -138,5 +138,31 @@ CREATE TABLE IF NOT EXISTS imported_table (
   created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
 ) COMMENT='数据导入登记';
 
+-- 纠错规则（app/core/corrections.py：用户指出 AI 错误后自动沉淀 / 手动维护，后续按节点注入）
+CREATE TABLE IF NOT EXISTS correction_rules (
+  id                VARCHAR(40) PRIMARY KEY,
+  user_id           VARCHAR(64) NOT NULL DEFAULT '',
+  scope             VARCHAR(16) NOT NULL DEFAULT 'user',
+  trigger_text      VARCHAR(300) NOT NULL DEFAULT '',
+  wrong_behavior    VARCHAR(500) NOT NULL DEFAULT '',
+  correct_behavior  VARCHAR(500) NOT NULL,
+  examples          VARCHAR(800) NOT NULL DEFAULT '',
+  target_node       VARCHAR(32) NOT NULL DEFAULT 'all',
+  enabled           TINYINT(1) NOT NULL DEFAULT 1,
+  priority          INT NOT NULL DEFAULT 50,
+  hit_count         INT NOT NULL DEFAULT 0,
+  source            VARCHAR(16) NOT NULL DEFAULT 'auto',
+  normalized_hash   CHAR(64) NOT NULL,
+  source_session_id VARCHAR(64) NOT NULL DEFAULT '',
+  source_request_id VARCHAR(64) NOT NULL DEFAULT '',
+  created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  last_used_at      DATETIME NULL,
+  deleted_at        DATETIME NULL,
+  UNIQUE KEY uq_correction_owner_hash (user_id, normalized_hash),
+  KEY idx_correction_owner_active (user_id, deleted_at, enabled, target_node),
+  KEY idx_correction_scope (scope, deleted_at, enabled)
+) COMMENT='用户级/全局纠错规则';
+
 -- 只读账号由 02_readonly_user.sh 用 .env 里的 MYSQL_USER_RO / MYSQL_PASSWORD_RO 创建，
 -- 不要在这里写死密码（改 .env 后 SQL 不会跟着变，会导致后端只读连接失败）。

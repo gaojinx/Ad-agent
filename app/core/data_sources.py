@@ -23,8 +23,8 @@ from typing import Any, Iterator
 import httpx
 import pandas as pd
 
-from app.config import get_settings
-from app.core import data_import
+from app.config import get_settings, update_runtime_settings
+from app.core import bilibili_api, data_import
 
 logger = logging.getLogger(__name__)
 
@@ -254,9 +254,121 @@ class OceanEngineProvider(MockOceanEngineProvider):
             raise
 
 
+def _persist_bilibili_tokens(fields: dict[str, str]) -> None:
+    """令牌刷新后写回运行时配置（runtime_settings.json），供后续同步复用新令牌。"""
+    update_runtime_settings(fields)
+
+
+class BilibiliProvider(DataSourceProvider):
+    """真实哔哩哔哩 MAPI 数据源（OAuth 2.0 令牌 + 自定义报表 v3）。
+
+    依据 B站《开发者接入最佳实践》：用 access_token（失效自动用 refresh_token
+    刷新）调用 `/takumi/api/open_api/report/v3/custom/query` 拉取账户日报。
+    报表接口单次只允许查询 1 天，因此按日期逐日拉取、按账户逐页翻页。
+    """
+
+    name = "bilibili"
+    platform_label = "哔哩哔哩"
+
+    def __init__(
+        self,
+        base_url: str = "",
+        access_token: str = "",
+        refresh_token: str = "",
+        account_ids: str = "",
+        subject_type: str = "",
+        subject_id: str = "",
+        timeout: int = 0,
+        on_token_refresh=None,
+    ):
+        settings = get_settings()
+        self.base_url = (
+            base_url or settings.bilibili_base_url or bilibili_api.DEFAULT_BASE_URL
+        ).rstrip("/")
+        self.access_token = (access_token or settings.bilibili_access_token or "").strip()
+        self.refresh_token = (refresh_token or settings.bilibili_refresh_token or "").strip()
+        self.timeout = timeout or int(settings.bilibili_timeout_sec or 30)
+        if not self.access_token and not self.refresh_token:
+            raise DataSourceError(
+                "未配置哔哩哔哩 MAPI 令牌，请到「设置 → 数据源」页面完成 OAuth 授权"
+            )
+        raw_ids = account_ids if account_ids != "" else settings.bilibili_account_ids
+        try:
+            self.account_ids = bilibili_api.parse_account_ids(raw_ids)
+        except bilibili_api.BilibiliApiError as exc:
+            raise DataSourceError(str(exc)) from exc
+        self.subject_type = str(
+            subject_type if subject_type != "" else settings.bilibili_subject_type or ""
+        ).strip()
+        self.subject_id = str(
+            subject_id if subject_id != "" else settings.bilibili_subject_id or ""
+        ).strip()
+        self.client = bilibili_api.BilibiliClient(
+            base_url=self.base_url,
+            access_token=self.access_token,
+            refresh_token=self.refresh_token,
+            timeout=self.timeout,
+            subject_type=self.subject_type,
+            subject_id=self.subject_id,
+            on_token_refresh=on_token_refresh or _persist_bilibili_tokens,
+        )
+
+    def _resolve_accounts(self) -> list[tuple[str, str]]:
+        advertisers: list[dict[str, Any]] = []
+        try:
+            advertisers = self.client.list_all_advertisers()
+        except bilibili_api.BilibiliApiError as exc:
+            if not self.account_ids:
+                raise DataSourceError(str(exc)) from exc
+            logger.warning("bilibili list advertisers failed, fallback to account_ids: %s", exc)
+        name_by_id = {
+            str(item.get("account_id")): str(item.get("account_name") or "").strip()
+            for item in advertisers
+            if item.get("account_id") not in (None, "")
+        }
+        if self.account_ids:
+            return [
+                (account_id, name_by_id.get(account_id, ""))
+                for account_id in self.account_ids
+            ]
+        accounts = [
+            (str(item.get("account_id")), str(item.get("account_name") or "").strip())
+            for item in advertisers
+            if item.get("account_id") not in (None, "")
+        ]
+        if not accounts:
+            raise DataSourceError(
+                "当前授权范围内没有可用广告账户，请在 B站授权页选择要授权的账户后重新授权"
+            )
+        return accounts
+
+    def fetch_window(self, start: date, end: date) -> Iterator[list[dict[str, Any]]]:
+        try:
+            accounts = self._resolve_accounts()
+            day = start
+            while day <= end:
+                day_rows: list[dict[str, Any]] = []
+                for account_id, account_name in accounts:
+                    day_rows.extend(
+                        self.client.fetch_report_day(
+                            account_id=account_id,
+                            day=day,
+                            account_name=account_name,
+                        )
+                    )
+                if day_rows:
+                    yield day_rows
+                day += timedelta(days=1)
+        except bilibili_api.BilibiliApiError as exc:
+            raise DataSourceError(f"哔哩哔哩数据拉取失败：{exc}") from exc
+        except ValueError as exc:
+            raise DataSourceError(f"哔哩哔哩广告账户 ID 不合法：{exc}") from exc
+
+
 PROVIDERS: dict[str, type[DataSourceProvider]] = {
     MockOceanEngineProvider.name: MockOceanEngineProvider,
     OceanEngineProvider.name: OceanEngineProvider,
+    BilibiliProvider.name: BilibiliProvider,
 }
 
 

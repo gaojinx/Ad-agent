@@ -47,7 +47,7 @@ def _patch(monkeypatch, tmp_path):
     monkeypatch.setattr(
         notices,
         "add_notice",
-        lambda owner, kind, title, detail: sent.append((owner, kind, title, detail)),
+        lambda owner, kind, title, detail, **kw: sent.append((owner, kind, title, detail)),
     )
     monkeypatch.setattr(targets, "_risk_owners", lambda: ["admin_1"])
     return sent

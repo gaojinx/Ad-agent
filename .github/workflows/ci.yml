@@ -55,8 +55,9 @@ jobs:
       - name: Security audit (pip)
         run: |
           pip install pip-audit
-          pip-audit -r requirements.txt --ignore-vuln GHSA-xxxx 2>/dev/null || \
-          pip-audit -r requirements.txt || true
+          # 审计实际安装并跑过测试的环境（而不是另一份清单），
+          # 避免 CI 内联依赖与 requirements.txt 漂移时的假阴性
+          pip-audit || true
 
       - name: Init schema
         run: python scripts/init_db.py
@@ -90,6 +91,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Design lint
+        run: npm run lint:design
+
       - name: Build
         run: npm run build
 
@@ -105,3 +109,24 @@ jobs:
 
       - name: Build frontend image
         run: docker build -t ad-agent-frontend:ci frontend
+
+  # 依赖锁验证：requirements.lock.txt（make lock 生成）必须在 Linux 上可安装，
+  # 证明生产可复现构建（--build-arg REQUIREMENTS_FILE=requirements.lock.txt）可用。
+  # 首期不阻塞合并（continue-on-error），稳定后去掉该行变成硬门禁。
+  lockfile:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install from lock
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock.txt
+
+      - name: Smoke import
+        run: python -c "import app.main"

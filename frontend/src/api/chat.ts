@@ -22,6 +22,7 @@ import type {
   EvalCaseSaved,
   EvalCaseSuggestion,
   EvalSummary,
+  McpBuiltinTool,
   McpServerProfile,
   McpServersResponse,
   McpTestResult,
@@ -245,6 +246,40 @@ function normalizeChat(raw: RawObject): ChatResponse {
       raw.context_meta && typeof raw.context_meta === 'object'
         ? (raw.context_meta as ChatResponse['context_meta'])
         : undefined,
+    correction_learned:
+      raw.correction_learned &&
+      typeof raw.correction_learned === 'object' &&
+      String((raw.correction_learned as Record<string, unknown>).correct_behavior ?? '').trim()
+        ? {
+            trigger: String((raw.correction_learned as Record<string, unknown>).trigger ?? ''),
+            correct_behavior: String(
+              (raw.correction_learned as Record<string, unknown>).correct_behavior ?? '',
+            ).trim(),
+            target_node: String(
+              (raw.correction_learned as Record<string, unknown>).target_node ?? '',
+            ),
+            target_node_label: String(
+              (raw.correction_learned as Record<string, unknown>).target_node_label ?? '',
+            ),
+          }
+        : undefined,
+    corrections_applied: Array.isArray(raw.corrections_applied)
+      ? (raw.corrections_applied as RawObject[])
+          .filter(
+            (item) =>
+              item &&
+              typeof item === 'object' &&
+              String(item.correct_behavior ?? '').trim(),
+          )
+          .map((item) => ({
+            id: String(item.id ?? ''),
+            trigger: String(item.trigger ?? ''),
+            correct_behavior: String(item.correct_behavior ?? '').trim(),
+            target_node: String(item.target_node ?? ''),
+            target_node_label: String(item.target_node_label ?? ''),
+            source: String(item.source ?? 'auto'),
+          }))
+      : [],
     credit:
       raw.credit && typeof raw.credit === 'object'
         ? (raw.credit as ChatResponse['credit'])
@@ -701,6 +736,70 @@ export function cancelFeedback(requestId: string): Promise<void> {
     .catch(() => undefined)
 }
 
+
+/* ---------- 建议级采纳与执行闭环（M02） ---------- */
+
+export interface SuggestionActionPayload {
+  /** 稳定建议标识（缺省由后端按「标签+问题」哈希生成） */
+  suggestion_id?: string
+  request_id?: string
+  question?: string
+  label?: string
+  suggestion_text?: string
+  origin?: 'chat' | 'dashboard'
+  status?: 'adopted' | 'ignored' | 'tracked'
+  target_object?: string
+  metric?: string
+  date_start?: string
+  date_end?: string
+  revisit_days?: number
+}
+
+export interface SuggestionActionItem {
+  suggestion_id: string
+  request_id: string
+  owner_id: string
+  question: string
+  label: string
+  suggestion_text: string
+  origin: 'chat' | 'dashboard' | string
+  status: 'adopted' | 'ignored' | 'tracked' | string
+  adopter: string
+  adopted_at: string
+  target_object: string
+  metric: string
+  metric_before: string
+  date_start: string
+  date_end: string
+  revisit_days: number
+  revisit_at: string
+  revisit_done: string
+  metric_after: string
+  revisit_summary: string
+}
+
+/** 记录建议动作：每条建议独立采纳 / 忽略 / 设为跟踪任务（3/7 天回访） */
+export async function submitSuggestionAction(
+  payload: SuggestionActionPayload,
+): Promise<SuggestionActionItem> {
+  const { data } = await http.post<{ item: SuggestionActionItem }>('/suggestion-actions', payload, {
+    timeout: 15_000,
+  })
+  return data.item
+}
+
+/** 建议动作明细：反馈页按建议维度展示（scope=all 仅管理员） */
+export async function getSuggestionActions(
+  limit = 100,
+  scope: 'mine' | 'all' = 'mine',
+): Promise<SuggestionActionItem[]> {
+  const { data } = await http.get<{ items: SuggestionActionItem[] }>('/suggestion-actions', {
+    params: { limit, scope },
+    timeout: 15_000,
+  })
+  return Array.isArray(data.items) ? data.items : []
+}
+
 export async function getFeedbackRecords(params: {
   rating?: '' | 'good' | 'bad'
   q?: string
@@ -926,6 +1025,22 @@ function normalizeSettings(raw: RawObject): SettingsResponse {
     oceanengine_access_token_configured: Boolean(raw.oceanengine_access_token_configured),
     oceanengine_advertiser_id: String(raw.oceanengine_advertiser_id ?? ''),
     oceanengine_timeout_sec: Number(raw.oceanengine_timeout_sec ?? 30),
+    bilibili_base_url: String(raw.bilibili_base_url ?? 'https://cm.bilibili.com'),
+    bilibili_client_id: String(raw.bilibili_client_id ?? ''),
+    bilibili_client_secret_masked: String(raw.bilibili_client_secret_masked ?? ''),
+    bilibili_client_secret_configured: Boolean(raw.bilibili_client_secret_configured),
+    bilibili_redirect_uri: String(raw.bilibili_redirect_uri ?? ''),
+    bilibili_access_token_masked: String(raw.bilibili_access_token_masked ?? ''),
+    bilibili_access_token_configured: Boolean(raw.bilibili_access_token_configured),
+    bilibili_refresh_token_masked: String(raw.bilibili_refresh_token_masked ?? ''),
+    bilibili_refresh_token_configured: Boolean(raw.bilibili_refresh_token_configured),
+    bilibili_token_expires_at: String(raw.bilibili_token_expires_at ?? ''),
+    bilibili_refresh_expires_at: String(raw.bilibili_refresh_expires_at ?? ''),
+    bilibili_account_ids: String(raw.bilibili_account_ids ?? ''),
+    bilibili_subject_type: String(raw.bilibili_subject_type ?? ''),
+    bilibili_subject_id: String(raw.bilibili_subject_id ?? ''),
+    bilibili_scope: String(raw.bilibili_scope ?? ''),
+    bilibili_timeout_sec: Number(raw.bilibili_timeout_sec ?? 30),
     im_bot_enabled: Boolean(raw.im_bot_enabled),
     im_bot_verify_token_masked: String(raw.im_bot_verify_token_masked ?? ''),
     im_bot_verify_token_configured: Boolean(raw.im_bot_verify_token_configured),
@@ -1078,6 +1193,40 @@ function normalizeMcpServer(raw: RawObject): McpServerProfile {
   }
 }
 
+function normalizeMcpBuiltinTool(tool: RawObject): McpBuiltinTool {
+  return {
+    name: String(tool.name ?? ''),
+    description: String(tool.description ?? ''),
+    category: String(tool.category ?? 'other'),
+    category_label: String(tool.category_label ?? '其他'),
+    enabled: tool.enabled !== false,
+  }
+}
+
+export async function getMcpGatewayCatalog(): Promise<McpBuiltinTool[]> {
+  const { data } = await http.get<RawObject>('/mcp/gateway/catalog')
+  const tools = Array.isArray(data.tools) ? (data.tools as RawObject[]) : []
+  return tools.map(normalizeMcpBuiltinTool)
+}
+
+/** 设置页工具管理：读取全部内置工具（含停用状态） */
+export async function getMcpGatewayTools(): Promise<McpBuiltinTool[]> {
+  const { data } = await http.get<RawObject>('/mcp/gateway/tools')
+  const tools = Array.isArray(data.tools) ? (data.tools as RawObject[]) : []
+  return tools.map(normalizeMcpBuiltinTool)
+}
+
+/** 设置页工具管理：保存停用工具清单，返回更新后的完整目录 */
+export async function updateMcpGatewayTools(
+  disabledTools: string[],
+): Promise<McpBuiltinTool[]> {
+  const { data } = await http.put<RawObject>('/mcp/gateway/tools', {
+    disabled_tools: disabledTools,
+  })
+  const tools = Array.isArray(data.tools) ? (data.tools as RawObject[]) : []
+  return tools.map(normalizeMcpBuiltinTool)
+}
+
 export async function getMcpServers(): Promise<McpServersResponse> {
   const { data } = await http.get<RawObject>('/mcp/servers')
   const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
@@ -1175,6 +1324,27 @@ export async function getTargetsOverview(): Promise<TargetsOverview> {
     periods: asArray(data.periods),
     channels: asArray(data.channels),
   }
+}
+
+/** 投放计划（M08）：目标配置用对象选择器，显示计划名 / 渠道 / 状态 */
+export interface PlanOption {
+  plan_id: number
+  plan_name: string
+  channel: string
+  channel_label: string
+  status: string
+  status_label: string
+  budget: number
+  start_date: string
+  end_date: string
+}
+
+export async function searchPlans(q = '', limit = 20): Promise<PlanOption[]> {
+  const { data } = await http.get<{ items?: PlanOption[] }>('/targets/plans/search', {
+    params: { q, limit },
+    timeout: 10_000,
+  })
+  return Array.isArray(data.items) ? data.items : []
 }
 
 export async function createTarget(payload: TargetPayload): Promise<TargetItem> {
@@ -1422,6 +1592,7 @@ export async function getKnowledge(): Promise<{ items: KnowledgeItem[] }> {
       keywords: Array.isArray(item.keywords) ? item.keywords.map(String) : [],
       summary: String(item.summary ?? ''),
       auto: Boolean(item.auto),
+      enabled: item.enabled === undefined ? true : Boolean(item.enabled),
     })),
   }
 }
@@ -1453,6 +1624,11 @@ export async function rejectPendingKnowledge(name: string): Promise<void> {
 
 export async function deleteAutoKnowledge(name: string): Promise<void> {
   await http.delete(`/knowledge/${encodeURIComponent(name)}`)
+}
+
+/** 启用 / 停用自动知识（M11）：停用后保留在库中但不参与回答引用 */
+export async function setKnowledgeEnabled(name: string, enabled: boolean): Promise<void> {
+  await http.put(`/knowledge/${encodeURIComponent(name)}/enabled`, { enabled })
 }
 
 /** AI 整合预览：调用大模型生成自动知识的去重合并方案（不改动知识库，模型耗时较长单独放宽超时） */
@@ -1623,6 +1799,25 @@ export async function rollbackSkill(name: string, version: string): Promise<Skil
   return skillList(data)
 }
 
+/** 待审核的自动学习技能（M11）：管理员审核通过后才参与路由 */
+export async function getPendingSkills(): Promise<SkillListResponse> {
+  const { data } = await http.get<RawObject>('/skills/pending')
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return { items: items as unknown as SkillListResponse['items'] }
+}
+
+export async function approvePendingSkill(dirName: string): Promise<SkillListResponse> {
+  const { data } = await http.post<RawObject>(
+    `/skills/pending/${encodeURIComponent(dirName)}/approve`,
+  )
+  const items = Array.isArray(data.items) ? (data.items as RawObject[]) : []
+  return { items: items as unknown as SkillListResponse['items'] }
+}
+
+export async function rejectPendingSkill(dirName: string): Promise<void> {
+  await http.delete(`/skills/pending/${encodeURIComponent(dirName)}`)
+}
+
 export async function reloadSkills(): Promise<SkillListResponse> {
   const { data } = await http.post<RawObject>('/skills/reload')
   return skillList(data)
@@ -1696,6 +1891,9 @@ function normalizeTask(raw: RawObject): ScheduledTask {
       : 'smart',
     sync,
     sync_last_date: String(raw.sync_last_date ?? ''),
+    // 归属账号（管理员视图区分任务属于哪个账号，M05）：后端 _task_payload 已返回
+    owner_id: String(raw.owner_id ?? ''),
+    owner_name: String(raw.owner_name ?? ''),
     script: rawScript
       ? {
           version: Number(rawScript.version ?? 2),
@@ -1813,6 +2011,30 @@ export async function purgeTask(id: string): Promise<void> {
 export async function emptyTaskTrash(): Promise<number> {
   const { data } = await http.delete<RawObject>('/tasks/trash')
   return Number(data.removed ?? 0)
+}
+
+/* ---------- 全局对象搜索（M12）：定时任务 / 知识 / 计划 ---------- */
+
+export interface GlobalSearchItem {
+  type: 'task' | 'knowledge' | 'plan' | string
+  id: string
+  title: string
+  subtitle: string
+  meta: string
+  route: string
+}
+
+export async function searchGlobal(q: string, limit = 5): Promise<GlobalSearchItem[]> {
+  if (!q.trim()) return []
+  try {
+    const { data } = await http.get<{ items?: GlobalSearchItem[] }>('/search/global', {
+      params: { q: q.trim(), limit },
+      timeout: 10_000,
+    })
+    return Array.isArray(data.items) ? data.items : []
+  } catch {
+    return []
+  }
 }
 
 /* ---------- 会话上下文（服务端持久化记录） ---------- */

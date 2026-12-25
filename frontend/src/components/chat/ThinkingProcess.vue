@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 
 export interface ThinkingStepView {
   key: string
@@ -23,8 +23,6 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'stop'): void
 }>()
-
-const expanded = ref(false)
 
 /** pending 时最后一步仍在进行；没有 SSE 事件时先展示一个占位步骤 */
 const viewSteps = computed<ThinkingStepView[]>(() => {
@@ -76,9 +74,8 @@ const metaText = computed(() =>
 )
 const title = computed(() => (props.pending ? '正在思考' : '已完成思考'))
 
-watch(hasFailure, (failed) => {
-  if (failed) expanded.value = true
-})
+/** 默认始终收起，只露出标题/当前步骤；步骤失败、自动重试等状态都不自动展开 */
+const expanded = ref(false)
 
 function toggle(): void {
   if (!canExpand.value) return

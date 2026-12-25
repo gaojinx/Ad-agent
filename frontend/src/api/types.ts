@@ -178,6 +178,8 @@ export interface KnowledgeItem {
   keywords: string[]
   summary: string
   auto?: boolean
+  /** 是否启用（M11：自动知识停用后保留在库中但不参与问答引用） */
+  enabled?: boolean
 }
 
 /** 自动学习生成、等待人工审核的知识条目 */
@@ -297,6 +299,25 @@ export interface ChatRequest {
   source?: string
   /** 回答模式：fast=快速（默认），deep=深度思考（仅最终作答阶段开启模型推理） */
   thinking_mode?: ThinkingMode
+  /** 看板下钻携带的分析上下文：问题本身没有时间表达时按该区间统计 */
+  analysis_context?: AnalysisContext
+}
+
+/**
+ * 共享分析上下文：看板等页面下钻问数时携带的统计范围与当前筛选。
+ * 后端随响应落库，刷新/换设备回看时回答卡片仍能识别本轮统计范围。
+ */
+export interface AnalysisContext {
+  /** 统计开始日期（YYYY-MM-DD） */
+  date_start?: string
+  /** 统计结束日期（YYYY-MM-DD） */
+  date_end?: string
+  /** 数据源（如 ad_stat / 导入表） */
+  data_source?: string
+  /** 看板当前渠道筛选（douyin / kuaishou / xiaohongshu） */
+  channel?: string
+  /** 看板当前关注的计划名 */
+  plan?: string
 }
 
 /** 回答模式：快速（不开启深度思考）/ 深度思考（更慢但归因更充分）/ 自动（按难度自行判断） */
@@ -446,6 +467,8 @@ export interface ChatResponse {
   /** 实际解析出的统计区间（ISO 日期），空表示未进入取数链路 */
   date_start?: string
   date_end?: string
+  /** 看板下钻时携带的分析上下文（随响应落库，刷新后仍能识别统计范围） */
+  analysis_context?: AnalysisContext
   /** SQL 实际引用的数据表（已通过校验的小写表名） */
   tables_used?: string[]
   /** 本次引用事实表的数据截止日（ISO 日期） */
@@ -468,6 +491,22 @@ export interface ChatResponse {
   timed_out?: boolean
   /** 单轮超时上限（秒） */
   timeout_sec?: number
+  /** 本轮用户指出 AI 错误并自动沉淀纠错规则时的摘要（用于回答卡片“已记住”提示） */
+  correction_learned?: {
+    trigger?: string
+    correct_behavior: string
+    target_node?: string
+    target_node_label?: string
+  } | null
+  /** 本轮实际注入提示词的纠错规则摘要（用于回答卡片“已应用”提示） */
+  corrections_applied?: {
+    id?: string
+    trigger?: string
+    correct_behavior: string
+    target_node?: string
+    target_node_label?: string
+    source?: string
+  }[]
   /** 链接内容分析：ok=true 表示至少成功抓取到一个链接正文 */
   link_lookup?: {
     ok?: boolean
@@ -484,7 +523,22 @@ export interface ChatResponse {
     }[]
   }
   /** 本轮回答引用的知识库条目（含 AI 外部学习自动启用的知识） */
-  knowledge_refs?: { name: string; title: string; auto?: boolean }[]
+  knowledge_refs?: {
+    name: string
+    title: string
+    auto?: boolean
+    sources?: string[]
+    created_at?: string
+    version?: string
+  }[]
+  /** 本轮引用技能的来源与版本（M11）：回答卡片标明「技能/知识」及出处 */
+  skill_meta?: {
+    name?: string
+    title?: string
+    auto?: boolean
+    source?: string
+    version?: string
+  }
   /** 命中并执行的自定义流程信息（按用户教的步骤逐步执行时非空） */
   playbook?: { id?: string; name?: string; steps?: string[]; failed?: number }
   /** 联网检索结果：ok=true 表示本轮确实检索到外部资料 */
@@ -525,6 +579,11 @@ export interface SkillItem {
   source: string
   /** 是否由对话自动学习生成 */
   auto?: boolean
+  /** 技能内容版本（M11）：回答引用时展示来源与版本 */
+  version?: string
+  /** 待审核自动技能标记（列表 /skills/pending 返回） */
+  pending?: boolean
+  dir_name?: string
 }
 
 export interface SkillListResponse {
@@ -616,6 +675,8 @@ export interface ExampleItem {
   label: string
   question: string
   category?: string
+  /** 建议稳定标识（M02）：由「标签+问题」内容哈希生成，采纳/忽略/跟踪按它归并 */
+  id?: string
 }
 
 export interface ExampleResponse {
@@ -673,6 +734,23 @@ export interface SettingsResponse {
   oceanengine_access_token_configured?: boolean
   oceanengine_advertiser_id?: string
   oceanengine_timeout_sec?: number
+  /** 哔哩哔哩商业化 MAPI（OAuth 2.0 + 自定义报表） */
+  bilibili_base_url?: string
+  bilibili_client_id?: string
+  bilibili_client_secret_masked?: string
+  bilibili_client_secret_configured?: boolean
+  bilibili_redirect_uri?: string
+  bilibili_access_token_masked?: string
+  bilibili_access_token_configured?: boolean
+  bilibili_refresh_token_masked?: string
+  bilibili_refresh_token_configured?: boolean
+  bilibili_token_expires_at?: string
+  bilibili_refresh_expires_at?: string
+  bilibili_account_ids?: string
+  bilibili_subject_type?: string
+  bilibili_subject_id?: string
+  bilibili_scope?: string
+  bilibili_timeout_sec?: number
   /** IM 双向机器人（通知推送） */
   im_bot_enabled?: boolean
   im_bot_verify_token_masked?: string
@@ -753,6 +831,18 @@ export interface SettingsUpdate {
   oceanengine_access_token?: string
   oceanengine_advertiser_id?: string
   oceanengine_timeout_sec?: number
+  /** 哔哩哔哩 MAPI：密钥/令牌留空表示不修改，传 "-" 表示清除 */
+  bilibili_base_url?: string
+  bilibili_client_id?: string
+  bilibili_client_secret?: string
+  bilibili_redirect_uri?: string
+  bilibili_access_token?: string
+  bilibili_refresh_token?: string
+  bilibili_account_ids?: string
+  bilibili_subject_type?: string
+  bilibili_subject_id?: string
+  bilibili_scope?: string
+  bilibili_timeout_sec?: number
   im_bot_enabled?: boolean
   im_bot_verify_token?: string
   im_bot_reply_webhook?: string
@@ -807,6 +897,9 @@ export interface ScheduledTask {
   script?: TaskScript | null
   script_status?: 'ready' | 'failed' | ''
   script_error?: string
+  /** 任务归属账号（管理员视图中区分任务属于哪个账号，M05） */
+  owner_id?: string
+  owner_name?: string
   /** 同名同频任务已存在：后端返回的是已有任务而不是新建记录 */
   duplicate?: boolean
 }
@@ -920,6 +1013,15 @@ export interface McpTestResult {
   error: string
 }
 
+/** 内置 MCP 网关工具（/mcp/gateway/tools 与 /catalog，工具名统一以 _tool 结尾） */
+export interface McpBuiltinTool {
+  name: string
+  description: string
+  category: string
+  category_label: string
+  enabled: boolean
+}
+
 /* ---------- 数据看板 ---------- */
 
 /* ---------- 预算建议 ---------- */
@@ -992,6 +1094,8 @@ export interface PlanStat {
   ctr: number | null
   cvr: number | null
   roi: number | null
+  /** 计划下创意数（M13） */
+  creative_count?: number
 }
 
 export interface DashboardAnomaly {
@@ -1497,6 +1601,54 @@ export interface MemoryListResponse {
   user_id: string
 }
 
+/* ---------- 纠错规则 ---------- */
+
+export interface CorrectionRuleItem {
+  id: string
+  user_id: string
+  scope: 'user' | 'global' | string
+  trigger: string
+  wrong_behavior: string
+  correct_behavior: string
+  examples: string
+  target_node: string
+  target_node_label: string
+  enabled: boolean
+  priority: number
+  hit_count: number
+  source: 'auto' | 'manual' | string
+  source_session_id: string
+  source_request_id: string
+  created_at: string
+  updated_at: string
+  last_used_at: string | null
+  editable: boolean
+}
+
+export interface CorrectionNodeOption {
+  value: string
+  label: string
+}
+
+export interface CorrectionRuleListResponse {
+  items: CorrectionRuleItem[]
+  count: number
+  user_id: string
+  can_manage_global: boolean
+  nodes: CorrectionNodeOption[]
+}
+
+export interface CorrectionRulePayload {
+  trigger?: string
+  wrong_behavior?: string
+  correct_behavior?: string
+  examples?: string
+  target_node?: string
+  priority?: number
+  enabled?: boolean
+  scope?: 'user' | 'global'
+}
+
 /** 审计日志条目（/audit） */
 export interface AuditLogItem {
   id: number
@@ -1753,6 +1905,9 @@ export interface AuthConfig {
   register_invite_required?: boolean
   /** 1 积分对应的 token 数（默认 10,000） */
   tokens_per_credit?: number
+  /** 密码策略：最小长度（默认 6）与是否需要字母+数字组合 */
+  password_min_length?: number
+  password_require_complexity?: boolean
   /** 本轮部署标识：变化即代表重新部署过，前端会重新展示一次新手引导 */
   deploy_id?: string
 }

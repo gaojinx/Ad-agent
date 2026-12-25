@@ -89,6 +89,8 @@ def test_task_trash_restore_purge_and_empty_are_scoped(monkeypatch, tmp_path):
         _user("bob", "user", "org-b"),
     ]
     monkeypatch.setattr(auth_store, "list_users", lambda: users)
+    # 任务归属判断的助手已下沉到 app/api_common，补丁目标随之移动
+    monkeypatch.setattr("app.api_common.get_settings", lambda: SimpleNamespace(auth_enabled=True))
     monkeypatch.setattr("app.main.get_settings", lambda: SimpleNamespace(auth_enabled=True))
     admin_a = users[0]
     admin_b = users[2]

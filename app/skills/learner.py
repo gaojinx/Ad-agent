@@ -23,8 +23,9 @@ from typing import Any
 
 import yaml
 
+from app.config import get_settings
 from app.core.llm import extract_json_any, llm_client, render_prompt
-from app.skills.registry import LIBRARY_DIR, load_skills, reload_skills
+from app.skills.registry import LIBRARY_DIR, PENDING_DIR, list_pending_skills, load_skills, reload_skills
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,9 @@ def _build_skill(insight: dict[str, Any], question: str) -> LearnedSkill | None:
     existing = load_skills()
     if any(skill.name == name for skill in existing):
         return None
+    pending = list_pending_skills()
+    if any(skill.get("name") == name for skill in pending):
+        return None
 
     keywords = tuple(
         dict.fromkeys(
@@ -80,9 +84,12 @@ def _build_skill(insight: dict[str, Any], question: str) -> LearnedSkill | None:
     if len(keywords) < 2 or any(len(word) < 2 for word in keywords):
         return None
 
-    # 与已有技能关键词高度重合时视为重复
+    # 与已有技能（含待审核）关键词高度重合时视为重复
     for skill in existing:
         if len(set(keywords) & set(skill.keywords)) >= 3:
+            return None
+    for skill in pending:
+        if len(set(keywords) & set(skill.get("keywords") or [])) >= 3:
             return None
 
     raw_guidance = insight.get("guidance", "")
@@ -108,7 +115,9 @@ def _build_skill(insight: dict[str, Any], question: str) -> LearnedSkill | None:
 
 
 def _write_skill(skill: LearnedSkill, root: Path | None = None) -> Path:
-    base = root or LIBRARY_DIR
+    # M11：默认写待审核区，管理员审核通过后才进入技能库参与路由
+    auto_enable = bool(getattr(get_settings(), "skill_autolearn_auto_enable", False))
+    base = root or (LIBRARY_DIR if auto_enable else PENDING_DIR)
     directory = base / f"auto_{skill.name}"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "SKILL.md"
@@ -185,8 +194,11 @@ def _learn(
         if skill is None:
             return
         path = _write_skill(skill)
-        reload_skills()
-        logger.info("已从对话自动学习技能 %s（%s）", skill.name, path)
+        if bool(getattr(get_settings(), "skill_autolearn_auto_enable", False)):
+            reload_skills()
+            logger.info("已从对话自动学习技能 %s（%s）", skill.name, path)
+        else:
+            logger.info("已从对话自动学习技能，待审核 %s（%s）", skill.name, path)
     except Exception as exc:  # 学习失败不影响主流程
         logger.warning("自动学习技能失败：%s", exc)
 

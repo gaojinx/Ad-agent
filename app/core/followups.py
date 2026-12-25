@@ -57,8 +57,25 @@ def _normalize_question(text: str) -> str:
     return re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", cleaned)
 
 
+def suggestion_id(label: str, question: str) -> str:
+    """建议的稳定标识（M02）：由「标签 + 问题」内容哈希生成。
+
+    同一条建议（同标签同问法）在任何回答里都是同一个 id，
+    采纳 / 忽略 / 跟踪动作按它归并；换一种表述视为新建议。
+    """
+    import hashlib
+
+    digest = hashlib.sha256(f"{label}|{question}".encode("utf-8")).hexdigest()[:12]
+    return f"sg_{digest}"
+
+
 def _item(label: str, question: str) -> dict[str, str]:
-    return {"label": label, "question": _normalize_question(question)}
+    normalized = _normalize_question(question)
+    return {
+        "id": suggestion_id(label, normalized),
+        "label": label,
+        "question": normalized,
+    }
 
 
 def _has(text: str, terms: tuple[str, ...]) -> bool:
@@ -74,7 +91,9 @@ def _unique(items: list[dict[str, str]]) -> list[dict[str, str]]:
         if not question or question in seen:
             continue
         seen.add(question)
-        result.append({"label": item["label"].strip(), "question": question})
+        label = item["label"].strip()
+        # 建议明细级的稳定标识（M02）：采纳 / 忽略 / 跟踪任务按它归并
+        result.append({"id": suggestion_id(label, question), "label": label, "question": question})
     # 按历史点击率微调排序：点击多的追问标签优先展示，未命中历史点击的保持原顺序（稳定排序）
     weights = followup_events.label_weights()
     if weights:

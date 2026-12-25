@@ -26,6 +26,10 @@ _memory_lock = threading.Lock()
 
 _THEMES = {"light", "dark", "system"}
 _THINKING_MODES = {"fast", "deep", "auto"}
+_SEND_KEYS = {"enter", "ctrl_enter"}
+_DEFAULT_PAGES = {"chat", "dashboard", "tasks", "automation", "skills"}
+_TABLE_PAGE_SIZES = {20, 50, 100}
+_TABLE_DENSITIES = {"comfortable", "compact"}
 
 
 def _rw_engine():
@@ -151,6 +155,42 @@ def validate_patch(patch: dict[str, Any]) -> dict[str, Any]:
         cleaned["notified_task_failures"] = _clean_text_list(
             patch["notified_task_failures"], max_items=200, max_len=64
         )
+    if "send_key" in patch:
+        send_key = patch["send_key"]
+        if not isinstance(send_key, str) or send_key not in _SEND_KEYS:
+            raise ValueError("发送方式只能是 enter / ctrl_enter")
+        cleaned["send_key"] = send_key
+    if "auto_scroll" in patch:
+        if not isinstance(patch["auto_scroll"], bool):
+            raise ValueError("自动滚动设置格式不正确")
+        cleaned["auto_scroll"] = patch["auto_scroll"]
+    if "reasoning_expanded" in patch:
+        if not isinstance(patch["reasoning_expanded"], bool):
+            raise ValueError("思考过程展开设置格式不正确")
+        cleaned["reasoning_expanded"] = patch["reasoning_expanded"]
+    if "default_page" in patch:
+        page = patch["default_page"]
+        if not isinstance(page, str) or page not in _DEFAULT_PAGES:
+            raise ValueError("默认首页不在可选范围内")
+        cleaned["default_page"] = page
+    if "table_page_size" in patch:
+        size = patch["table_page_size"]
+        if not isinstance(size, int) or isinstance(size, bool) or size not in _TABLE_PAGE_SIZES:
+            raise ValueError("表格每页行数只能是 20 / 50 / 100")
+        cleaned["table_page_size"] = size
+    if "table_density" in patch:
+        density = patch["table_density"]
+        if not isinstance(density, str) or density not in _TABLE_DENSITIES:
+            raise ValueError("表格密度只能是 comfortable / compact")
+        cleaned["table_density"] = density
+    if "reduced_motion" in patch:
+        if not isinstance(patch["reduced_motion"], bool):
+            raise ValueError("减少动画设置格式不正确")
+        cleaned["reduced_motion"] = patch["reduced_motion"]
+    if "show_trace_rows" in patch:
+        if not isinstance(patch["show_trace_rows"], bool):
+            raise ValueError("数据核对行显示设置格式不正确")
+        cleaned["show_trace_rows"] = patch["show_trace_rows"]
     return cleaned
 
 

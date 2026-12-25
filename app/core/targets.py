@@ -212,6 +212,11 @@ def _clean_payload(payload: dict[str, Any], base: dict[str, Any] | None = None) 
         raise TargetError(f"对象名称过长（最多 {_MAX_SCOPE_LEN} 个字符）")
     if scope_type == "channel":
         scope_value = scope_value.lower()
+    elif scope_type == "plan":
+        # M08：统一校验对象存在性——计划目标必须对应 ad_plan 中的计划，失败给可读提示
+        exists = _plan_exists(scope_value)
+        if exists is False:
+            raise TargetError(f"投放计划「{scope_value}」不存在，请从计划列表中选择")
 
     period_type = str(merged.get("period_type") or "monthly").strip().lower()
     if period_type not in PERIODS:
@@ -255,6 +260,71 @@ def _clean_payload(payload: dict[str, Any], base: dict[str, Any] | None = None) 
         "note": note,
         "enabled": bool(enabled),
     }
+
+
+_PLAN_STATUS_LABELS = {
+    "running": "投放中",
+    "active": "投放中",
+    "finished": "已结束",
+    "paused": "已暂停",
+    "deleted": "已删除",
+}
+
+
+def search_plans(keyword: str = "", limit: int = 20) -> list[dict[str, Any]]:
+    """按计划名检索 ad_plan（M08）：返回计划名 / 渠道 / 状态，供目标配置选择器使用。"""
+    keyword = str(keyword or "").strip()[:64]
+    limit = max(1, min(int(limit or 20), 50))
+    where = ""
+    params: dict[str, Any] = {"limit": limit}
+    if keyword:
+        escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where = "WHERE plan_name LIKE :kw ESCAPE '\\\\' "
+        params["kw"] = f"%{escaped}%"
+    try:
+        _columns, rows = db.execute_select(
+            "SELECT plan_id, plan_name, channel, budget, status, start_date, end_date "
+            f"FROM ad_plan {where}ORDER BY plan_id DESC LIMIT :limit",
+            max_rows=limit,
+            params=params,
+        )
+    except Exception:  # noqa: BLE001 - 数据库不可用时选择器返回空列表，不阻断页面
+        return []
+    items: list[dict[str, Any]] = []
+    for row in rows[:limit]:
+        record = dict(row)
+        raw_status = str(record.get("status") or "").strip().lower()
+        channel = str(record.get("channel") or "").strip().lower()
+        items.append(
+            {
+                "plan_id": int(record.get("plan_id") or 0),
+                "plan_name": str(record.get("plan_name") or ""),
+                "channel": channel,
+                "channel_label": CHANNEL_LABELS.get(channel, channel or "未知渠道"),
+                "status": raw_status,
+                "status_label": _PLAN_STATUS_LABELS.get(raw_status, raw_status or "未知状态"),
+                "budget": float(record.get("budget") or 0),
+                "start_date": str(record.get("start_date") or "")[:10],
+                "end_date": str(record.get("end_date") or "")[:10],
+            }
+        )
+    return items
+
+
+def _plan_exists(plan_name: str) -> bool | None:
+    """计划名是否存在：True/False；数据库不可用返回 None（跳过校验，不拦截提交）。"""
+    name = str(plan_name or "").strip()
+    if not name:
+        return None
+    try:
+        _columns, rows = db.execute_select(
+            "SELECT plan_id FROM ad_plan WHERE plan_name = :name LIMIT 1",
+            max_rows=1,
+            params={"name": name},
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    return bool(rows)
 
 
 def _target_params(target: dict[str, Any]) -> dict[str, Any]:
@@ -830,9 +900,19 @@ def check_risks(
                     continue
                 title = f"目标风险：{risk['name']}"
                 detail = _risk_message(risk)[:480]
+                target_id = str(risk.get("id") or "")
                 for owner in owners:
                     try:
-                        notices.add_notice(owner, "anomaly", title, detail)
+                        # M06：点击通知打开看板并定位到该目标
+                        notices.add_notice(
+                            owner,
+                            "anomaly",
+                            title,
+                            detail,
+                            entity_type="target",
+                            entity_id=target_id,
+                            route=f"/dashboard?target={target_id}",
+                        )
                     except Exception as exc:  # noqa: BLE001 - 单个接收人失败不影响其它人
                         logger.warning("写入目标风险通知失败 %s：%s", owner, exc)
                 alerted[key] = ref_text

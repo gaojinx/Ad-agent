@@ -124,7 +124,7 @@ def test_run_check_dedupes_notifications(tmp_path, monkeypatch):
         ma, "evaluate", lambda *args, **kwargs: {"data_date": "2026-12-17", "breaches": [dict(breach)], "rule_count": 1, "error": ""}
     )
     sent: list[tuple] = []
-    monkeypatch.setattr(notices, "add_notice", lambda owner, kind, title, detail: sent.append((owner, kind, title, detail)))
+    monkeypatch.setattr(notices, "add_notice", lambda owner, kind, title, detail, **kw: sent.append((owner, kind, title, detail)))
 
     first = ma.run_check(dt.date(2026, 12, 18), notify=True)
     assert first["notified"] == 1 and first["new_count"] == 1

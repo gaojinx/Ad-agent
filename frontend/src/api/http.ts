@@ -144,6 +144,12 @@ export function isAccountSession(): boolean {
 export const AUTH_EXPIRED_EVENT = 'ad-agent:auth-expired'
 
 /**
+ * 强制改密：账号带 must_change_password 标记（初始/弱口令、超管重置），
+ * 后端在改密前拦截业务接口（403 + code）。广播后由 auth store 引导到账号安全页。
+ */
+export const MUST_CHANGE_PASSWORD_EVENT = 'ad-agent:must-change-password'
+
+/**
  * 登录令牌兜底：仅当 HttpOnly Cookie 不可用时使用，放 sessionStorage
  * （刷新保留、关标签页即清），不再长期落 localStorage。
  */
@@ -235,7 +241,7 @@ declare module 'axios' {
 }
 
 /** 这些接口的 401 属于业务语义（密码错误/分享密码/静态配置），不能当作登录态失效 */
-const AUTH_EXPIRED_SKIP_PREFIXES = ['/auth/login', '/auth/register', '/share/', '/review/']
+const AUTH_EXPIRED_SKIP_PREFIXES = ['/auth/login', '/auth/register', '/share/']
 
 function isAuthExpiredSkipped(url: string | undefined): boolean {
   if (!url) return false
@@ -294,6 +300,14 @@ http.interceptors.response.use(
       // 登录/注册/公开分享与显式探测请求的 401 是业务错误，不踢登录态。
       if (status === 401 && !config?.skipAuthExpired && !isAuthExpiredSkipped(config?.url)) {
         handleAuthExpired()
+      }
+      // 强制改密拦截：不清登录态，只广播引导用户去改密（后端已放行 /auth/* 与公开路径）
+      if (status === 403 && code === 'must_change_password') {
+        try {
+          window.dispatchEvent(new CustomEvent(MUST_CHANGE_PASSWORD_EVENT))
+        } catch {
+          /* 非浏览器环境忽略 */
+        }
       }
       const readable = detailText(payload?.detail)
       const useStatusHint = !readable || isGenericDetail(readable)

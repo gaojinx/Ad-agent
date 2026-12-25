@@ -1,7 +1,8 @@
-.PHONY: help install init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push backup restore migrate migration
+.PHONY: help install lock init gen meta etl up down logs demo api eval eval-batch eval-gate test lint daily daily-push backup restore migrate migration
 
 help:
 	@echo "make install  安装依赖"
+	@echo "make lock     从当前虚拟环境生成 requirements.lock.txt（剔除 Windows 专属包）"
 	@echo "make init     建库建表 + 只读账号"
 	@echo "make gen      生成 90 天模拟数据"
 	@echo "make meta     构建元信息与向量"
@@ -21,6 +22,14 @@ help:
 
 install:
 	python -m pip install -r requirements.txt
+
+# 生成依赖锁：以当前已验证的虚拟环境为准（跑过 make test 的环境）。
+# 生产可复现构建：make lock 后
+#   docker compose build --build-arg REQUIREMENTS_FILE=requirements.lock.txt
+# 注意：锁文件应在与部署一致的平台上生成并验证一次构建（剔除的 pywin32 为 Windows 专属）。
+lock:
+	python -m pip freeze | grep -v -iE '^pywin32==' > requirements.lock.txt
+	@echo "requirements.lock.txt 已生成（`wc -l < requirements.lock.txt` 个包）"
 
 init:
 	python scripts/init_db.py

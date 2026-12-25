@@ -34,7 +34,7 @@ class AgentState(TypedDict, total=False):
     deadline: float
     attachment_context: str
     attachment_names: list[str]
-    # 本轮附件 ID 列表（相邻追问沿用上一轮附件），视频渲染等技能按原始附件内容解析
+    # 本轮附件 ID 列表（相邻追问沿用上一轮附件），视频读取等按原始附件内容解析
     attachment_ids: list[str]
     intent: str  # in_scope / out_of_scope / unsafe
     intent_reason: str
@@ -44,9 +44,6 @@ class AgentState(TypedDict, total=False):
     clarify_message: str  # 反问澄清的完整文案（reject 直接使用）
     reply_title: str  # 拒答/澄清场景的用户可见标题，优先于默认标题
     general_answer: bool  # 域外问题已由模型正常回答（末尾附投放分析引导）
-    # 视频渲染技能：分镜 JSON 渲染/校验的结构化结果（job_id、summary、items，失败时含 error）
-    video_render: bool
-    video_render_result: dict[str, Any]
     project_help: bool  # 项目配置/接入类问题，走 config_answer 按代码现状给地址与步骤
     data_status: bool  # 数据覆盖情况（最新到几号/有哪些数据源），查库直答
     metric_definition: bool  # 指标口径问题（含显式引用指标），直接按 metrics 配置回答
@@ -64,6 +61,10 @@ class AgentState(TypedDict, total=False):
     action_params: dict[str, Any]
     meta_context: list[str]
     sql: str
+    # 语义通道（DATA_CHANNEL=semantic）：query_report_tool 查询规格
+    # {report, metrics, dimensions, filters, order_by, limit, date_start, date_end}
+    # 数据 MCP 通道（DATA_CHANNEL=mcp）：{tool, args}，tool 为数据域工具名
+    query_spec: dict[str, Any]
     sql_valid: bool
     # SQL 校验后实际引用的表（小写），用于按查询数据源判断新鲜度
     sql_tables: list[str]
@@ -89,6 +90,9 @@ class AgentState(TypedDict, total=False):
     date_end: str
     # 追问可继承的上一轮时间范围 ["YYYY-MM-DD", "YYYY-MM-DD"]，本轮带时间时不生效
     inherited_date_range: list[str]
+    # 看板下钻等场景携带的分析上下文：{date_start, date_end, data_source, channel, plan}
+    # 问题本身不带时间表达时优先按该区间统计；channel/plan 作为提示词上下文注入
+    analysis_context: dict[str, Any]
     truncated: bool  # 结果是否因 LIMIT/fetchmany 截断
     data_warning: str  # 数据新鲜度提醒（滞后或区间超出截止日）
     data_latest: str  # 本次 SQL 引用事实表的最早数据截止日（ISO 日期）
@@ -99,6 +103,9 @@ class AgentState(TypedDict, total=False):
     history: list[dict[str, Any]]
     context_summary: str  # 旧轮次的模型摘要 + 任务续开摘要（长度随模型窗口缩放）
     context_hint: str  # 追问改写兜底模式的结构化上下文提示（空表示无需提示）
+    # 本轮预加载的纠错规则（当前用户 + 全局），按节点 target_node 筛选后注入提示词
+    correction_rules: list[dict[str, Any]]
+    # 命中工具/纠错等轻量辅助信息（保留扩展位，不影响主状态）
     report: str
     # 实际作答模型（主模型失败由兜底接管时记录真实配置），供前端如实标注
     answer_model: dict[str, Any]

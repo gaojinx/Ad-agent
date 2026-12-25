@@ -112,6 +112,24 @@ def _channels(start: dt.date, end: dt.date) -> list[dict[str, Any]]:
     return items
 
 
+def _creative_counts_by_plan() -> dict[tuple[str, str], int]:
+    """按 (计划名, 渠道) 统计创意数（M13：计划明细创意数量下钻）。"""
+    creative_counts: dict[tuple[str, str], int] = {}
+    try:
+        _, rows = db.execute_select(
+            "SELECT p.plan_name AS plan_name, p.channel AS channel, COUNT(*) AS cnt "
+            "FROM ad_creative c JOIN ad_plan p ON p.plan_id = c.plan_id "
+            "GROUP BY p.plan_name, p.channel",
+            max_rows=500,
+        )
+        for row in rows:
+            key = (str(row.get("plan_name") or ""), str(row.get("channel") or ""))
+            creative_counts[key] = int(_num(row.get("cnt")))
+    except Exception:  # noqa: BLE001 - 统计失败不影响主看板
+        return creative_counts
+    return creative_counts
+
+
 def _plans(start: dt.date, end: dt.date, limit: int = 12) -> list[dict[str, Any]]:
     _, rows = db.execute_select(
         "SELECT p.plan_name AS plan_name, p.channel AS channel, SUM(s.cost) AS cost, "
@@ -123,18 +141,22 @@ def _plans(start: dt.date, end: dt.date, limit: int = 12) -> list[dict[str, Any]
         f"LIMIT {int(limit)}",
         max_rows=int(limit),
     )
+    creative_counts = _creative_counts_by_plan()
     items = []
     for row in rows:
         derived = _derive(row)
         channel = str(row.get("channel") or "")
+        plan_name = str(row.get("plan_name") or "")
+        counts_key = (plan_name, channel)
         items.append(
             {
-                "plan_name": str(row.get("plan_name") or ""),
+                "plan_name": plan_name,
                 "channel": channel,
                 "channel_label": CHANNEL_LABELS.get(channel, channel),
+                "creative_count": creative_counts.get(counts_key, 0),
                 **{
-                    key: derived[key]
-                    for key in ("cost", "leads", "cpl", "ctr", "cvr", "roi")
+                    field: derived[field]
+                    for field in ("cost", "leads", "cpl", "ctr", "cvr", "roi")
                 },
             }
         )

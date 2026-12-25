@@ -1,0 +1,163 @@
+# 语义层清单：指标 / 维度 / 权限规则的声明式定义（单一事实源）
+#
+# 分层：AI 会话 → MCP 网关 → MCP Server 瘦工具（list_reports_tool / get_report_schema_tool /
+#       query_report_tool） → 语义层（本文件 + reports.yaml） → 数仓只读副本
+#
+# 修改口径的流程：改定义 → version +1 并更新 updated → 网关审计会记录每次调用
+# 命中的版本；调用方也可通过 get_semantic_version_tool / require_version 对齐版本。
+version: 1
+updated: 2026-12-23
+
+# 网关已知角色（工具白名单按角色收敛，见 app/gateway/policy.py）
+roles: [analyst, viewer, agent]
+
+# ---------------------------------------------------------------- 指标口径
+# agg=sum      可加总量列，输出 SUM(column)
+# agg=ratio    聚合后按 numerator/denominator 计算，分母自动 NULLIF 防除零
+metrics:
+  cost:
+    display_name: 消耗
+    definition: 投放产生的总消耗金额（元）
+    agg: sum
+    column: s.cost
+    decimals: 2
+    unit: 元
+    aliases: [消耗, 花费, 成本]
+  impression:
+    display_name: 曝光量
+    definition: 素材被展示的总次数
+    agg: sum
+    column: s.impression
+    decimals: 0
+    unit: 次
+    aliases: [曝光, 展示]
+  click:
+    display_name: 点击量
+    definition: 素材被点击的总次数
+    agg: sum
+    column: s.click
+    decimals: 0
+    unit: 次
+    aliases: [点击]
+  leads:
+    display_name: 线索数
+    definition: 投放带来的有效线索数量
+    agg: sum
+    column: s.leads
+    decimals: 0
+    unit: 条
+    aliases: [线索, 线索量, 表单]
+    threshold: 3
+  conversion:
+    display_name: 转化数
+    definition: 完成转化的次数
+    agg: sum
+    column: s.conversion
+    decimals: 0
+    unit: 次
+    aliases: [转化]
+  revenue:
+    display_name: 成交金额
+    definition: 投放带来的成交金额（元）
+    agg: sum
+    column: s.revenue
+    decimals: 2
+    unit: 元
+    aliases: [成交, 成交额, 收入, GMV]
+  cpl:
+    display_name: 线索成本
+    definition: 每条线索的平均消耗 = cost / leads，越低越好
+    agg: ratio
+    numerator: s.cost
+    denominator: s.leads
+    decimals: 2
+    unit: 元
+    aliases: [线索成本, 获客成本, 表单成本]
+    threshold: 120
+    threshold_op: gt
+  ctr:
+    display_name: 点击率
+    definition: 点击量占曝光量的比例 = click / impression
+    agg: ratio
+    numerator: s.click
+    denominator: s.impression
+    decimals: 4
+    unit: "%"
+    aliases: [点击率]
+    threshold: 0.015
+    threshold_op: lt
+  cvr:
+    display_name: 转化率
+    definition: 转化数占点击数的比例 = conversion / click
+    agg: ratio
+    numerator: s.conversion
+    denominator: s.click
+    decimals: 4
+    unit: "%"
+    aliases: [转化率]
+    threshold: 0.015
+    threshold_op: lt
+  cpm:
+    display_name: 千次曝光成本
+    definition: 每一千次曝光的平均花费 = cost / impression * 1000
+    agg: ratio
+    numerator: s.cost
+    denominator: s.impression
+    factor: 1000
+    decimals: 2
+    unit: 元
+    aliases: [千次曝光成本, 千次展示成本]
+    threshold: 120
+    threshold_op: gt
+  roi:
+    display_name: 投产比
+    definition: 成交金额与消耗的比值 = revenue / cost
+    agg: ratio
+    numerator: s.revenue
+    denominator: s.cost
+    decimals: 2
+    unit: ""
+    aliases: [投产比, 投资回报率]
+    threshold: 1.2
+    threshold_op: lt
+
+# ---------------------------------------------------------------- 维度
+# column 为带表别名的物理列（别名约定：s=ad_stat, p=ad_plan, c=ad_creative）
+dimensions:
+  stat_date:
+    display_name: 统计日期
+    column: s.stat_date
+    data_type: date
+  channel:
+    display_name: 投放渠道
+    column: p.channel
+    data_type: enum
+    values: [douyin, kuaishou, xiaohongshu, bilibili]
+  plan_id:
+    display_name: 计划ID
+    column: p.plan_id
+    data_type: number
+  plan_name:
+    display_name: 计划名称
+    column: p.plan_name
+    data_type: string
+  creative_id:
+    display_name: 创意ID
+    column: c.creative_id
+    data_type: number
+  creative_title:
+    display_name: 创意标题
+    column: c.title
+    data_type: string
+  video_type:
+    display_name: 创意类型
+    column: c.video_type
+    data_type: enum
+    values: [口播, 剧情, 图文]
+
+# ---------------------------------------------------------------- 行级权限
+# 角色 → 强制注入的过滤条件（编译期并入 WHERE，AI 会话不可绕过、不可重复过滤）
+role_filters: {}
+#  示例：douyin 运营角色只能看抖音渠道
+#  douyin_ops:
+#    - {dimension: channel, op: in, values: [douyin]}

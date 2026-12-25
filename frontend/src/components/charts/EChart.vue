@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import { BarChart, LineChart, PieChart, ScatterChart } from 'echarts/charts'
+import { BarChart, LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import * as echarts from 'echarts/core'
 import type { EChartsCoreOption } from 'echarts/core'
@@ -11,7 +11,6 @@ echarts.use([
   BarChart,
   LineChart,
   PieChart,
-  ScatterChart,
   GridComponent,
   LegendComponent,
   TooltipComponent,
@@ -26,6 +25,10 @@ const props = withDefaults(
   },
 )
 
+const emit = defineEmits<{
+  (e: 'chart-click', params: Record<string, unknown>): void
+}>()
+
 const container = ref<HTMLElement | null>(null)
 let chart: echarts.ECharts | null = null
 let observer: ResizeObserver | null = null
@@ -35,6 +38,7 @@ onMounted(() => {
   if (!container.value) return
   chart = echarts.init(container.value)
   chart.setOption(props.option)
+  chart.on('click', (params) => emit('chart-click', params as unknown as Record<string, unknown>))
   observer = new ResizeObserver(() => {
     // 防抖后再 resize；关闭动画，避免侧栏折叠后图表重绘再拖一帧
     window.clearTimeout(resizeTimer)

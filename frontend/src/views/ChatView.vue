@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import {
   AlarmClock,
@@ -27,17 +27,20 @@ import ContextCarryCard from '@/components/chat/ContextCarryCard.vue'
 import QuestionComposer from '@/components/chat/QuestionComposer.vue'
 import BrandMark from '@/components/common/BrandMark.vue'
 import { WELCOME_GROUPS } from '@/constants/examples'
-import type { AttachmentDetail, AttachmentMeta, ChatReference, QuoteRef, ThinkingMode } from '@/api/types'
+import type { AnalysisContext, AttachmentDetail, AttachmentMeta, ChatReference, QuoteRef, ThinkingMode } from '@/api/types'
 import type { ChatMessage, QueuedItem } from '@/stores/chat'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useHealthStore } from '@/stores/health'
 import { useTasksStore } from '@/stores/tasks'
 
 const store = useChatStore()
+const preferences = usePreferencesStore()
 const authStore = useAuthStore()
 const tasksStore = useTasksStore()
 const router = useRouter()
+const route = useRoute()
 const healthStore = useHealthStore()
 
 const REFERENCE_KIND_LABEL: Record<ChatReference['type'], string> = {
@@ -121,6 +124,50 @@ async function startCarryConversation(): Promise<void> {
 const prefill = ref<{ text: string; ts: number } | null>(null)
 const composerRef = ref<{ focus: () => void; consumePendingImportedTable: () => void } | null>(null)
 const quoted = ref<QuoteRef | null>(null)
+
+/* 看板下钻携带的分析上下文（M01）：随下一问一起提交，后续追问继续沿用同一范围 */
+const analysisContext = ref<AnalysisContext | null>(null)
+
+/** 分析上下文可读文案：回答卡片与输入框上方条共用 */
+const CHANNEL_LABELS: Record<string, string> = {
+  douyin: '抖音',
+  kuaishou: '快手',
+  xiaohongshu: '小红书',
+}
+
+const analysisContextText = computed(() => {
+  const context = analysisContext.value
+  if (!context) return ''
+  const start = context.date_start || ''
+  const end = context.date_end || ''
+  const parts: string[] = []
+  if (start && end) parts.push(start === end ? start : `${start.slice(5).replace('-', '/')} ~ ${end.slice(5).replace('-', '/')}`)
+  if (context.channel) parts.push(`渠道 ${CHANNEL_LABELS[context.channel] ?? context.channel}`)
+  if (context.plan) parts.push(`计划 ${context.plan}`)
+  return parts.join(' · ')
+})
+
+function clearAnalysisContext(): void {
+  analysisContext.value = null
+  const conv = store.activeConversationId ? store.conversations.find((item) => item.id === store.activeConversationId) : null
+  if (conv) conv.analysisContext = undefined
+}
+
+/** 从 URL query 恢复分析上下文：分享链接直达同一统计范围（M01） */
+function contextFromRoute(): AnalysisContext | null {
+  const query = route.query
+  const start = String(query.start ?? '').trim()
+  const end = String(query.end ?? '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) return null
+  const context: AnalysisContext = { date_start: start, date_end: end }
+  const ds = String(query.ds ?? '').trim()
+  const channel = String(query.channel ?? '').trim()
+  const plan = String(query.plan ?? '').trim()
+  if (ds) context.data_source = ds
+  if (channel) context.channel = channel
+  if (plan) context.plan = plan
+  return context
+}
 
 /* 附件「已重新识别」摘要弹窗 */
 const visionDialogVisible = ref(false)
@@ -223,7 +270,13 @@ function onSubmit(
   const skill = refs.find((item) => item.type === 'skill')?.value
   const quote = quoted.value ?? undefined
   quoted.value = null
-  void store.ask(question, attachments, { skill, references: refs, quote, thinkingMode })
+  void store.ask(question, attachments, {
+    skill,
+    references: refs,
+    quote,
+    thinkingMode,
+    analysisContext: analysisContext.value ?? undefined,
+  })
 }
 
 /** 欢迎页示例点击：prefill 项只填入输入框，其余直接发送 */
@@ -435,6 +488,9 @@ watch(
   () => store.activeConversationId,
   () => {
     quoted.value = null
+    // 对话切换后同步该会话的分析上下文：看板下钻发起的会话有范围，普通会话为空（M01）
+    const conv = store.conversations.find((item) => item.id === store.activeConversationId)
+    analysisContext.value = conv?.analysisContext ?? null
     composerRef.value?.focus()
   },
 )
@@ -494,11 +550,12 @@ watch(
   },
 )
 
-// 流式正文增长时，只要用户仍贴在底部就继续跟到底（不再需要手动点「回到最新」）
+// 流式正文增长时，只要用户仍贴在底部就继续跟到底（不再需要手动点「回到最新」）；
+// 通用设置里可关闭自动滚动，关闭后保持当前位置
 watch(
   () => store.messages[store.messages.length - 1]?.streamText?.length ?? 0,
   () => {
-    if (atBottom.value) scrollToBottom()
+    if (atBottom.value && preferences.prefs.auto_scroll !== false) scrollToBottom()
   },
 )
 
@@ -525,6 +582,9 @@ onMounted(() => {
   // 其他页面（看板异常等）跳转过来只填输入框，不自动发送
   const pending = store.takePendingPrefill()
   if (pending) fillComposer(pending)
+  // 看板下钻带过来的统计范围：没有携带时尝试从 URL query 恢复（M01）
+  const pendingContext = store.takePendingAnalysisContext()
+  analysisContext.value = pendingContext ?? contextFromRoute()
   // 悬浮输入框高度会随多行输入 / 排队卡片变化：实时同步给正文留白，避免内容被压住
   if (composerWrap.value) {
     composerObserver = new ResizeObserver((entries) => {
@@ -554,6 +614,9 @@ onBeforeUnmount(() => {
 onActivated(() => {
   const pending = store.takePendingPrefill()
   if (pending) fillComposer(pending)
+  // 看板下钻带过来的统计范围：激活时补消费（KeepAlive 缓存后 onMounted 不再触发）
+  const pendingContext = store.takePendingAnalysisContext()
+  if (pendingContext) analysisContext.value = pendingContext
   // 从数据管理页带「导入表引用」回来时组件不会重新挂载，须在激活时补消费
   composerRef.value?.consumePendingImportedTable()
   atBottom.value = true
@@ -915,6 +978,15 @@ watch(
           </template>
         </div>
       </TransitionGroup>
+
+      <!-- 看板下钻带来的统计范围：本会话后续问题继续按同一范围统计，可清除（M01） -->
+      <div v-if="analysisContextText" class="analysis-context-banner" role="status">
+        <span class="analysis-context-label">本次统计范围</span>
+        <span class="analysis-context-value">{{ analysisContextText }}</span>
+        <button type="button" class="analysis-context-clear" title="清除统计范围，后续问题不再限定区间" @click="clearAnalysisContext">
+          ×
+        </button>
+      </div>
 
       <!-- 积分用完：提示且拦截发送（最终以后端 402 为准） -->
       <div v-if="creditsBlocked" class="credits-blocked-banner" role="alert">

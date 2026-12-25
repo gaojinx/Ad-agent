@@ -37,6 +37,7 @@ _ACTION_BY_PREFIX = [
     ("/auth/login", "login"),
     ("/auth/logout", "logout"),
     ("/memory", "memory_manage"),
+    ("/corrections", "correction_manage"),
     ("/feedback", "feedback"),
     # 知识库：AI 学习相关动作优先匹配，其余归入知识库管理
     ("/knowledge/web-learn/run", "knowledge_learn"),
@@ -44,10 +45,6 @@ _ACTION_BY_PREFIX = [
     ("/knowledge/web-learn/mode", "knowledge_learn_mode"),
     ("/knowledge/consolidate", "knowledge_consolidate"),
     ("/knowledge", "knowledge_manage"),
-    # 视频渲染：分镜渲染、批量渲染与成片校验统一归为 video_render
-    ("/video-render", "video_render"),
-    ("/materials/upload", "material_upload"),
-    ("/materials", "material_manage"),
 ]
 
 # detail JSON 落库上限（MySQL JSON 列必须为合法 JSON，超长时保留摘要而不是截断字符串）

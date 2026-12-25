@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 
 import {
   Check,
@@ -18,6 +19,7 @@ import {
   approvePendingKnowledge,
   cancelKnowledgeWebLearn,
   deleteAutoKnowledge,
+  setKnowledgeEnabled,
   getKnowledge,
   getKnowledgeWebLearnStatus,
   getPendingKnowledge,
@@ -42,6 +44,7 @@ const saving = ref('')
 const keyword = ref('')
 const pending = ref<PendingKnowledgeItem[]>([])
 const active = ref<KnowledgeItem[]>([])
+const route = useRoute()
 const detailVisible = ref(false)
 const detail = ref<PendingKnowledgeItem | null>(null)
 
@@ -221,6 +224,23 @@ function openDetail(item: PendingKnowledgeItem): void {
   detailVisible.value = true
 }
 
+/** 全局搜索跳转（M12）：?name=<知识名> 打开待审核详情，或过滤定位到已启用条目 */
+function focusFromQuery(): void {
+  const name = typeof route.query.name === 'string' ? route.query.name : ''
+  if (!name) return
+  const pendingItem = pending.value.find((item) => item.name === name)
+  if (pendingItem) {
+    openDetail(pendingItem)
+    return
+  }
+  const activeItem = active.value.find((item) => item.name === name)
+  if (activeItem) {
+    keyword.value = activeItem.title
+    const row = document.querySelector<HTMLElement>(`.knowledge-row[data-name="${CSS.escape(name)}"]`)
+    row?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+}
+
 async function load(): Promise<void> {
   const seq = ++loadSeq
   loading.value = true
@@ -350,6 +370,16 @@ function toggleBatchItem(name: string, value: boolean | string | number): void {
   batchSelected.value = { ...batchSelected.value, [name]: Boolean(value) }
 }
 
+/** 摘要纯文本化：剥离开头的列表符号、井号与加粗标记，列表阅读更干净 */
+function cleanSummary(raw: string): string {
+  return String(raw || '')
+    .replace(/^\s*(?:[-*•]\s+|#{1,6}\s*)/, '')
+    .replace(/\*\*/g, '')
+    .replace(/\s+[-–—]\s+/g, '；')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 /** 批量模式下点击整行也能勾选/取消（行内按钮、复选框自身不重复触发） */
 function onPendingRowClick(item: PendingKnowledgeItem, event: MouseEvent): void {
   if (!batchMode.value || bulkBusy.value || saving.value) return
@@ -432,6 +462,21 @@ async function approveAll(): Promise<void> {
     bulkBusy.value = ''
     bulkDone.value = 0
     bulkTotal.value = 0
+  }
+}
+
+async function toggleAutoKnowledge(item: KnowledgeItem): Promise<void> {
+  if (saving.value || consolidateLocked.value) return
+  const next = item.enabled === false
+  saving.value = item.name
+  try {
+    await setKnowledgeEnabled(item.name, next)
+    item.enabled = next
+    ElMessage.success(next ? `已启用「${item.title}」，将参与问答引用` : `已停用「${item.title}」，不再参与问答引用`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '操作失败')
+  } finally {
+    saving.value = ''
   }
 }
 
@@ -611,7 +656,7 @@ function closeConsolidate(): void {
 }
 
 onMounted(() => {
-  void load()
+  void load().then(() => focusFromQuery())
   void loadWebLearnStatus()
 })
 
@@ -626,7 +671,10 @@ onBeforeUnmount(() => {
       <header class="page-head">
         <div class="page-title">
           <h1>知识库</h1>
-          <p v-if="loaded">待审核 {{ pending.length }} · 已启用 {{ active.length }}</p>
+          <p v-if="loaded">
+            待审核 {{ pending.length }} · 已启用 {{ active.length }} ·
+            知识库是「行业解读知识」（报告阶段注入参考）；取数/分析套路请到技能维护
+          </p>
           <p v-else-if="loadError">知识库加载失败</p>
           <p v-else>正在加载知识库…</p>
         </div>
@@ -714,11 +762,11 @@ onBeforeUnmount(() => {
                 取消
               </el-button>
             </template>
-            <template v-else>
+            <template v-else-if="pending.length">
               <el-button
                 size="small"
                 :icon="Operation"
-                :disabled="!pending.length || Boolean(bulkBusy) || consolidateLocked"
+                :disabled="Boolean(bulkBusy) || consolidateLocked"
                 @click="enterBatch"
               >
                 批量处理
@@ -727,29 +775,27 @@ onBeforeUnmount(() => {
                 size="small"
                 type="primary"
                 :loading="bulkBusy === 'all'"
-                :disabled="!pending.length || Boolean(bulkBusy) || consolidateLocked"
+                :disabled="Boolean(bulkBusy) || consolidateLocked"
                 @click="approveAll"
               >
                 <el-icon><Check /></el-icon>一键通过
               </el-button>
             </template>
             <el-tag
-              type="warning"
+              :type="pending.length || bulkBusy ? 'warning' : 'info'"
               effect="plain"
               round
               class="knowledge-pending-tag"
-              :class="{ 'is-placeholder': !pending.length && !bulkBusy }"
-              :aria-hidden="!pending.length && !bulkBusy"
             >
               <template v-if="bulkBusy">处理中 {{ bulkDone }}/{{ bulkTotal }}</template>
-              <template v-else>{{ pending.length }} 条待处理</template>
+              <template v-else>{{ pending.length ? `${pending.length} 条待处理` : '暂无待审核' }}</template>
             </el-tag>
           </div>
         </div>
 
-        <div class="list-panel">
+        <div class="list-panel" :class="{ 'is-empty': !filteredPending.length }">
           <div class="list-panel-scroll">
-            <div class="list-head knowledge-head">
+            <div v-if="filteredPending.length" class="list-head knowledge-head">
               <span>知识条目</span>
               <span>关键词</span>
               <span>来源时间</span>
@@ -779,7 +825,7 @@ onBeforeUnmount(() => {
                   <span class="knowledge-row-title">{{ item.title }}</span>
                   <el-tag size="small" type="warning" effect="plain" round>待审核</el-tag>
                 </div>
-                <div class="list-cell-sub knowledge-summary">{{ item.summary }}</div>
+                <div class="list-cell-sub knowledge-summary">{{ cleanSummary(item.summary) }}</div>
               </div>
               <div class="list-cell knowledge-keywords">
                 <el-tag v-for="word in item.keywords" :key="`${item.name}-${word}`" size="small" effect="plain" round>
@@ -837,15 +883,14 @@ onBeforeUnmount(() => {
               :enterable="false"
               :hide-after="0"
             >
-              <span class="knowledge-web-mode-wrap">
+              <span class="knowledge-web-mode-box">
                 <el-switch
                   :model-value="Boolean(webLearnStatus?.online)"
                   :loading="webModeBusy"
                   :disabled="webModeDisabled"
-                  active-text="联网"
-                  inactive-text="AI能力"
                   @change="toggleWebLearnOnline"
                 />
+                <span class="knowledge-web-mode-text">{{ webLearnStatus?.online ? '联网学习' : 'AI 能力学习' }}</span>
               </span>
             </el-tooltip>
             <el-tooltip
@@ -913,19 +958,24 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="list-panel">
+        <div class="list-panel" :class="{ 'is-empty': !filteredActive.length }">
           <div class="list-panel-scroll">
-            <div class="list-head knowledge-head">
+            <div v-if="filteredActive.length" class="list-head knowledge-head">
               <span>知识条目</span>
               <span>关键词</span>
               <span>类型</span>
               <span>操作</span>
             </div>
 
-            <div v-for="item in filteredActive" :key="item.name" class="list-row knowledge-row">
+            <div
+              v-for="item in filteredActive"
+              :key="item.name"
+              class="list-row knowledge-row"
+              :data-name="item.name"
+            >
               <div class="list-cell knowledge-main">
                 <div class="list-cell-strong" :title="item.title">{{ item.title }}</div>
-                <div class="list-cell-sub knowledge-summary">{{ item.summary }}</div>
+                <div class="list-cell-sub knowledge-summary">{{ cleanSummary(item.summary) }}</div>
               </div>
               <div class="list-cell knowledge-keywords">
                 <el-tag v-for="word in item.keywords" :key="`${item.name}-${word}`" size="small" effect="plain" round>
@@ -937,6 +987,15 @@ onBeforeUnmount(() => {
                 <span v-else class="knowledge-static">内置</span>
               </div>
               <div class="list-cell list-actions knowledge-actions">
+                <button
+                  v-if="item.auto"
+                  class="row-action pill"
+                  type="button"
+                  :disabled="saving === item.name || consolidateLocked"
+                  @click="toggleAutoKnowledge(item)"
+                >
+                  {{ item.enabled === false ? '启用' : '停用' }}
+                </button>
                 <button
                   v-if="item.auto"
                   class="row-action danger"
@@ -1101,6 +1160,33 @@ onBeforeUnmount(() => {
 
 .knowledge-section {
   margin-top: 16px;
+}
+
+.knowledge-web-mode-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.knowledge-web-mode-text {
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.list-panel.is-empty :deep(.async-state) {
+  padding: 22px 16px;
+  gap: 5px;
+}
+
+.list-panel.is-empty :deep(.async-state-title),
+.list-panel.is-empty :deep(.async-state h3),
+.list-panel.is-empty :deep(.async-state strong) {
+  font-size: 13.5px;
 }
 
 .knowledge-section-head {

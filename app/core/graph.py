@@ -13,7 +13,7 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 
 from app.config import context_budget, get_settings
-from app.core import attachments, followups, mcp_hub, meta_store, nodes, project_guide
+from app.core import attachments, corrections, followups, mcp_hub, meta_store, nodes, project_guide
 from app.core import context as context_store
 from app.core import memory as memory_store
 from app.core.state import AgentState
@@ -126,8 +126,6 @@ def route_intent(state: AgentState) -> str:
         return "reject"
     if state.get("action_type"):
         return "action"
-    if state.get("video_render"):
-        return "video_render"
     if state.get("data_status"):
         return "data_status"
     if state.get("metric_definition"):
@@ -211,7 +209,6 @@ _STREAM_NODE_NAMES = {
     "mcp_answer",
     "data_status",
     "action",
-    "video_render",
     "trace_log",
 }
 
@@ -232,14 +229,40 @@ def _deadline_guard(node_fn):
 def build_graph():
     builder = StateGraph(AgentState)
 
+    # 取数通道装配：
+    # - mcp（默认）：经 MCP 网关按数据域调用 query_ad_stat_tool / query_ad_plan_tool /
+    #   query_ad_creative_tool / query_imported_data_tool 等数据工具
+    # - semantic：经 MCP 网关调用语义报表 query_report_tool 瘦工具
+    # 两条通道节点名与 state 键与 NL2SQL 完全一致，路由函数无需感知通道差异。
+    from app.core import mcp_data_nodes, semantic_nodes
+
+    channel = str(get_settings().data_channel or "mcp").lower()
+    if channel == "semantic":
+        retrieve_impl = semantic_nodes.retrieve_reports_node
+        gen_impl = semantic_nodes.gen_query_node
+        validate_impl = semantic_nodes.validate_query_node
+        execute_impl = semantic_nodes.execute_query_node
+        logger.info("Agent 取数通道：semantic（经 MCP 网关 → 语义层）")
+    elif channel == "mcp":
+        retrieve_impl = mcp_data_nodes.retrieve_data_sources_node
+        gen_impl = mcp_data_nodes.gen_query_node
+        validate_impl = mcp_data_nodes.validate_query_node
+        execute_impl = mcp_data_nodes.execute_query_node
+        logger.info("Agent 取数通道：mcp（经 MCP 网关 → 数据域工具 → 只读库）")
+    else:
+        retrieve_impl = nodes.retrieve_meta_node
+        gen_impl = nodes.gen_sql_node
+        validate_impl = nodes.validate_sql_node
+        execute_impl = nodes.execute_sql_node
+
     builder.add_node("understand", _deadline_guard(nodes.understand_node))
     builder.add_node("clarify", _deadline_guard(nodes.clarify_node))
     builder.add_node("intent", _deadline_guard(nodes.intent_node))
     builder.add_node("answer_attachment", _deadline_guard(nodes.attachment_answer_node))
-    builder.add_node("retrieve_meta", _deadline_guard(nodes.retrieve_meta_node))
-    builder.add_node("gen_sql", _deadline_guard(nodes.gen_sql_node))
-    builder.add_node("validate_sql", _deadline_guard(nodes.validate_sql_node))
-    builder.add_node("execute_sql", _deadline_guard(nodes.execute_sql_node))
+    builder.add_node("retrieve_meta", _deadline_guard(retrieve_impl))
+    builder.add_node("gen_sql", _deadline_guard(gen_impl))
+    builder.add_node("validate_sql", _deadline_guard(validate_impl))
+    builder.add_node("execute_sql", _deadline_guard(execute_impl))
     builder.add_node("check_result", _deadline_guard(nodes.check_result_node))
     builder.add_node("gen_report", _deadline_guard(nodes.gen_report_node))
     builder.add_node("reject", _deadline_guard(nodes.reject_node))
@@ -248,7 +271,6 @@ def build_graph():
     builder.add_node("mcp_answer", _deadline_guard(nodes.mcp_answer_node))
     builder.add_node("data_status", _deadline_guard(nodes.data_status_node))
     builder.add_node("action", _deadline_guard(nodes.action_node))
-    builder.add_node("video_render", _deadline_guard(nodes.video_render_node))
     builder.add_node("trace_log", _deadline_guard(nodes.trace_log_node))
 
     builder.set_entry_point("understand")
@@ -267,7 +289,6 @@ def build_graph():
             "config_answer": "config_answer",
             "mcp_answer": "mcp_answer",
             "action": "action",
-            "video_render": "video_render",
             "data_status": "data_status",
             "answer_attachment": "answer_attachment",
             "retrieve_meta": "retrieve_meta",
@@ -279,7 +300,6 @@ def build_graph():
     builder.add_edge("mcp_answer", "trace_log")
     builder.add_edge("data_status", "trace_log")
     builder.add_edge("action", "trace_log")
-    builder.add_edge("video_render", "trace_log")
     builder.add_edge("retrieve_meta", "gen_sql")
     builder.add_conditional_edges(
         "gen_sql",
@@ -809,6 +829,8 @@ def _initial_state(
     trace: list[dict[str, Any]] | None = None,
     attachment_ids: list[str] | None = None,
     playbook_depth: int = 0,
+    analysis_context: dict[str, Any] | None = None,
+    correction_rules: list[dict[str, Any]] | None = None,
 ) -> AgentState:
     return {
         "request_id": request_id,
@@ -871,9 +893,28 @@ def _initial_state(
         "context_hint": context_hint,
         # 追问可继承的上一轮时间范围（ISO 日期对），本轮带时间时不生效
         "inherited_date_range": list(inherited_date_range or []),
+        # 看板下钻携带的分析上下文（date_start/date_end/data_source/channel/plan）
+        "analysis_context": {
+            str(key): str(value)
+            for key, value in (analysis_context or {}).items()
+            if value
+        },
+        # 本轮预加载的纠错规则（当前用户 + 全局），由各节点按 target_node 二次筛选注入
+        "correction_rules": list(correction_rules or []),
         "report": "",
         "trace": list(trace or []),
     }
+
+
+def _load_correction_rules(user_id: str) -> list[dict[str, Any]]:
+    """加载本轮启用的纠错规则；库不可用等异常静默为空，不影响主链路。"""
+    if not user_id:
+        return []
+    try:
+        return corrections.load_for_turn(user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("加载纠错规则失败，本轮忽略：%s", exc)
+        return []
 
 
 def _public_trace(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -933,6 +974,28 @@ def _intent_title(result: dict[str, Any]) -> str:
     return ""
 
 
+def _skill_meta(name: str) -> dict[str, Any]:
+    """技能来源与版本（M11）：未命中或读取失败返回空对象，不影响回答。"""
+    clean = (name or "").strip()
+    if not clean:
+        return {}
+    try:
+        from app.skills.registry import get_skill_payload
+
+        payload = get_skill_payload(clean)
+    except Exception:  # noqa: BLE001 - 元信息仅用于展示
+        payload = None
+    if not payload:
+        return {}
+    return {
+        "name": payload.get("name", clean),
+        "title": payload.get("title", clean),
+        "auto": bool(payload.get("auto")),
+        "source": payload.get("source", ""),
+        "version": payload.get("version", ""),
+    }
+
+
 def public_response(result: dict[str, Any]) -> dict[str, Any]:
     rows = result.get("rows", [])
     columns = result.get("columns", [])
@@ -982,6 +1045,8 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "action_type": result.get("action_type", ""),
         "action_name": result.get("action_name", ""),
         "skill": result.get("skill_name", ""),
+        # 引用技能来源与版本（M11）：回答卡片标出是技能还是知识、来自哪里
+        "skill_meta": _skill_meta(str(result.get("skill_name") or "")),
         "sql": result.get("sql", ""),
         "sql_valid": result.get("sql_valid", False),
         "validate_msg": result.get("validate_msg", ""),
@@ -998,6 +1063,12 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "time_matched": bool(result.get("time_matched", True)),
         "date_start": result.get("date_start", ""),
         "date_end": result.get("date_end", ""),
+        # 看板下钻携带的分析上下文：随响应落库，刷新/换设备回看时仍能识别统计范围
+        "analysis_context": {
+            str(key): str(value)
+            for key, value in (result.get("analysis_context") or {}).items()
+            if value
+        },
         "tables_used": list(result.get("sql_tables") or []),
         "data_latest": str(result.get("data_latest") or ""),
         "range_note": str(result.get("range_note") or ""),
@@ -1011,8 +1082,6 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "fallback_used": bool((result.get("answer_model") or {}).get("fallback")),
         # 链接内容分析：ok=True 表示至少成功抓取到一个链接正文
         "link_lookup": result.get("link_lookup") or {},
-        # 视频渲染技能结果：{ok, job_id, summary, items, ...}，未触发时为空
-        "video_render": result.get("video_render_result") or {},
         # 本轮执行的自定义流程信息 {id, name, steps, failed}（命中 playbook 时非空）
         "playbook": result.get("playbook") or {},
         # 本轮回答引用的知识库条目 [{name, title, auto}]（含 AI 外部学习自动启用的知识）
@@ -1033,6 +1102,10 @@ def public_response(result: dict[str, Any]) -> dict[str, Any]:
         "context_meta": result.get("context_meta", {}),
         "created_at": result.get("created_at")
         or datetime.now().isoformat(timespec="seconds"),
+        # 本轮用户指出 AI 错误并自动沉淀纠错规则时返回摘要，前端据此提示“已记住”
+        "correction_learned": result.get("correction_learned") or None,
+        # 本轮实际注入到提示词的纠错规则摘要，前端据此提示“已应用”
+        "corrections_applied": list(result.get("corrections_applied") or []),
         "trace": _public_trace(result.get("trace", [])),
         # 本轮积分扣费明细 {charged_tokens, charged_credits, balance_tokens, credits, exempt}；
         # 单机模式 / 超级管理员不限额（超管仍记账）时为 None
@@ -1202,6 +1275,16 @@ def _finalize(
     charge = _charge_turn_credits(user_id, result.get("trace", []), request_id)
     if charge:
         result["credit"] = charge
+    # 本轮实际注入过的纠错规则与本轮新学会的规则都先写入响应，再落会话历史，
+    # 这样刷新/回放会话时也能看到“已应用/已记住”的提示。
+    applied_corrections = corrections.consume_applied(request_id)
+    if applied_corrections:
+        result["corrections_applied"] = applied_corrections
+    learned_correction = None
+    if user_id:
+        learned_correction = corrections.preview_turn_rule(user_id, question)
+        if learned_correction:
+            result["correction_learned"] = learned_correction
     context_store.record_turn(
         session_id,
         question=question,
@@ -1225,6 +1308,15 @@ def _finalize(
             session_id=session_id or "",
             request_id=request_id,
         )
+        # 用户指出 AI 错误时自动沉淀纠错规则；失败静默，不影响本轮回答
+        corrections.remember_turn_async(
+            user_id,
+            question,
+            result.get("report", ""),
+            session_id=session_id or "",
+            request_id=request_id,
+        )
+    corrections.flush_hits_async(request_id)
     # 后台从成功对话中沉淀技能，不阻塞本次响应
     try:
         from app.skills.learner import schedule_learn
@@ -1269,6 +1361,7 @@ def run_agent(
     thinking_mode: str = "",
     timeout_sec: int | None = None,
     playbook_depth: int = 0,
+    analysis_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     original = (question or "").strip()
     if not original:
@@ -1303,6 +1396,7 @@ def run_agent(
             release_slot=_release_once,
             turn_budget_tokens=int((reserve or {}).get("budget_tokens") or 0),
             playbook_depth=playbook_depth,
+            analysis_context=analysis_context,
         )
     except BaseException:
         _release_once()
@@ -1335,6 +1429,7 @@ def _run_agent_inner(
     release_slot,
     turn_budget_tokens: int = 0,
     playbook_depth: int = 0,
+    analysis_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     request_id = request_id or uuid.uuid4().hex[:12]
     session_id = session_id or None
@@ -1400,6 +1495,8 @@ def _run_agent_inner(
         trace=visual_traces,
         attachment_ids=list(effective_attachments),
         playbook_depth=playbook_depth,
+        analysis_context=analysis_context,
+        correction_rules=_load_correction_rules(user_id),
     )
     if limit and limit > 0:
         remaining = max(0.01, limit - (time.perf_counter() - started))
@@ -1480,6 +1577,7 @@ def _stream_agent_inner(
     timeout_sec: int | None = None,
     progress: dict[str, Any] | None = None,
     playbook_depth: int = 0,
+    analysis_context: dict[str, Any] | None = None,
 ):
     """流式入口包装：开工前原子预扣额度，结束/异常/取消时结算或释放预扣。"""
     original = (question or "").strip()
@@ -1511,6 +1609,7 @@ def _stream_agent_inner(
             timeout_sec=timeout_sec,
             progress=progress,
             playbook_depth=playbook_depth,
+            analysis_context=analysis_context,
         )
     finally:
         if budget_token is not None:
@@ -1547,6 +1646,7 @@ def _stream_agent_events(
     timeout_sec: int | None = None,
     progress: dict[str, Any] | None = None,
     playbook_depth: int = 0,
+    analysis_context: dict[str, Any] | None = None,
 ):
     """按节点流式产出事件，最后给出与 /chat 一致的完整响应。
 
@@ -1619,6 +1719,8 @@ def _stream_agent_events(
         trace=visual_traces,
         playbook_depth=playbook_depth,
         attachment_ids=list(effective_attachments),
+        analysis_context=analysis_context,
+        correction_rules=_load_correction_rules(user_id),
     )
     initial["context_meta"] = context_meta
     if limit and limit > 0:

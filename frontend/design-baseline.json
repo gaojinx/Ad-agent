@@ -1,0 +1,377 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-24T02:08:24.011Z",
+  "files": {
+    "src/components/ShareManagerDialog.vue": {
+      "hexStyle": 9,
+      "colorFnStyle": 1,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/admin/BackupStatusPanel.vue": {
+      "hexStyle": 25,
+      "colorFnStyle": 1,
+      "important": 1,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/admin/McpPanel.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/charts/EChart.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/AnomalyList.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/AnswerCard.vue": {
+      "hexStyle": 9,
+      "colorFnStyle": 4,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/ContextCarryCard.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/PeriodChanges.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/QuestionComposer.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/ReasoningBlock.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/ReportMarkdown.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/ResultGrid.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/StreamMarkdown.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/ThinkingProcess.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/chat/ToolCallList.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/common/AsyncState.vue": {
+      "hexStyle": 9,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/common/BrandMark.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/common/ExportDropdown.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/common/ExportMenu.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/common/RoleAvatar.vue": {
+      "hexStyle": 1,
+      "colorFnStyle": 16,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/common/RollingNumber.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/layout/AppHeader.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/layout/AppSider.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/layout/CommandPalette.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 1,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/layout/ConversationPanel.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/layout/TaskCenterDrawer.vue": {
+      "hexStyle": 37,
+      "colorFnStyle": 2,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/components/tour/OnboardingTour.vue": {
+      "hexStyle": 1,
+      "colorFnStyle": 2,
+      "important": 0,
+      "rawButtons": 1,
+      "unscoped": 0
+    },
+    "src/layouts/AppLayout.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/AccountView.vue": {
+      "hexStyle": 5,
+      "colorFnStyle": 12,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/AppearanceView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/AuditView.vue": {
+      "hexStyle": 10,
+      "colorFnStyle": 8,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/AutomationView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 1,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/ChatView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 4,
+      "unscoped": 0
+    },
+    "src/views/CreditReportView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/DashboardView.vue": {
+      "hexStyle": 1,
+      "colorFnStyle": 0,
+      "important": 1,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/DataSourceView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/DataView.vue": {
+      "hexStyle": 3,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/ErrorView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 1,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/EvalView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 3,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/FeedbackView.vue": {
+      "hexStyle": 26,
+      "colorFnStyle": 26,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/GeneralView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/KnowledgeView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/LoginView.vue": {
+      "hexStyle": 40,
+      "colorFnStyle": 145,
+      "important": 6,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/ManualView.vue": {
+      "hexStyle": 13,
+      "colorFnStyle": 12,
+      "important": 1,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/OpsView.vue": {
+      "hexStyle": 35,
+      "colorFnStyle": 13,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/SessionsView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 1,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/SettingsHubView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/SettingsView.vue": {
+      "hexStyle": 3,
+      "colorFnStyle": 3,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/ShareView.vue": {
+      "hexStyle": 50,
+      "colorFnStyle": 4,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/SkillsView.vue": {
+      "hexStyle": 3,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 1,
+      "unscoped": 0
+    },
+    "src/views/TasksView.vue": {
+      "hexStyle": 1,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/TrashView.vue": {
+      "hexStyle": 0,
+      "colorFnStyle": 0,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    },
+    "src/views/UsersView.vue": {
+      "hexStyle": 8,
+      "colorFnStyle": 2,
+      "important": 0,
+      "rawButtons": 0,
+      "unscoped": 0
+    }
+  }
+}

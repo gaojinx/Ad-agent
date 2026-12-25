@@ -143,48 +143,6 @@ def _verdict(
     return action, reasons or ["各项指标处于正常区间"], impact
 
 
-def _plan_fatigue() -> dict[int, dict[str, Any]]:
-    """计划 → 衰退/待换新创意信息，供加预算建议交叉降档。
-
-    预算建议（计划口径）与素材生命周期（创意口径）读同一批 ad_stat 数据；
-    若不交叉校验，同一天可能一边说「该计划该加预算」、一边说「该计划
-    主力创意待换新」——两条建议互相打架。这里把生命周期结论折算到计划
-    维度：计划内创意衰退中时不建议加预算，先换素材再放量。
-    """
-    from app.core.material_lifecycle import creative_stages
-
-    try:
-        stages = creative_stages()
-    except Exception:  # noqa: BLE001 - 生命周期模块异常时预算建议照常输出
-        return {}
-    if not stages:
-        return {}
-    _, rows = db.execute_select(
-        "SELECT creative_id, plan_id, title FROM ad_creative", max_rows=2000
-    )
-    result: dict[int, dict[str, Any]] = {}
-    for row in rows:
-        creative_id = int(row.get("creative_id") or 0)
-        info = stages.get(creative_id)
-        if info is None or info.get("stage") not in {"declining", "exhausted"}:
-            continue
-        plan_id = int(row.get("plan_id") or 0)
-        if plan_id <= 0:
-            continue
-        entry = result.setdefault(plan_id, {"items": []})
-        entry["items"].append(
-            {
-                "creative_id": creative_id,
-                "title": str(row.get("title") or "") or str(creative_id),
-                "stage": info.get("stage"),
-                "stage_label": info.get("stage_label") or info.get("stage"),
-                "roi_decay": info.get("roi_decay"),
-                "recent_cost": _num(info.get("recent_cost")),
-            }
-        )
-    return result
-
-
 def build_suggestions(*, days: int = 7) -> dict[str, Any]:
     """近 N 天 vs 上一等长周期的计划级预算建议（确定性规则，不调用模型）。"""
     _, anchor_rows = db.execute_select(
@@ -205,7 +163,6 @@ def build_suggestions(*, days: int = 7) -> dict[str, Any]:
     }
 
     channel_labels = {"douyin": "抖音", "kuaishou": "快手", "xiaohongshu": "小红书"}
-    plan_fatigue = _plan_fatigue()
     # 分渠道阈值：metrics.yaml 的 platforms 覆盖，缺省回全局线（不配时行为不变）
     platform_lines: dict[str, dict[str, Any]] = {}
 
@@ -235,17 +192,6 @@ def build_suggestions(*, days: int = 7) -> dict[str, Any]:
         channel = str(row.get("channel") or "")
         line_roi_floor, line_cpl_threshold = _channel_thresholds(channel)
         action, reasons, impact = _verdict(current, previous, line_roi_floor, line_cpl_threshold)
-        if action == "scale":
-            # 交叉降档：计划内创意衰退中时先换素材再放量，避免两条建议打架
-            fatigue = plan_fatigue.get(int(row.get("plan_id") or 0)) or {}
-            tired = sorted(
-                fatigue.get("items") or [], key=lambda x: -_num(x.get("recent_cost"))
-            )[:2]
-            if tired:
-                names = "、".join(str(item["title"]) for item in tired)
-                action = "watch"
-                reasons.append(f"计划内素材衰退中（{names}），ROI 达标但素材在走下坡路")
-                impact.append("先在素材分析 → 素材健康度生成换新需求，替换后再考虑加预算")
         items.append(
             {
                 "plan_id": int(row.get("plan_id") or 0),

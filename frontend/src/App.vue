@@ -6,6 +6,7 @@ import AppLayout from '@/layouts/AppLayout.vue'
 import { routeLoading } from '@/router/progress'
 import { useAuthStore } from '@/stores/auth'
 import { useHealthStore } from '@/stores/health'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useSkillsStore } from '@/stores/skills'
 
 const route = useRoute()
@@ -13,6 +14,7 @@ const router = useRouter()
 const authStore = useAuthStore()
 const healthStore = useHealthStore()
 const skillsStore = useSkillsStore()
+const preferences = usePreferencesStore()
 
 // 路由尚未匹配（登录校验进行中）或登录页：都不套侧栏骨架，
 // 否则骨架里的会话/任务请求会在登录页抢先发出并弹 401 提示
@@ -29,6 +31,19 @@ watch(
     void router.replace({ path: '/login', query: { redirect: route.fullPath } })
   },
 )
+
+// 通用设置：减少动画（跟随偏好或系统 prefers-reduced-motion），作用于全站过渡与动效
+const applyReducedMotion = (): void => {
+  const manual = preferences.prefs.reduced_motion === true
+  const system =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  document.documentElement.classList.toggle('reduce-motion', manual || system)
+}
+watch(() => preferences.prefs.reduced_motion, applyReducedMotion, { immediate: true })
+if (typeof window.matchMedia === 'function') {
+  window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener?.('change', applyReducedMotion)
+}
 
 // 标签页标题固定为产品名，不随路由或任务状态变化
 document.title = 'Ad Agent · 短视频投放数据分析'

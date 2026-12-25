@@ -16,6 +16,7 @@ import CreditReportView from '@/views/CreditReportView.vue'
 import DataSourceView from '@/views/DataSourceView.vue'
 import DataView from '@/views/DataView.vue'
 import FeedbackView from '@/views/FeedbackView.vue'
+import GeneralView from '@/views/GeneralView.vue'
 import SessionsView from '@/views/SessionsView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import UsersView from '@/views/UsersView.vue'
@@ -49,6 +50,12 @@ const HUBS: Record<HubKey, HubDef> = {
     title: '个人设置',
     tabs: [
       {
+        key: 'general',
+        label: '通用设置',
+        description: '发送快捷键、回答自动滚动与思考过程展开方式等通用偏好，改动立即生效并按账号保存。',
+        component: GeneralView,
+      },
+      {
         key: 'appearance',
         label: '外观设置',
         description: '选择亮色、暗色或跟随系统的界面主题，选择后立即生效并保存在本地。',
@@ -75,13 +82,13 @@ const HUBS: Record<HubKey, HubDef> = {
       {
         key: 'datasource',
         label: '数据源',
-        description: '数据库连接、查询约束、巨量引擎 API、导入表与 MCP 服务配置；保存后对新请求生效。',
+        description: '数据库连接、查询约束、内置 MCP 工具、巨量引擎 API、哔哩哔哩 MAPI、导入表与 MCP 外部工具配置；保存后对新请求生效。',
         component: DataSourceView,
       },
       {
         key: 'data',
         label: '数据管理',
-        description: '通知推送、长期记忆、对话数据、API 访问令牌与本地缓存管理；清空类操作不可恢复。',
+        description: '通知推送、长期记忆、纠错规则、对话数据、API 访问令牌与本地缓存管理；清空类操作不可恢复。',
         component: DataView,
       },
     ],

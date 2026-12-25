@@ -6,12 +6,15 @@
 
 from app.skills.base import Skill
 from app.skills.registry import (
+    approve_pending_skill,
     empty_skill_trash,
+    list_pending_skills,
     list_skill_versions,
     list_skills,
     list_trashed_skills,
     load_skills,
     purge_skill,
+    reject_pending_skill,
     reload_skills,
     restore_skill,
     restore_skill_version,
@@ -22,7 +25,10 @@ from app.skills.registry import (
 
 __all__ = [
     "Skill",
+    "approve_pending_skill",
     "empty_skill_trash",
+    "list_pending_skills",
+    "reject_pending_skill",
     "list_skills",
     "list_skill_versions",
     "list_trashed_skills",

@@ -10,9 +10,7 @@ import {
   EditPen,
   Picture,
   Plus,
-  SwitchButton,
   VideoCamera,
-  VideoPlay,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
@@ -1561,50 +1559,52 @@ onBeforeUnmount(() => {
             <el-button
               size="small"
               plain
-              class="model-test-btn"
+              class="model-test-btn model-action-fixed"
               :loading="testingModel === model.name"
               :disabled="testing || (!!testingModel && testingModel !== model.name)"
               @click="testModel(index)"
             >
               {{ testingModel === model.name ? '测试中' : '测试' }}
             </el-button>
-            <span v-if="activeModel === model.name" class="model-use-state">
-              <el-icon><Check /></el-icon>
-              使用中
-            </span>
-            <el-button
-              v-else
-              size="small"
-              type="primary"
-              plain
-              class="model-switch-btn"
-              :disabled="!hasCapability(model, 'text')"
-              :title="!hasCapability(model, 'text') ? '该模型未标识支持文本对话，不能设为当前使用' : ''"
-              @click="activeModel = model.name"
-            >
-              <el-icon><VideoPlay /></el-icon>
-              设为当前
-            </el-button>
-            <span
-              v-if="activeModel !== model.name && fallbackProfile === model.name"
-              class="model-use-state model-fallback-state"
-              title="主模型连续失败后自动切换到该配置；点击取消兜底"
-              @click="fallbackProfile = ''"
-            >
-              <el-icon><SwitchButton /></el-icon>
-              兜底
-            </span>
-            <el-button
-              v-else-if="activeModel !== model.name"
-              size="small"
-              plain
-              class="model-switch-btn model-fallback-btn"
-              :disabled="!hasCapability(model, 'text')"
-              :title="!hasCapability(model, 'text') ? '该模型未标识支持文本对话，不能设为兜底' : '主模型连续失败后自动切换到该配置'"
-              @click="fallbackProfile = model.name"
-            >
-              设为兜底
-            </el-button>
+            <div class="model-action-slot">
+              <span v-if="activeModel === model.name" class="model-use-state">
+                <el-icon><Check /></el-icon>
+                使用中
+              </span>
+              <el-button
+                v-else
+                size="small"
+                plain
+                class="model-switch-btn model-action-fixed"
+                :disabled="!hasCapability(model, 'text')"
+                :title="!hasCapability(model, 'text') ? '该模型未标识支持文本对话，不能设为当前使用' : ''"
+                @click="activeModel = model.name"
+              >
+                设为当前
+              </el-button>
+            </div>
+            <div class="model-action-slot">
+              <button
+                v-if="activeModel !== model.name && fallbackProfile === model.name"
+                type="button"
+                class="model-fallback-chip"
+                title="主模型连续失败后自动切换到该配置；点击取消兜底"
+                @click="fallbackProfile = ''"
+              >
+                兜底中
+              </button>
+              <el-button
+                v-else-if="activeModel !== model.name"
+                size="small"
+                plain
+                class="model-switch-btn model-fallback-btn model-action-fixed"
+                :disabled="!hasCapability(model, 'text')"
+                :title="!hasCapability(model, 'text') ? '该模型未标识支持文本对话，不能设为兜底' : '主模型连续失败后自动切换到该配置'"
+                @click="fallbackProfile = model.name"
+              >
+                设为兜底
+              </el-button>
+            </div>
             <button
               class="model-icon-btn"
               type="button"
@@ -1645,14 +1645,6 @@ onBeforeUnmount(() => {
                 >当前模型未标识支持视觉</span>
               </div>
               <div class="model-card-url">仅筛选已标识「视觉」能力的模型，用于图片解析</div>
-              <div v-if="visionProfile" class="model-meta">
-                <span class="model-meta-item">
-                  <span class="model-meta-label">模型</span>{{ profileByName(visionProfile)?.model || '—' }}
-                </span>
-                <span class="model-meta-item model-meta-key" :title="profileByName(visionProfile)?.base_url">
-                  <span class="model-meta-label">地址</span>{{ profileByName(visionProfile)?.base_url || '—' }}
-                </span>
-              </div>
             </div>
           </div>
           <div class="model-card-actions">
@@ -1703,14 +1695,6 @@ onBeforeUnmount(() => {
                 >当前模型未标识支持视频</span>
               </div>
               <div class="model-card-url">仅筛选已标识「视频」能力的模型，用于短视频关键帧与画面文字识别</div>
-              <div v-if="videoProfile" class="model-meta">
-                <span class="model-meta-item">
-                  <span class="model-meta-label">模型</span>{{ profileByName(videoProfile)?.model || '—' }}
-                </span>
-                <span class="model-meta-item model-meta-key" :title="profileByName(videoProfile)?.base_url">
-                  <span class="model-meta-label">地址</span>{{ profileByName(videoProfile)?.base_url || '—' }}
-                </span>
-              </div>
             </div>
           </div>
           <div class="model-card-actions">
@@ -1764,14 +1748,6 @@ onBeforeUnmount(() => {
                 >当前模型未标识支持文本对话</span>
               </div>
               <div class="model-card-url">实时问题优先使用该配置，仅筛选已标识「文本对话」能力的模型</div>
-              <div v-if="webProfile" class="model-meta">
-                <span class="model-meta-item">
-                  <span class="model-meta-label">模型</span>{{ profileByName(webProfile)?.model || '—' }}
-                </span>
-                <span class="model-meta-item model-meta-key" :title="profileByName(webProfile)?.base_url">
-                  <span class="model-meta-label">地址</span>{{ profileByName(webProfile)?.base_url || '—' }}
-                </span>
-              </div>
             </div>
           </div>
           <div class="model-card-actions">
@@ -2346,17 +2322,49 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+.model-action-slot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 80px;
+}
+
+.model-action-fixed {
+  width: 100%;
+  margin-left: 0;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
 .model-use-state {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-width: 86px;
-  height: 28px;
+  gap: 3px;
+  width: 80px;
+  height: 24px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--success) 10%, transparent);
   color: var(--success);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
+}
+
+.model-fallback-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 80px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--warning);
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .model-switch-btn {

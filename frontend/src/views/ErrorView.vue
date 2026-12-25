@@ -4,6 +4,8 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import BrandMark from '@/components/common/BrandMark.vue'
+import { usePreferencesStore } from '@/stores/preferences'
+import { landingPath } from '@/utils/landing'
 
 const props = withDefaults(
   defineProps<{
@@ -20,6 +22,7 @@ const props = withDefaults(
 
 const route = useRoute()
 const router = useRouter()
+const preferences = usePreferencesStore()
 
 const isForbidden = computed(() => props.code === '403')
 const fromPath = computed(() => {
@@ -38,7 +41,7 @@ const finalDescription = computed(() => {
 })
 
 function goHome(): void {
-  void router.replace('/chat')
+  void router.replace(landingPath(preferences.prefs.default_page))
 }
 
 function goBack(): void {

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
+import { usePreferencesStore } from '@/stores/preferences'
+
 import StreamMarkdown from './StreamMarkdown.vue'
 
 /**
@@ -20,8 +22,9 @@ const props = withDefaults(
   { live: false, durationMs: 0, seconds: 0 },
 )
 
-// 默认收起，不再随 live 状态自动展开/收起，保留用户手动切换结果
-const open = ref(false)
+const preferences = usePreferencesStore()
+// 默认收起；通用设置开启「默认展开思考过程」时初始即为展开，保留用户手动切换结果
+const open = ref(preferences.prefs.reasoning_expanded === true)
 
 const durationText = computed(() => {
   if (props.durationMs > 0) return `${(props.durationMs / 1000).toFixed(1)}s`

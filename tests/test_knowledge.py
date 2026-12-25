@@ -69,9 +69,13 @@ def test_auto_knowledge_can_be_written_and_routed(tmp_path, monkeypatch):
         assert [item.name for item in selected] == ["auto_douyin_rule"]
         formatted = knowledge.format_knowledge(selected)
         assert "【抖音电商投放新规】（自动学习）" in formatted
-        assert knowledge.refs(selected) == [
-            {"name": "auto_douyin_rule", "title": "抖音电商投放新规", "auto": True}
-        ]
+        refs = knowledge.refs(selected)
+        assert refs[0]["name"] == "auto_douyin_rule"
+        assert refs[0]["title"] == "抖音电商投放新规"
+        assert refs[0]["auto"] is True
+        # M11：引用知识带上来源与版本（创建时间）
+        assert refs[0]["sources"] == ["https://example.com/article"]
+        assert refs[0]["version"] == "2026-12-21T10:00:00"
     finally:
         knowledge.reload_knowledge()
 
@@ -158,6 +162,8 @@ def test_general_answer_injects_auto_knowledge_and_returns_refs(tmp_path, monkey
     assert "【行业知识库参考" in fake.user
     assert "【抖音电商投放新规】（自动学习）" in fake.user
     assert "知识库参考：<标题>" in fake.user
-    assert result["knowledge_refs"] == [
-        {"name": "auto_douyin_rule", "title": "抖音电商投放新规", "auto": True}
-    ]
+    ref = result["knowledge_refs"][0]
+    assert ref["name"] == "auto_douyin_rule"
+    assert ref["title"] == "抖音电商投放新规"
+    assert ref["auto"] is True
+    assert ref["sources"] == ["https://example.com/article"]

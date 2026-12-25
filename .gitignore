@@ -39,6 +39,9 @@ config/import_drop_state.json
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
 
 # Build artifacts
 build/
@@ -71,32 +74,15 @@ reports/
 # 知识库自动学习待审核队列
 config/knowledge/_pending/
 
-# 运行时状态（告警检查/知识联网学习/目标风险/素材换新，缺失时自动重建）
+# 运行时状态（告警检查/知识联网学习/目标风险，缺失时自动重建）
 config/metric_alert_state.json
 config/metric_alert_defaults_seeded.flag
 config/knowledge_web_learn.json
 config/target_risk_state.json
-# 素材生命周期巡检与替换回访状态（换新提醒去重标记，缺失时自动重建）
-config/material_lifecycle_state.json
 config/report_digest_state.json
 
-# 视频渲染：成片与渲染任务落盘（分镜与素材保留入库）
-config/video_render/output/
-# 视频审片分享、投放回流与临时文件（运行时状态）
-config/video_reviews.json
-config/video_reviews.json.tmp
-config/video_render/performance.json
-config/video_render/performance.json.tmp
+# 知识版本归档（运行时自动生成，按需重建）
+config/knowledge_versions/
 
-# 素材分析：上传素材、抽帧与分析缓存（运行时产物）
-config/materials/
-
-# 素材分析还原分镜时生成的背景帧（运行时产物）
-config/video_render/assets/materials/
-
-# 视频工坊运行时产物（渲染输出/TTS/素材帧/分镜，README 除外）
-config/video_render/*
-!config/video_render/README.md
-
-# 临时评审目录
+# 本地评审临时文件
 .reviewtmp/

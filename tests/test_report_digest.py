@@ -36,23 +36,18 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(rd, "_owners", lambda: ["admin_1"])
     monkeypatch.setattr(rd, "_latest_data_date", lambda: date(2026, 12, 17))
     monkeypatch.setattr(rd.dashboard, "build_summary", _fake_summary)
-    # 行动建议两节（预算/素材健康）默认给空结果：单测只关心简报骨架，
+    # 行动建议（预算）默认给空结果：单测只关心简报骨架，
     # 具体内容在 test_build_digest_includes_action_sections 单独覆盖
-    from app.core import budget_advice, material_lifecycle
+    from app.core import budget_advice
 
     monkeypatch.setattr(
         budget_advice, "build_suggestions", lambda **_kw: {"ok": True, "items": [], "summary": {}}
-    )
-    monkeypatch.setattr(
-        material_lifecycle,
-        "lifecycle_overview",
-        lambda **_kw: {"ok": True, "items": [], "summary": {}, "need_refresh": []},
     )
     captured: list[tuple] = []
     monkeypatch.setattr(
         notices,
         "add_notice",
-        lambda owner, kind, title, detail: captured.append((owner, kind, title, detail)) or {"id": "n1"},
+        lambda owner, kind, title, detail, **kw: captured.append((owner, kind, title, detail)) or {"id": "n1"},
     )
     return captured
 
@@ -209,8 +204,8 @@ def test_maybe_run_weekly_weekday_match(isolated):
 
 
 def test_build_digest_includes_action_sections(isolated, monkeypatch):
-    """简报的行动建议两节：预算四档 + 素材健康，让日报从「发生了什么」升级为「该做什么」。"""
-    from app.core import budget_advice, material_lifecycle
+    """简报的行动建议：预算四档，让日报从「发生了什么」升级为「该做什么」。"""
+    from app.core import budget_advice
 
     monkeypatch.setattr(
         budget_advice,
@@ -226,36 +221,20 @@ def test_build_digest_includes_action_sections(isolated, monkeypatch):
             "summary": {"reduce": 1, "scale": 1, "watch": 1, "hold": 1},
         },
     )
-    monkeypatch.setattr(
-        material_lifecycle,
-        "lifecycle_overview",
-        lambda **_kw: {
-            "ok": True,
-            "summary": {"exhausted": 2, "declining": 1, "stable": 3, "new": 0},
-            "need_refresh": [
-                {"creative_title": "衰退素材A", "stage": "exhausted"},
-                {"creative_title": "衰退素材B", "stage": "exhausted"},
-                {"creative_title": "衰退素材C", "stage": "declining"},
-            ],
-        },
-    )
     digest = rd.build_digest("daily")
     detail = digest["detail"]
     assert "预算建议：降计划A、加计划B，观察 1 条、保持 1 条" in detail
-    assert "素材健康：待换新 2 条、衰退 1 条（衰退素材A、衰退素材B 等）" in detail
 
 
 def test_build_digest_action_sections_degrade_silently(isolated, monkeypatch):
-    """预算/素材模块异常时只丢该节，简报主体照常生成。"""
-    from app.core import budget_advice, material_lifecycle
+    """预算模块异常时只丢该节，简报主体照常生成。"""
+    from app.core import budget_advice
 
     def boom(**_kw):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(budget_advice, "build_suggestions", boom)
-    monkeypatch.setattr(material_lifecycle, "lifecycle_overview", boom)
     digest = rd.build_digest("daily")
     assert digest["ok"] is True
     assert "预算建议" not in digest["detail"]
-    assert "素材健康" not in digest["detail"]
     assert "核心指标" in digest["detail"]  # 主体内容不受影响

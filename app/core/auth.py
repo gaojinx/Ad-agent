@@ -104,7 +104,7 @@ class User:
         }
 
 
-# 初始超级管理员若仍在使用这些内置弱口令，标记为“建议改密”（仅提醒，不强制）
+# 初始超级管理员若仍在使用这些内置弱口令，标记为“必须改密”（中间件按设置强制拦截）
 _WEAK_BOOTSTRAP_PASSWORDS = ("admin123456", "admin", "123456", "password")
 
 
@@ -235,11 +235,22 @@ def normalize_username(raw: str | None) -> str:
 
 
 def validate_password(password: str) -> str:
-    """返回错误提示；空串表示通过。只限制长度，不做字符组合要求（纯数字也可）。"""
-    if len(password) < 6:
-        return "密码至少 6 位"
+    """返回错误提示；空串表示通过。
+
+    默认只限制长度（6~64 位，纯数字也可）；通过 AUTH_PASSWORD_MIN_LENGTH 与
+    AUTH_PASSWORD_REQUIRE_COMPLEXITY 可按部署要求收紧。
+    """
+    settings = get_settings()
+    min_len = max(6, int(getattr(settings, "auth_password_min_length", 6) or 6))
+    if len(password) < min_len:
+        return f"密码至少 {min_len} 位"
     if len(password) > 64:
         return "密码不超过 64 位"
+    if getattr(settings, "auth_password_require_complexity", False):
+        has_letter = any(ch.isalpha() for ch in password)
+        has_digit = any(ch.isdigit() for ch in password)
+        if not (has_letter and has_digit):
+            return "密码需同时包含字母和数字"
     return ""
 
 
@@ -781,7 +792,7 @@ def bootstrap_admin() -> User | None:
     )
     if weak:
         logger.warning(
-            "已创建初始超级管理员：%s（默认口令，仅作安全提醒，不强制修改密码）", user.username
+            "已创建初始超级管理员：%s（默认口令，需在改密后才能使用业务接口）", user.username
         )
     else:
         logger.warning("已创建初始超级管理员：%s", user.username)
@@ -791,7 +802,7 @@ def bootstrap_admin() -> User | None:
 def flag_weak_passwords() -> int:
     """启动时扫描：仍在用内置弱口令的超管账号打上提醒标记（返回命中数）。
 
-    标记只用于启动日志、/health 与前端提醒，不拦截登录和任何接口（不强制修改密码）。
+    标记供启动日志、/health、前端提醒与中间件强制拦截使用（AUTH_FORCE_PASSWORD_CHANGE 默认开启）。
     """
     if not get_settings().auth_enabled:
         return 0
@@ -811,7 +822,7 @@ def flag_weak_passwords() -> int:
                 update_user(user.id, must_change_password=True)
     if matched:
         logger.warning(
-            "检测到 %s 个超级管理员仍在使用默认/弱口令（仅作安全提醒，不强制修改密码；"
+            "检测到 %s 个超级管理员仍在使用默认/弱口令（已标记强制改密，改密前业务接口将被拦截；"
             "可在「账号 → 修改密码」中自行更换）",
             matched,
         )
@@ -1031,6 +1042,30 @@ def user_from_token(token: str | None) -> User | None:
 def revoke_issued(user_id: str) -> None:
     """令牌版本已在库中提升；这里让缓存立刻失效。"""
     _invalidate_cache(user_id)
+
+
+def revoke_all_sessions(user_id: str) -> User | None:
+    """让该账号所有已签发令牌立即失效（提升 token_version），用于「退出全部设备」。"""
+    current = get_user(user_id)
+    if current is None:
+        return None
+    if _ensure_table():
+        try:
+            with _rw_engine().begin() as conn:
+                conn.execute(
+                    text(f"UPDATE {_TABLE} SET token_version = token_version + 1 WHERE id = :uid"),
+                    {"uid": user_id},
+                )
+            _invalidate_cache(user_id)
+            return get_user(user_id)
+        except Exception as exc:
+            logger.warning("全端退出更新令牌版本失败：%s", exc)
+    with _fallback_lock:
+        item = _fallback_users.get(user_id)
+        if item:
+            item["token_version"] = int(item.get("token_version") or 1) + 1
+    _invalidate_cache(user_id)
+    return get_user(user_id)
 
 
 # ---------------------------------------------------------------- 登录失败限制

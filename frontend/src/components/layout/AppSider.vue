@@ -11,7 +11,6 @@ import {
   DocumentChecked,
   EditPen,
   Expand,
-  Film,
   Fold,
   MagicStick,
   Plus,
@@ -19,7 +18,7 @@ import {
   Setting,
   Share,
   Star,
-  VideoCamera,
+  Timer,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { SessionSearchItem } from '@/api/types'
@@ -31,6 +30,7 @@ import { getPendingKnowledge, searchSessions } from '@/api'
 import { useIsMobile } from '@/composables/useIsMobile'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useSkillsStore } from '@/stores/skills'
 import { useTasksStore } from '@/stores/tasks'
 
@@ -50,7 +50,43 @@ const authStore = useAuthStore()
 const chatStore = useChatStore()
 const tasksStore = useTasksStore()
 const skillsStore = useSkillsStore()
+const preferences = usePreferencesStore()
 const active = computed(() => route.path)
+
+const siderMenuSettled = ref(false)
+
+function settleSiderMenu(): void {
+  if (siderMenuSettled.value) return
+  void nextTick(() => {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        siderMenuSettled.value = true
+      })
+    })
+  })
+}
+
+let siderSettleTimer: number | undefined
+
+if (preferences.loaded) {
+  settleSiderMenu()
+}
+watch(
+  () => preferences.loaded,
+  (loaded) => {
+    if (loaded) settleSiderMenu()
+  },
+)
+
+onMounted(() => {
+  if (!siderMenuSettled.value) {
+    siderSettleTimer = window.setTimeout(settleSiderMenu, 2500)
+  }
+})
+onBeforeUnmount(() => {
+  if (siderSettleTimer !== undefined) window.clearTimeout(siderSettleTimer)
+})
+
 const pendingKnowledgeCount = ref(0)
 const shareDialogVisible = ref(false)
 const shareSessionId = ref('')
@@ -121,9 +157,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', onWindowClick)
   window.removeEventListener('keydown', onGlobalKeydown)
 })
-const trashCount = computed(
-  () => chatStore.trashCount + tasksStore.trashCount + skillsStore.trashCount,
-)
+const trashCount = computed(() => {
+  const seesSkillTrash = authStore.isAdmin || !authStore.authEnabled
+  const skillCount = seesSkillTrash ? skillsStore.trashCount : 0
+  return chatStore.trashCount + tasksStore.trashCount + skillCount
+})
 
 function refreshPendingKnowledge(): void {
   void getPendingKnowledge()
@@ -140,11 +178,13 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   // 未登录时不发任何业务请求，避免登录页被 401 通知刷屏
   if (!authStore.loggedIn) return
-  // 回收站页面仅管理员可见，普通用户不必请求回收站数据
-  if (authStore.isAdmin || !authStore.authEnabled) {
-    void tasksStore.loadTrash()
+  // 回收站对所有账号开放（M05）：会话/任务回收站按账号隔离，普通用户也加载自己的；
+  // 技能回收站接口仅管理员，普通用户不请求（避免必然 403）
+  const seesSkillTrash = authStore.isAdmin || !authStore.authEnabled
+  void tasksStore.loadTrash()
+  void chatStore.syncTrashFromServer()
+  if (seesSkillTrash) {
     void skillsStore.loadTrash()
-    void chatStore.syncTrashFromServer()
     refreshPendingKnowledge()
   }
   // 侧栏对话列表以服务端数据库为准：启动时同步一次（只拉列表，消息点开再加载）
@@ -384,10 +424,9 @@ function onMenuSelect(): void {
 /** 悬停即预取目标页 chunk，点击时无需等待网络，也不在后台空转解析大依赖 */
 const PREFETCH_VIEWS: Record<string, () => Promise<unknown>> = {
   '/dashboard': () => import('@/views/DashboardView.vue'),
-  '/materials': () => import('@/views/MaterialsView.vue'),
-  '/video-studio': () => import('@/views/VideoStudioView.vue'),
   '/eval': () => import('@/views/EvalView.vue'),
   '/tasks': () => import('@/views/TasksView.vue'),
+  '/automation': () => import('@/views/AutomationView.vue'),
   '/skills': () => import('@/views/SkillsView.vue'),
   '/knowledge': () => import('@/views/KnowledgeView.vue'),
   '/trash': () => import('@/views/TrashView.vue'),
@@ -528,6 +567,7 @@ async function deleteSelected(): Promise<void> {
       :collapse-transition="false"
       router
       class="sider-menu sider-main-menu"
+      :class="{ 'sider-prefs-pending': !siderMenuSettled }"
       data-tour="nav-menu"
       @select="onMenuSelect"
     >
@@ -552,39 +592,15 @@ async function deleteSelected(): Promise<void> {
           <span class="menu-title">数据看板</span>
         </template>
       </el-menu-item>
-      <el-menu-item index="/materials" data-tour="nav-materials" @mouseenter="prefetchView('/materials')">
-        <el-icon><Film /></el-icon>
-        <template #title>
-          <span class="menu-title">素材分析</span>
-        </template>
-      </el-menu-item>
-      <el-menu-item
-        index="/video-studio"
-        data-tour="nav-video-studio"
-        @mouseenter="prefetchView('/video-studio')"
-      >
-        <el-icon><VideoCamera /></el-icon>
-        <template #title>
-          <span class="menu-title">视频工坊</span>
-        </template>
-      </el-menu-item>
-      <el-menu-item
-        v-if="authStore.isAdmin || !authStore.authEnabled"
-        index="/eval"
-        @mouseenter="prefetchView('/eval')"
-      >
-        <el-icon><DocumentChecked /></el-icon>
-        <template #title>
-          <span class="menu-title">评估报告</span>
-        </template>
-      </el-menu-item>
       <el-menu-item index="/tasks" @mouseenter="prefetchView('/tasks')">
         <el-icon><AlarmClock /></el-icon>
         <template #title>定时任务</template>
       </el-menu-item>
-      <el-menu-item index="/skills" @mouseenter="prefetchView('/skills')">
-        <el-icon><MagicStick /></el-icon>
-        <template #title>技能</template>
+      <el-menu-item index="/automation" @mouseenter="prefetchView('/automation')">
+        <el-icon><Timer /></el-icon>
+        <template #title>
+          <span class="menu-title">自动化与告警</span>
+        </template>
       </el-menu-item>
       <el-menu-item
         v-if="authStore.isAdmin || !authStore.authEnabled"
@@ -597,11 +613,21 @@ async function deleteSelected(): Promise<void> {
           <span v-if="pendingKnowledgeCount" class="menu-badge">{{ pendingKnowledgeCount }}</span>
         </template>
       </el-menu-item>
+      <el-menu-item index="/skills" @mouseenter="prefetchView('/skills')">
+        <el-icon><MagicStick /></el-icon>
+        <template #title>技能</template>
+      </el-menu-item>
       <el-menu-item
         v-if="authStore.isAdmin || !authStore.authEnabled"
-        index="/trash"
-        @mouseenter="prefetchView('/trash')"
+        index="/eval"
+        @mouseenter="prefetchView('/eval')"
       >
+        <el-icon><DocumentChecked /></el-icon>
+        <template #title>
+          <span class="menu-title">评估报告</span>
+        </template>
+      </el-menu-item>
+      <el-menu-item index="/trash" @mouseenter="prefetchView('/trash')">
         <el-icon><Delete /></el-icon>
         <template #title>
           <span class="menu-title">回收站</span>

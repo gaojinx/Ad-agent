@@ -8,8 +8,12 @@ import { ApiError } from '@/api/http'
 import type { CaptchaResponse } from '@/api/types'
 import BrandMark from '@/components/common/BrandMark.vue'
 import { useAuthStore } from '@/stores/auth'
+import { usePreferencesStore } from '@/stores/preferences'
+import { landingPath } from '@/utils/landing'
+import { passwordPolicyError, passwordPolicyHint } from '@/utils/passwordPolicy'
 
 const authStore = useAuthStore()
+const preferences = usePreferencesStore()
 const router = useRouter()
 const route = useRoute()
 
@@ -53,7 +57,14 @@ const submitDisabled = computed(() => {
   }
   if (isRegister.value) {
     if (inviteRequired.value && !form.inviteCode.trim()) return true
-    return form.password.length < 6 || form.password !== form.confirmPassword
+    return (
+      Boolean(
+        passwordPolicyError(form.password, {
+          minLength: authStore.passwordMinLength,
+          requireComplexity: authStore.passwordRequireComplexity,
+        }),
+      ) || form.password !== form.confirmPassword
+    )
   }
   if (mfaRequired.value && !/^\d{6}$/.test(form.mfaCode.trim())) return true
   return false
@@ -161,8 +172,12 @@ async function submit(): Promise<void> {
   const username = form.username.trim()
   const captchaCode = form.code.trim().toUpperCase()
   if (isRegister.value) {
-    if (form.password.length < 6) {
-      errorText.value = '密码至少 6 位'
+    const policyError = passwordPolicyError(form.password, {
+      minLength: authStore.passwordMinLength,
+      requireComplexity: authStore.passwordRequireComplexity,
+    })
+    if (policyError) {
+      errorText.value = policyError
       return
     }
     if (form.password !== form.confirmPassword) {
@@ -189,11 +204,15 @@ async function submit(): Promise<void> {
         ...(mfaRequired.value ? { mfa_code: form.mfaCode.trim() } : {}),
       })
     }
-    // 默认/弱口令只提醒不强制：登录后由顶栏的「建议改密」提示引导自行修改
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/chat'
+    // 登录后按账号偏好进入默认首页（通用设置里可选）；带 redirect 参数时仍按参数跳转
+    await preferences.load(true)
+    const fallbackLanding = landingPath(preferences.prefs.default_page)
+    // 默认/弱口令账号由后端强制改密（403 code=must_change_password，前端引导到账号安全页）；
+    // AUTH_FORCE_PASSWORD_CHANGE=false 时退回仅顶栏「建议改密」提醒
+    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : fallbackLanding
     // 只接受站内绝对路径：用 URL 解析校验同源，拒绝 //evil.com、/\evil.com、
     // 以及 %09/%0A 等控制字符（浏览器会剥离后当协议相对地址跳外站）
-    let safeRedirect = '/chat'
+    let safeRedirect = fallbackLanding
     try {
       if (redirect.startsWith('/') && !/[\u0000-\u001f\\]/.test(redirect)) {
         const parsed = new URL(redirect, window.location.origin)
@@ -246,12 +265,14 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   await authStore.loadConfig()
   if (!authStore.authEnabled) {
-    await router.replace('/chat')
+    await preferences.load(true)
+    await router.replace(landingPath(preferences.prefs.default_page))
     return
   }
   // 已有 Cookie 会话（无本地令牌）也要能直接进主界面
   if (await authStore.refreshMe()) {
-    window.location.replace('/chat')
+    await preferences.load(true)
+    window.location.replace(landingPath(preferences.prefs.default_page))
     return
   }
   await loadCaptcha()
@@ -474,7 +495,7 @@ onMounted(async () => {
                 type="password"
                 size="large"
                 show-password
-                placeholder="至少 6 位"
+                :placeholder="passwordPolicyHint({ minLength: authStore.passwordMinLength, requireComplexity: authStore.passwordRequireComplexity })"
                 autocomplete="new-password"
                 :prefix-icon="Key"
               />
@@ -1807,15 +1828,15 @@ onMounted(async () => {
   width: 100%;
   height: 46px;
   margin-top: 2px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 12px;
   font-weight: 600;
   letter-spacing: 2px;
-  color: #f8fbff;
-  background: linear-gradient(135deg, #3b82f6 0%, #6366f1 52%, #8b5cf6 100%);
+  color: #ffffff;
+  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
   box-shadow:
-    0 12px 26px rgba(59, 130, 246, 0.3),
-    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+    0 10px 24px rgba(37, 99, 235, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
   transition:
     transform 0.16s ease,
     box-shadow 0.2s ease,
@@ -1824,20 +1845,21 @@ onMounted(async () => {
 
 .login-submit:hover:not(.is-disabled) {
   transform: translateY(-1px);
-  filter: saturate(118%);
+  filter: brightness(1.06);
   box-shadow:
-    0 16px 32px rgba(79, 110, 247, 0.38),
-    inset 0 1px 0 rgba(255, 255, 255, 0.4);
+    0 14px 28px rgba(37, 99, 235, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .login-submit:active:not(.is-disabled) {
   transform: translateY(0);
 }
 
-.login-submit.is-disabled {
-  color: rgba(245, 250, 255, 0.7);
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.12);
+.login-submit.is-disabled,
+.login-submit.is-disabled:hover {
+  color: rgba(255, 255, 255, 0.86);
+  background: rgba(59, 130, 246, 0.46);
+  border-color: rgba(147, 197, 253, 0.28);
   box-shadow: none;
 }
 

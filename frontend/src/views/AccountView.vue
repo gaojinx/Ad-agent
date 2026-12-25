@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 
 import { Lock, Refresh, WarningFilled } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { changePassword, getMyCredits, mfaDisable, mfaEnable, mfaSetup } from '@/api/auth'
 import { ApiError } from '@/api/http'
@@ -10,6 +10,7 @@ import type { CreditLogItem, CreditMeResponse, MfaSetupResponse } from '@/api/ty
 import RoleAvatar from '@/components/common/RoleAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { formatCredits, formatTokens } from '@/utils/credits'
+import { passwordPolicyError, passwordPolicyHint } from '@/utils/passwordPolicy'
 
 const authStore = useAuthStore()
 
@@ -149,6 +150,29 @@ function openPasswordDialog(): void {
   pwdVisible.value = true
 }
 
+function formatDate(value: string): string {
+  return String(value || '').replace('T', ' ').slice(0, 16) || '—'
+}
+
+async function logoutAllDevices(): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      '退出全部设备后，当前账号在所有浏览器/设备上的登录态都会失效，需要重新登录。确定继续吗？',
+      '退出全部设备',
+      { type: 'warning', confirmButtonText: '退出全部设备', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await authStore.logoutAllDevices()
+    ElMessage.success('已退出全部设备，请重新登录')
+    window.location.replace('/login')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '操作失败')
+  }
+}
+
 async function submitPasswordChange(): Promise<void> {
   if (pwdSaving.value) return
   pwdError.value = ''
@@ -156,8 +180,12 @@ async function submitPasswordChange(): Promise<void> {
     pwdError.value = '请输入原密码'
     return
   }
-  if (pwdForm.newPassword.length < 6) {
-    pwdError.value = '新密码至少 6 位'
+  const policyError = passwordPolicyError(pwdForm.newPassword, {
+    minLength: authStore.passwordMinLength,
+    requireComplexity: authStore.passwordRequireComplexity,
+  })
+  if (policyError) {
+    pwdError.value = policyError
     return
   }
   if (pwdForm.newPassword !== pwdForm.confirmPassword) {
@@ -190,7 +218,7 @@ async function submitPasswordChange(): Promise<void> {
       <header class="page-head">
         <div class="page-title">
           <h1>账号与积分</h1>
-          <p>查看当前账号的积分余额、本月用量与最近流水，管理登录密码</p>
+          <p>查看当前账号的积分余额、本月用量与最近流水，管理登录密码与登录态</p>
         </div>
         <div class="page-actions">
           <el-button
@@ -208,15 +236,15 @@ async function submitPasswordChange(): Promise<void> {
       </section>
 
       <template v-else>
-        <!-- 弱口令提醒：只在设置页展示，顶栏不再常驻 -->
+        <!-- 强制改密：账号仍在用初始/弱口令，改密前业务接口已被后端拦截 -->
         <section v-if="authStore.user?.must_change_password" class="settings-card security-card">
           <div class="security-alert">
             <span class="security-icon">
               <el-icon :size="18"><WarningFilled /></el-icon>
             </span>
             <div class="security-text">
-              <strong>建议修改密码</strong>
-              <p>当前账号仍在使用默认/弱口令，为保障账号安全建议尽快修改密码（仅提醒，不影响正常使用）。</p>
+              <strong>必须修改密码后才能继续使用</strong>
+              <p>当前账号仍在使用默认/弱口令，改密前除账号设置外的功能已被暂时停用；修改密码后需重新登录。</p>
             </div>
             <el-button type="warning" plain @click="openPasswordDialog">修改密码</el-button>
           </div>
@@ -297,8 +325,19 @@ async function submitPasswordChange(): Promise<void> {
             <div class="profile-main">
               <strong>{{ authStore.displayName }}</strong>
               <span>{{ authStore.roleLabel || '普通用户' }}</span>
+              <span class="account-meta muted">
+                <template v-if="authStore.user?.last_login_at">
+                  上次登录 {{ formatDate(authStore.user.last_login_at) }} ·
+                </template>
+                <template v-if="authStore.user?.created_at">
+                  注册于 {{ formatDate(authStore.user.created_at) }}
+                </template>
+              </span>
             </div>
-            <el-button :icon="Lock" @click="openPasswordDialog">修改密码</el-button>
+            <div class="account-profile-actions">
+              <el-button :icon="Lock" @click="openPasswordDialog">修改密码</el-button>
+              <el-button type="danger" plain @click="logoutAllDevices">退出全部设备</el-button>
+            </div>
           </div>
         </section>
 
@@ -342,7 +381,7 @@ async function submitPasswordChange(): Promise<void> {
             type="password"
             show-password
             autocomplete="new-password"
-            placeholder="至少 6 位"
+            :placeholder="passwordPolicyHint({ minLength: authStore.passwordMinLength, requireComplexity: authStore.passwordRequireComplexity })"
           />
         </el-form-item>
         <el-form-item label="确认新密码">
@@ -581,6 +620,17 @@ async function submitPasswordChange(): Promise<void> {
 
 .account-logs .credit-log-item {
   padding: 9px 2px;
+}
+
+.account-meta {
+  font-size: 12px;
+}
+
+.account-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .account-profile {

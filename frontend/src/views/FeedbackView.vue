@@ -10,12 +10,14 @@ import {
   getAnswerQuality,
   getEvalCaseSuggestion,
   getFeedbackRecords,
+  getSuggestionActions,
   getTraceDetail,
   listEvalCases,
   saveEvalCaseFromFeedback,
   updateFeedbackRecord,
 } from '@/api/chat'
 import type { AnswerQualityReport, FeedbackRecord, TraceDetail } from '@/api/types'
+import type { SuggestionActionItem } from '@/api/chat'
 import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
 
 const RATING_FILTERS: { value: '' | 'good' | 'bad'; label: string }[] = [
@@ -442,9 +444,43 @@ async function markRecord(
   }
 }
 
+/* ---------- 建议明细（M02）：按建议维度展示采纳 / 忽略 / 跟踪与回访结果 ---------- */
+const suggestionItems = ref<SuggestionActionItem[]>([])
+const suggestionLoading = ref(false)
+const suggestionFilter = ref<'' | 'adopted' | 'ignored' | 'tracked' | 'revisited'>('')
+
+const SUGGESTION_STATUS_META: Record<string, { label: string; tone: 'success' | 'info' | 'warning' | 'primary' }> = {
+  adopted: { label: '已采纳', tone: 'primary' },
+  ignored: { label: '已忽略', tone: 'info' },
+  tracked: { label: '跟踪中', tone: 'warning' },
+}
+
+const filteredSuggestions = computed(() => {
+  const value = suggestionFilter.value
+  const notFiltered = !value
+  return suggestionItems.value.filter((item) => {
+    if (notFiltered) return true
+    if (value === 'revisited') return Boolean(item.revisit_done)
+    return item.status === value
+  })
+})
+
+async function loadSuggestions(): Promise<void> {
+  suggestionLoading.value = true
+  try {
+    // 反馈页为管理员视图：scope=all 展示全部账号的建议采纳情况
+    suggestionItems.value = await getSuggestionActions(200, 'all')
+  } catch {
+    suggestionItems.value = []
+  } finally {
+    suggestionLoading.value = false
+  }
+}
+
 onMounted(() => {
   void load()
   void loadQuality()
+  void loadSuggestions()
 })
 </script>
 
@@ -870,6 +906,74 @@ onMounted(() => {
           <el-button :loading="loadingMore" @click="load(false)">加载更多</el-button>
         </div>
       </section>
+
+      <!-- 建议明细（M02）：每条建议独立的采纳 / 忽略 / 跟踪与回访结果，不再按整条回答覆盖 -->
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <h2>建议明细</h2>
+          <span class="muted">
+            回答卡片与看板预算建议的采纳 / 忽略 / 跟踪动作 · 共 {{ suggestionItems.length }} 条
+          </span>
+          <el-button class="head-action" text size="small" :icon="Refresh" @click="loadSuggestions">
+            刷新
+          </el-button>
+        </div>
+
+        <div class="fb-toolbar">
+          <el-radio-group v-model="suggestionFilter" size="small">
+            <el-radio-button value="">全部</el-radio-button>
+            <el-radio-button value="adopted">已采纳</el-radio-button>
+            <el-radio-button value="tracked">跟踪中</el-radio-button>
+            <el-radio-button value="revisited">已回访</el-radio-button>
+            <el-radio-button value="ignored">已忽略</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <div v-if="suggestionLoading && !suggestionItems.length" class="fb-empty">
+          <span>正在加载建议明细…</span>
+        </div>
+        <div v-else-if="!filteredSuggestions.length" class="fb-empty">
+          <el-icon :size="18"><CirclePlus /></el-icon>
+          <span>还没有建议动作。回答卡片的建议标签旁点「采纳 / 3天 / 7天 / 忽略」会记录到这里。</span>
+        </div>
+        <div v-else class="sg-list">
+          <article v-for="item in filteredSuggestions" :key="item.suggestion_id" class="sg-item">
+            <div class="sg-item-head">
+              <el-tag
+                size="small"
+                :type="(SUGGESTION_STATUS_META[item.status]?.tone ?? 'info') as never"
+                effect="plain"
+              >
+                {{ SUGGESTION_STATUS_META[item.status]?.label ?? item.status }}
+              </el-tag>
+              <span v-if="item.revisit_days" class="sg-revisit-badge">回访 {{ item.revisit_days }} 天</span>
+              <span class="sg-label">{{ item.label || '（无标签）' }}</span>
+              <span class="sg-origin muted">{{ item.origin === 'dashboard' ? '看板' : '回答' }}</span>
+              <span class="fb-owner">
+                <el-icon :size="12"><User /></el-icon>
+                {{ item.adopter || item.owner_id || '未记录' }}
+              </span>
+              <span class="fb-time">{{ formatTime(item.adopted_at || '') || '—' }}</span>
+            </div>
+            <p class="sg-text">{{ item.suggestion_text || item.question }}</p>
+            <div class="sg-meta">
+              <span v-if="item.target_object">目标「{{ item.target_object }}」</span>
+              <span v-if="item.metric">验证指标 {{ item.metric.toUpperCase() }}</span>
+              <span v-if="item.metric_before">基线 {{ item.metric_before }}</span>
+              <span v-if="item.date_start || item.date_end">
+                窗口 {{ item.date_start || '—' }} ~ {{ item.date_end || '—' }}
+              </span>
+            </div>
+            <div v-if="item.revisit_summary" class="sg-revisit" :class="{ ok: item.revisit_done }">
+              <span class="sg-revisit-tag">回访结果</span>
+              <span>{{ item.revisit_summary }}</span>
+            </div>
+            <p v-else-if="item.revisit_days && !item.revisit_done" class="sg-revisit muted">
+              到期 {{ item.revisit_at || '待定' }} 自动按「{{ item.target_object || '未指定目标' }}」重算指标并回填
+            </p>
+          </article>
+        </div>
+      </section>
     </div>
 
     <el-dialog
@@ -1020,6 +1124,82 @@ onMounted(() => {
 
 .fb-search {
   width: 260px;
+}
+
+.sg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sg-item {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sg-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.sg-label {
+  font-weight: 600;
+}
+
+.sg-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.sg-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.sg-revisit {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--brand, #409eff) 6%, transparent);
+  font-size: 12.5px;
+}
+
+.sg-revisit.ok {
+  background: color-mix(in srgb, var(--success, #1a7f37) 8%, transparent);
+}
+
+.sg-revisit-tag {
+  flex: none;
+  font-weight: 600;
+  color: var(--brand);
+}
+
+.sg-revisit.ok .sg-revisit-tag {
+  color: var(--success, #1a7f37);
+}
+
+.sg-revisit-badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warning, #bf8700) 40%, transparent);
+  color: var(--warning, #bf8700);
+  font-size: 11px;
 }
 
 .fb-list {

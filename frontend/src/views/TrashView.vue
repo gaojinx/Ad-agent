@@ -12,6 +12,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 
 import type { TrashedSkill, TrashedTask } from '@/api/types'
 import { useCapsuleIndicator } from '@/composables/useCapsuleIndicator'
+import { useAuthStore } from '@/stores/auth'
 import { TRASH_RETENTION_DAYS, useChatStore } from '@/stores/chat'
 import type { TrashedConversation } from '@/stores/chat'
 import { useSkillsStore } from '@/stores/skills'
@@ -28,8 +29,11 @@ type TrashEntry =
 const chatStore = useChatStore()
 const tasksStore = useTasksStore()
 const skillsStore = useSkillsStore()
+const authStore = useAuthStore()
 const activeFilter = ref<TrashFilter>('all')
 const keyword = ref('')
+/** 技能回收站仅管理员可见（接口管理员权限，M05）：普通用户页签与批量操作都不含技能 */
+const seesSkillTrash = computed(() => authStore.isAdmin || !authStore.authEnabled)
 
 const kindMeta = {
   conversation: { label: '对话', icon: ChatDotRound },
@@ -44,12 +48,14 @@ const counts = computed(() => ({
   skill: skillsStore.trashCount,
 }))
 
-const TRASH_FILTERS: Array<{ value: TrashFilter; label: string }> = [
-  { value: 'all', label: '全部' },
-  { value: 'conversation', label: '对话' },
-  { value: 'task', label: '定时任务' },
-  { value: 'skill', label: '技能' },
-]
+const TRASH_FILTERS = computed<Array<{ value: TrashFilter; label: string }>>(() => {
+  const base = [
+    { value: 'all' as TrashFilter, label: '全部' },
+    { value: 'conversation' as TrashFilter, label: '对话' },
+    { value: 'task' as TrashFilter, label: '定时任务' },
+  ]
+  return seesSkillTrash.value ? [...base, { value: 'skill' as TrashFilter, label: '技能' }] : base
+})
 const trashFilterEl = ref<HTMLElement | null>(null)
 const {
   indicator: trashIndicator,
@@ -88,6 +94,10 @@ function toTimestamp(value: string): number {
   return Number.isNaN(time) ? 0 : time
 }
 
+watch(seesSkillTrash, (visible) => {
+  if (!visible && activeFilter.value === 'skill') activeFilter.value = 'all'
+})
+
 const entries = computed<TrashEntry[]>(() => {
   const list: TrashEntry[] = [
     ...chatStore.trash.map((item) => ({
@@ -118,7 +128,8 @@ onMounted(() => {
   // 浏览器回收站可能被清空，服务端软删除记录才是准：缺的条目补回来
   void chatStore.syncTrashFromServer()
   void tasksStore.loadTrash()
-  void skillsStore.loadTrash()
+  // 技能回收站接口要求管理员：普通用户不请求（M05）
+  if (seesSkillTrash.value) void skillsStore.loadTrash()
 })
 
 function remainingDays(deletedAt: number): number {
@@ -148,10 +159,29 @@ function frequencyLabel(frequency: TrashedTask['frequency'], weekday?: number): 
   return '每天'
 }
 
+function cleanDisplayTitle(raw: unknown): string {
+  const text = String(raw || '').trim()
+  if (!text) return '未命名记录'
+  // 列表标题由首条消息截断生成时，可能拼进整段 JSON，展示层去掉 JSON 片段只留可读指令
+  const jsonStart = text.search(/[\{\[]"/)
+  const base = jsonStart >= 0 ? text.slice(0, jsonStart).replace(/[：:，,\s-]+$/, '').trim() : text
+  if (base.length >= 2) return base.length > 48 ? `${base.slice(0, 48)}…` : base
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>
+      const named = parsed.title || parsed.name || parsed.subject
+      if (typeof named === 'string' && named.trim()) return named.trim()
+    } catch {
+      /* 非完整 JSON 时走兜底文案 */
+    }
+    return '未命名记录'
+  }
+  return base || '未命名记录'
+}
+
 function entryTitle(entry: TrashEntry): string {
-  if (entry.kind === 'conversation') return entry.item.title
-  if (entry.kind === 'task') return entry.item.name
-  return entry.item.title
+  if (entry.kind === 'task') return cleanDisplayTitle(entry.item.name)
+  return cleanDisplayTitle(entry.item.title)
 }
 
 function entrySubtitle(entry: TrashEntry): string {
@@ -356,10 +386,11 @@ async function clearScope(): Promise<void> {
     removed = await skillsStore.emptyTrash({ confirm: false, silent: true })
   } else {
     const conversations = chatStore.emptyTrash()
-    const [tasks, skills] = await Promise.all([
-      tasksStore.emptyTrash({ confirm: false, silent: true }),
-      skillsStore.emptyTrash({ confirm: false, silent: true }),
-    ])
+    const tasks = await tasksStore.emptyTrash({ confirm: false, silent: true })
+    // 技能回收站仅管理员：普通用户「全部清空」只清自己的会话与任务（M05）
+    const skills = seesSkillTrash.value
+      ? await skillsStore.emptyTrash({ confirm: false, silent: true })
+      : 0
     removed = conversations + tasks + skills
   }
 

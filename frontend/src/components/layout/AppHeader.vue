@@ -19,6 +19,7 @@ import { useChatStore } from '@/stores/chat'
 import { useHealthStore } from '@/stores/health'
 import { useTasksStore } from '@/stores/tasks'
 import { useThemeStore, type ThemeMode } from '@/stores/theme'
+import { passwordPolicyError, passwordPolicyHint } from '@/utils/passwordPolicy'
 
 defineProps<{ showPanel?: boolean }>()
 const emit = defineEmits<{ (event: 'open-sider'): void; (event: 'open-panel'): void }>()
@@ -131,7 +132,7 @@ const status = computed<HealthState>(() => {
 const statusText = computed(
   () =>
     ({
-      ok: '服务正常',
+      ok: '正常',
       degraded: '部分降级',
       error: '服务不可用',
       unknown: '检测中',
@@ -217,21 +218,63 @@ watch(noticeOpen, (open) => {
     document.fonts?.ready.then(() => measureNoticeIndicator()).catch(() => {})
   })
 })
+const DEFAULT_NOTICE_ACTIONS = [
+  { key: 'handle', label: '立即处理' },
+  { key: 'snooze', label: '稍后提醒' },
+  { key: 'dismiss', label: '忽略' },
+]
+
+/** 稍后提醒未到期 / 已忽略的通知不进入列表（M06） */
+const visibleNotices = computed(() => {
+  const now = Date.now()
+  return chatStore.notices.filter((item) => {
+    if (item.dismissed) return false
+    if (item.snoozeUntil && item.snoozeUntil > now) return false
+    return true
+  })
+})
+
 const noticeCounts = computed(() => {
-  const all = chatStore.notices.length
-  const unread = chatStore.unreadNotices
-  const issue = chatStore.notices.filter(
+  const all = visibleNotices.value.length
+  const unread = visibleNotices.value.filter((item) => !item.read).length
+  const issue = visibleNotices.value.filter(
     (item) => item.type === 'anomaly' || item.type === 'error',
   ).length
   return { all, unread, issue }
 })
 const filteredNotices = computed(() => {
-  if (noticeFilter.value === 'unread') return chatStore.notices.filter((item) => !item.read)
+  if (noticeFilter.value === 'unread') return visibleNotices.value.filter((item) => !item.read)
   if (noticeFilter.value === 'issue') {
-    return chatStore.notices.filter((item) => item.type === 'anomaly' || item.type === 'error')
+    return visibleNotices.value.filter((item) => item.type === 'anomaly' || item.type === 'error')
   }
-  return chatStore.notices
+  return visibleNotices.value
 })
+
+function noticeActionsOf(item: { actions?: { key: string; label: string }[] }): { key: string; label: string }[] {
+  return item.actions?.length ? item.actions : DEFAULT_NOTICE_ACTIONS
+}
+
+/** 立即处理：标记已读并按 route 跳转到对应对象（任务报告 / 简报正文等，M06） */
+function handleNotice(item: { id: string; route?: string }): void {
+  chatStore.actNotice(item.id, 'handle')
+  noticeOpen.value = false
+  if (item.route) {
+    void router.push(item.route).catch(() => undefined)
+  }
+}
+
+function onNoticeAction(item: { id: string; route?: string }, action: string): void {
+  if (action === 'handle') {
+    handleNotice(item)
+    return
+  }
+  if (action === 'snooze') {
+    chatStore.actNotice(item.id, 'snooze', 60)
+    ElMessage.success('已设为 60 分钟后再提醒')
+  } else if (action === 'dismiss') {
+    chatStore.actNotice(item.id, 'dismiss')
+  }
+}
 const noticeEmptyText = computed(
   () =>
     ({
@@ -269,7 +312,10 @@ async function submitPasswordChange(): Promise<void> {
     return
   }
   if (pwdForm.newPassword.length < 6) {
-    pwdError.value = '新密码至少 6 位'
+    pwdError.value = passwordPolicyError(pwdForm.newPassword, {
+      minLength: authStore.passwordMinLength,
+      requireComplexity: authStore.passwordRequireComplexity,
+    })
     return
   }
   if (pwdForm.newPassword !== pwdForm.confirmPassword) {
@@ -480,8 +526,8 @@ async function handleAccountCommand(command: string): Promise<void> {
               :key="item.id"
               class="notice-item"
               :class="[item.type, { unread: !item.read }]"
-              :title="item.read ? undefined : '点击标为已读'"
-              @click="chatStore.markNoticeRead(item.id)"
+              :title="item.route ? '点击查看对应对象' : item.read ? undefined : '点击标为已读'"
+              @click="item.route ? handleNotice(item) : chatStore.markNoticeRead(item.id)"
             >
               <el-icon :size="14" class="notice-icon" :class="item.type">
                 <WarningFilled v-if="item.type === 'error'" />
@@ -492,6 +538,19 @@ async function handleAccountCommand(command: string): Promise<void> {
                 <p class="notice-title">{{ item.title }}</p>
                 <p class="notice-detail">{{ item.detail }}</p>
                 <span class="notice-time">{{ formatTime(item.ts) }}</span>
+                <!-- 通知动作（M06）：立即处理 / 稍后提醒 / 忽略 -->
+                <div class="notice-actions" role="group" aria-label="通知动作">
+                  <button
+                    v-for="action in noticeActionsOf(item)"
+                    :key="action.key"
+                    type="button"
+                    class="notice-act"
+                    :class="action.key"
+                    @click.stop="onNoticeAction(item, action.key)"
+                  >
+                    {{ action.label }}
+                  </button>
+                </div>
               </div>
               <button
                 type="button"
@@ -521,7 +580,7 @@ async function handleAccountCommand(command: string): Promise<void> {
         <template #content>
           <div style="white-space: pre-line">{{ usageTooltip }}</div>
         </template>
-        <span class="usage-capsule" :aria-label="`${usageScopeLabel}LLM 用量（近 7 天）`">⚡ {{ fmtTokens(usage.today_tokens) }}</span>
+        <span class="usage-capsule" :aria-label="`${usageScopeLabel}LLM 用量（近 7 天）`">今日 {{ fmtTokens(usage.today_tokens) }}</span>
       </el-tooltip>
       <el-tooltip :content="statusTooltip" placement="bottom" :enterable="false" :show-after="0" :hide-after="0">
         <span class="health">
@@ -586,7 +645,7 @@ async function handleAccountCommand(command: string): Promise<void> {
             type="password"
             show-password
             autocomplete="new-password"
-            placeholder="至少 6 位"
+            :placeholder="passwordPolicyHint({ minLength: authStore.passwordMinLength, requireComplexity: authStore.passwordRequireComplexity })"
           />
         </el-form-item>
         <el-form-item label="确认新密码">

@@ -275,7 +275,7 @@ def _video_prompt(
     focus = build_vision_focus(question, conversation_context)
     return (
         (f"{focus}\n\n" if focus else "")
-        + f"你是短视频投放素材分析助手。下面是从同一段视频按时间顺序抽取的 {len(frames)} 张关键帧，"
+        + f"你是短视频内容理解助手。下面是从同一段视频按时间顺序抽取的 {len(frames)} 张关键帧，"
         f"对应时间点约为：{times}（每张关键帧左上角也标注了该帧时间点）。\n"
         "请只依据画面中真实可见的内容，输出供投放分析使用的视频内容记录：\n"
         "1. 视频整体概述：场景、主体、人物/动作、展示的产品或服务、叙事内容；\n"

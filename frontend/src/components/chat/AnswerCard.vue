@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import {
   ChatLineSquare,
+  CircleCheck,
   CopyDocument,
+  EditPen,
   Link,
   List,
   Reading,
@@ -13,12 +15,20 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
-import { submitFeedback, trackFollowupClick } from '@/api/chat'
+import { submitFeedback, submitSuggestionAction, trackFollowupClick } from '@/api/chat'
+import {
+  CORRECTION_NODE_FALLBACK,
+  createCorrectionRule,
+  listCorrectionRules,
+} from '@/api/corrections'
 import ExportMenu from '@/components/common/ExportMenu.vue'
 import { useChatStore } from '@/stores/chat'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useSkillsStore } from '@/stores/skills'
 import type { ChatMessage } from '@/stores/chat'
+import type { CorrectionNodeOption } from '@/api/types'
 import { columnsFromMeta, suggestFilename } from '@/utils/exportFile'
+import { withTimeRange } from '@/utils/suggestionTime'
 
 import AnomalyList from './AnomalyList.vue'
 import PeriodChanges from './PeriodChanges.vue'
@@ -39,6 +49,7 @@ function prefetchHeavyChunks(): void {
 }
 
 const props = defineProps<{ message: ChatMessage }>()
+const preferences = usePreferencesStore()
 
 // 用户一发出问题（pending）就提前拉取表格与 Markdown 渲染 chunk，回答到达时无需等待
 watch(
@@ -134,6 +145,87 @@ function onSuggestionClick(item: { label: string; question: string }, index: num
   emit('drill', item.question)
 }
 
+/* ---------- 建议级采纳与执行闭环（M02）：每条建议独立采纳 / 忽略 / 设为跟踪任务 ---------- */
+
+const suggestionActionBusy = ref(false)
+/** 每条建议当前选中的回访天数（3 / 7），切换时只保留最后一次选择并同步高亮 */
+const revisitChoice = ref<Record<string, number>>({})
+const trackedQueues = new Map<string, Promise<void>>()
+
+function suggestionKey(item: { id?: string; label: string; question: string }, index: number): string {
+  return item.id || item.question || `s-${index}`
+}
+
+function hasRevisitChoice(item: { id?: string; label: string; question: string }, index: number): boolean {
+  return Boolean(revisitChoice.value[suggestionKey(item, index)])
+}
+
+/**
+ * 点击「3天 / 7天」：把建议问法的时间范围改写成所选天数并立即填入输入框，
+ * 再把该建议登记为对应天数的回访任务；连续切换时后一次选择覆盖前一次（输入框与后端记录一致）。
+ */
+function onSuggestionTime(
+  item: { id?: string; label: string; question: string },
+  index: number,
+  days: 3 | 7,
+): void {
+  const key = suggestionKey(item, index)
+  revisitChoice.value = { ...revisitChoice.value, [key]: days }
+  emit('drill', withTimeRange(item.question, days))
+  const prev = trackedQueues.get(key) ?? Promise.resolve()
+  const next = prev
+    .catch(() => undefined)
+    .then(() => onSuggestionAction(item, index, 'tracked', days))
+  trackedQueues.set(key, next)
+  void next.finally(() => {
+    if (trackedQueues.get(key) === next) trackedQueues.delete(key)
+  })
+}
+
+/** 记录建议动作：采纳 / 忽略 / 跟踪回访（revisitDays=3/7 时到期自动核对指标） */
+async function onSuggestionAction(
+  item: { id?: string; label: string; question: string },
+  index: number,
+  action: 'adopted' | 'ignored' | 'tracked',
+  revisitDays = 0,
+): Promise<void> {
+  const notPending = !props.message.task && props.message.status !== 'pending'
+  if (!notPending) return
+  if (suggestionActionBusy.value) return
+  suggestionActionBusy.value = true
+  try {
+    await submitSuggestionAction({
+      suggestion_id: item.id || '',
+      request_id: requestId.value,
+      question: props.message.question || props.message.text,
+      label: item.label,
+      suggestion_text: item.question,
+      origin: 'chat',
+      status: action,
+      revisit_days: revisitDays,
+    })
+    if (action === 'ignored') {
+      ElMessage.info('已忽略这条建议，可在「对话与反馈」的建议明细里查看')
+    } else if (action === 'tracked') {
+      ElMessage.success(`已按「最近 ${revisitDays} 天」填入输入框，并设为 ${revisitDays} 天回访任务`)
+    } else {
+      ElMessage.success('已采纳：可在「对话与反馈」的建议明细里查看采纳记录')
+    }
+    // 上报点击便于排序优化；采纳/忽略本身也是一种反馈
+    void trackFollowupClick({
+      request_id: requestId.value,
+      question: item.question,
+      label: item.label,
+      index,
+      total: suggestions.value.length,
+    }).catch(() => undefined)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '建议动作记录失败')
+  } finally {
+    suggestionActionBusy.value = false
+  }
+}
+
 async function copyRequestId(): Promise<void> {
   if (!requestId.value) return
   try {
@@ -203,7 +295,7 @@ const webNotice = computed(() => {
 
 const webNoticeTone = computed(() => (view.value?.web_lookup?.ok ? 'ok' : 'warn'))
 
-/** 本轮回答引用了知识库（含 AI 外部学习自动启用的知识）：标出标题，让学习结果可见 */
+/** 本轮回答引用了知识库（含 AI 外部学习自动启用的知识）：标出标题与来源/版本，让学习结果可见（M11） */
 const knowledgeNotice = computed(() => {
   const refs = view.value?.knowledge_refs ?? []
   if (!refs.length) return ''
@@ -212,6 +304,28 @@ const knowledgeNotice = computed(() => {
   const autoCount = refs.filter((item) => item.auto).length
   const autoText = autoCount ? `（含 ${autoCount} 条 AI 自动学习）` : ''
   return `已引用知识库 ${titles.length} 条${autoText}：${titles.join('、')}`
+})
+
+/** 知识引用详情（来源 + 版本/创建时间），挂在提示气泡里（M11） */
+const knowledgeNoticeTip = computed(() => {
+  const refs = view.value?.knowledge_refs ?? []
+  return refs
+    .map((item) => {
+      const source = item.sources?.length ? `来源：${item.sources.slice(0, 2).join('、')}` : '来源：内置知识'
+      const version = item.created_at ? `版本：${item.created_at}` : item.version ? `版本：${item.version}` : ''
+      return `${item.title}（${[source, version].filter(Boolean).join(' · ')}）`
+    })
+    .join('\n')
+})
+
+/** 本轮命中技能的来源与版本（M11）：区分「技能」与「知识」 */
+const skillMetaTip = computed(() => {
+  const meta = view.value?.skill_meta
+  if (!meta) return ''
+  const origin = meta.auto ? '自动学习' : '内置/手工'
+  const source = meta.source ? `来源：${meta.source}` : ''
+  const version = meta.version ? `版本：${meta.version}` : ''
+  return [origin, source, version].filter(Boolean).join(' · ')
 })
 
 /** 本轮按用户教的自定义流程执行：标出流程名与步骤数，失败步骤如实提示 */
@@ -248,6 +362,100 @@ function safeExternalUrl(raw: unknown): string {
 }
 
 const linkNoticeTone = computed(() => (view.value?.link_lookup?.ok ? 'ok' : 'warn'))
+
+const localCorrectionNotice = ref('')
+const correctionDialogOpen = ref(false)
+const correctionSaving = ref(false)
+const correctionCanGlobal = ref(false)
+const correctionNodes = ref<CorrectionNodeOption[]>([...CORRECTION_NODE_FALLBACK])
+const correctionForm = reactive({
+  trigger: '',
+  wrong_behavior: '',
+  correct_behavior: '',
+  target_node: 'all',
+  priority: 50,
+  scope: 'user' as 'user' | 'global',
+})
+
+const correctionLearnedNotice = computed(() => {
+  if (localCorrectionNotice.value) return localCorrectionNotice.value
+  const learned = view.value?.correction_learned
+  if (!learned?.correct_behavior) return ''
+  const slot = learned.target_node_label ? `（作用于${learned.target_node_label}）` : ''
+  return `已记住这条纠错规则：${learned.correct_behavior}${slot}`
+})
+
+const appliedCorrections = computed(() => {
+  const items = view.value?.corrections_applied
+  return Array.isArray(items)
+    ? items.filter((item) => Boolean(item && item.correct_behavior))
+    : []
+})
+
+const correctionAppliedNotice = computed(() => {
+  // 有“已记住/已添加”提示时优先展示新规则反馈，避免两条绿色提示堆叠
+  if (correctionLearnedNotice.value) return ''
+  const items = appliedCorrections.value
+  if (!items.length) return ''
+  const first = items[0].correct_behavior
+  const extra = items.length > 1 ? ` 等 ${items.length} 条` : ''
+  return `本次已应用纠错规则：${first}${extra}`
+})
+
+const correctionAppliedTip = computed(() =>
+  appliedCorrections.value
+    .map((item, index) => {
+      const slot = item.target_node_label ? `（${item.target_node_label}）` : ''
+      return `${index + 1}. ${item.correct_behavior}${slot}`
+    })
+    .join('\n'),
+)
+
+async function openCorrectionDialog(): Promise<void> {
+  if (correctionSaving.value || props.message.status === 'pending') return
+  correctionForm.trigger = (props.message.question || props.message.text || '').trim().slice(0, 120)
+  correctionForm.wrong_behavior = ''
+  correctionForm.correct_behavior = ''
+  correctionForm.target_node = 'all'
+  correctionForm.priority = 50
+  correctionForm.scope = 'user'
+  correctionDialogOpen.value = true
+  try {
+    const data = await listCorrectionRules()
+    correctionCanGlobal.value = data.can_manage_global
+    if (data.nodes.length) correctionNodes.value = data.nodes
+  } catch {
+    // 规则选项加载失败时继续使用内置节点，不阻塞用户提交纠错
+  }
+}
+
+async function submitCorrection(): Promise<void> {
+  if (correctionSaving.value) return
+  const correct = correctionForm.correct_behavior.trim()
+  if (correct.length < 2) {
+    ElMessage.warning('请填写正确做法')
+    return
+  }
+  correctionSaving.value = true
+  try {
+    const created = await createCorrectionRule({
+      trigger: correctionForm.trigger.trim(),
+      wrong_behavior: correctionForm.wrong_behavior.trim(),
+      correct_behavior: correct,
+      examples: (props.message.question || props.message.text || '').trim().slice(0, 800),
+      target_node: correctionForm.target_node,
+      priority: Number(correctionForm.priority ?? 50),
+      scope: correctionCanGlobal.value ? correctionForm.scope : 'user',
+    })
+    localCorrectionNotice.value = `已添加纠错规则：${created.correct_behavior}（作用于${created.target_node_label}）`
+    correctionDialogOpen.value = false
+    ElMessage.success('已保存纠错规则，后续会按节点生效')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存纠错规则失败')
+  } finally {
+    correctionSaving.value = false
+  }
+}
 const linkSourceUrl = computed(() => {
   const item = view.value?.link_lookup?.links?.find((link) => link.ok)
   return safeExternalUrl(item?.final_url || item?.url)
@@ -293,6 +501,27 @@ const drillPeriod = computed(() => {
   const start = view.value?.date_start ?? ''
   const end = view.value?.date_end ?? ''
   return start && end ? `${start} ~ ${end}` : ''
+})
+
+/* ---------- 看板下钻携带的分析上下文（M01）：回答顶部显示「本次统计范围」 ---------- */
+const CHANNEL_LABELS: Record<string, string> = {
+  douyin: '抖音',
+  kuaishou: '快手',
+  xiaohongshu: '小红书',
+}
+
+const carriedContextText = computed(() => {
+  const context = props.message.analysisContext
+  if (!context) return ''
+  const start = context.date_start || ''
+  const end = context.date_end || ''
+  const parts: string[] = []
+  if (start && end) {
+    parts.push(start === end ? start : `${start.slice(5).replace('-', '/')} ~ ${end.slice(5).replace('-', '/')}`)
+  }
+  if (context.channel) parts.push(`渠道 ${CHANNEL_LABELS[context.channel] ?? context.channel}`)
+  if (context.plan) parts.push(`计划 ${context.plan}`)
+  return parts.join(' · ')
 })
 
 function formatDuration(ms: number): string {
@@ -426,6 +655,8 @@ const TRACE_NAME_KEYS = [
 ]
 const resultGridRef = ref<{ focusRow: (index: number) => void } | null>(null)
 const traceEntries = computed(() => {
+  // 通用设置：可关闭「数据核对」头部明细行（结果表仍保留，只是不自动列出前几行摘要）
+  if (preferences.prefs.show_trace_rows === false) return []
   if (!rows.value.length || !columns.value.length) return []
   const nameKey = TRACE_NAME_KEYS.find((key) => columns.value.includes(key)) || columns.value[0]
   const metricKeys = columnMeta.value
@@ -783,7 +1014,7 @@ const replyTime = computed(() => {
         连接中断，正在自动重连<template v-if="message.reconnectAttempt">（第 {{ message.reconnectAttempt }} 次）</template>…
       </div>
 
-      <!-- 流式阶段：思考实时展开，正文边到边渲染 -->
+      <!-- 流式阶段：思考区默认收起，只保留标题与当前摘要，正文边到边渲染 -->
       <ReasoningBlock
         v-if="thinkingText"
         :text="thinkingText"
@@ -824,12 +1055,25 @@ const replyTime = computed(() => {
           :title="`实际统计区间 ${view?.date_start} ~ ${view?.date_end}`"
         >{{ dateRangeText }}</span>
         <span
+          v-if="carriedContextText"
+          class="range-chip carry-chip"
+          title="看板下钻时携带的统计范围：本会话后续问题继续按同一范围统计"
+        >本次统计范围 {{ carriedContextText }}</span>
+        <span
           v-if="view?.mcp_server"
           class="range-chip mcp-chip"
           :title="`通过 MCP 外部工具 ${view.mcp_server} / ${view.mcp_tool} 取数`"
         >外部工具 · {{ view.mcp_server }}</span>
-        <span v-if="skillLabel" class="skill-chip">技能 · {{ skillLabel }}</span>
-        <span v-if="skillInfo?.auto" class="skill-chip auto">自动学习</span>
+        <span
+          v-if="skillLabel"
+          class="skill-chip"
+          :title="skillMetaTip || '技能：取数/分析套路，gen_sql 阶段注入指引'"
+        >技能 · {{ skillLabel }}</span>
+        <span
+          v-if="skillInfo?.auto || view?.skill_meta?.auto"
+          class="skill-chip auto"
+          :title="skillMetaTip"
+        >自动学习</span>
         <time
           v-if="replyTime"
           class="answer-time"
@@ -849,9 +1093,19 @@ const replyTime = computed(() => {
         <span>{{ fallbackNotice }}</span>
       </div>
 
-      <div v-if="knowledgeNotice" class="web-notice ok">
+      <div v-if="correctionLearnedNotice" class="web-notice ok">
+        <el-icon><CircleCheck /></el-icon>
+        <span>{{ correctionLearnedNotice }}</span>
+      </div>
+
+      <div v-else-if="correctionAppliedNotice" class="web-notice ok" :title="correctionAppliedTip">
+        <el-icon><CircleCheck /></el-icon>
+        <span>{{ correctionAppliedNotice }}</span>
+      </div>
+
+      <div v-if="knowledgeNotice" class="web-notice ok" :title="knowledgeNoticeTip">
         <el-icon><Reading /></el-icon>
-        <span>{{ knowledgeNotice }}</span>
+        <span>知识 · {{ knowledgeNotice }}</span>
       </div>
 
       <div v-if="playbookNotice" class="web-notice" :class="(view?.playbook?.failed ?? 0) > 0 ? 'warn' : 'ok'">
@@ -1050,17 +1304,50 @@ const replyTime = computed(() => {
         <p v-if="showFollowUpPrompt" class="follow-up-question">{{ followUp }}</p>
         <div v-if="suggestions.length" class="suggest">
           <span class="muted">试试这样问：</span>
-          <el-tag
-            v-for="(item, index) in suggestions"
-            :key="item.question"
-            size="small"
-            effect="plain"
-            class="suggest-tag"
-            :title="`点击填入输入框：${item.question}`"
-            @click="onSuggestionClick(item, index)"
-          >
-            {{ item.label }}
-          </el-tag>
+          <span v-for="(item, index) in suggestions" :key="item.id || item.question" class="suggest-entry">
+            <el-tag
+              size="small"
+              effect="plain"
+              class="suggest-tag"
+              :title="`点击填入输入框：${item.question}`"
+              @click="onSuggestionClick(item, index)"
+            >
+              {{ item.label }}
+            </el-tag>
+            <span
+              class="suggest-actions"
+              :class="{ 'has-active': hasRevisitChoice(item, index) }"
+              role="group"
+              :aria-label="`建议「${item.label}」的动作`"
+            >
+              <button
+                type="button"
+                class="suggest-act adopt"
+                title="采纳这条建议：记录采纳人与时间，可在建议明细里回访核对"
+                @click.stop="onSuggestionAction(item, index, 'adopted')"
+              >采纳</button>
+              <button
+                type="button"
+                class="suggest-act track"
+                :class="{ active: revisitChoice[suggestionKey(item, index)] === 3 }"
+                title="按最近 3 天填入输入框，并设为 3 天回访任务"
+                @click.stop="onSuggestionTime(item, index, 3)"
+              >3天</button>
+              <button
+                type="button"
+                class="suggest-act track"
+                :class="{ active: revisitChoice[suggestionKey(item, index)] === 7 }"
+                title="按最近 7 天填入输入框，并设为 7 天回访任务"
+                @click.stop="onSuggestionTime(item, index, 7)"
+              >7天</button>
+              <button
+                type="button"
+                class="suggest-act ignore"
+                title="忽略这条建议：不再跟踪"
+                @click.stop="onSuggestionAction(item, index, 'ignored')"
+              >忽略</button>
+            </span>
+          </span>
         </div>
       </div>
 
@@ -1086,6 +1373,18 @@ const replyTime = computed(() => {
         <el-tooltip content="重新生成" placement="top" :show-after="0" :hide-after="0" :enterable="false">
           <el-button text class="tool-btn" aria-label="重新生成" @click="emit('retry')">
             <el-icon :size="15"><RefreshRight /></el-icon>
+          </el-button>
+        </el-tooltip>
+        <el-tooltip
+          v-if="!message.task"
+          content="指出错误并记为纠错规则，下次自动规避"
+          placement="top"
+          :show-after="0"
+          :hide-after="0"
+          :enterable="false"
+        >
+          <el-button text class="tool-btn" aria-label="纠正这条回答" @click="openCorrectionDialog">
+            <el-icon :size="15"><EditPen /></el-icon>
           </el-button>
         </el-tooltip>
         <el-tooltip content="引用这条问答继续追问" placement="top" :show-after="0" :hide-after="0" :enterable="false">
@@ -1184,10 +1483,100 @@ const replyTime = computed(() => {
         </el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="correctionDialogOpen"
+      title="纠正这条回答"
+      width="min(560px, 92vw)"
+      append-to-body
+      :close-on-click-modal="!correctionSaving"
+      :close-on-press-escape="!correctionSaving"
+      :show-close="!correctionSaving"
+      class="correction-quick-dialog"
+    >
+      <p class="correction-quick-tip">
+        保存后会作为纠错规则在后续回答/执行时按节点注入，可在「设置 → AI 与数据 → 数据管理 → 纠错规则」中随时修改或停用。
+      </p>
+      <el-form label-position="top" class="correction-quick-form">
+        <el-form-item label="适用场景 / 触发条件">
+          <el-input
+            v-model="correctionForm.trigger"
+            maxlength="120"
+            show-word-limit
+            placeholder="什么场景下要避免这个错误，例如：询问最近几天数据时"
+          />
+        </el-form-item>
+        <el-form-item label="作用节点">
+          <el-select v-model="correctionForm.target_node" class="correction-quick-select">
+            <el-option
+              v-for="node in correctionNodes"
+              :key="node.value"
+              :label="node.label"
+              :value="node.value"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="correctionCanGlobal" label="生效范围">
+          <el-select v-model="correctionForm.scope" class="correction-quick-select">
+            <el-option label="仅自己使用" value="user" />
+            <el-option label="全局生效（所有用户）" value="global" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="优先级（0-100，越高越优先）">
+          <el-input-number
+            v-model="correctionForm.priority"
+            :min="0"
+            :max="100"
+            :step="5"
+            controls-position="right"
+          />
+        </el-form-item>
+        <el-form-item label="错误做法（可选）">
+          <el-input
+            v-model="correctionForm.wrong_behavior"
+            type="textarea"
+            :rows="2"
+            maxlength="200"
+            show-word-limit
+            placeholder="这条回答哪里做错了，例如：点击 3 天后仍按 7 天口径统计"
+          />
+        </el-form-item>
+        <el-form-item label="正确做法" required>
+          <el-input
+            v-model="correctionForm.correct_behavior"
+            type="textarea"
+            :rows="3"
+            maxlength="300"
+            show-word-limit
+            placeholder="以后遇到类似问题应该怎么做，例如：先按输入框选中的天数同步口径，再生成查询"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button text :disabled="correctionSaving" @click="correctionDialogOpen = false">
+          取消
+        </el-button>
+        <el-button type="primary" :loading="correctionSaving" @click="submitCorrection">
+          保存并生效
+        </el-button>
+      </template>
+    </el-dialog>
   </article>
 </template>
 
 <style scoped>
+.correction-quick-tip {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+.correction-quick-form :deep(.el-form-item) {
+  margin-bottom: 12px;
+}
+.correction-quick-select {
+  width: 100%;
+}
 .down-reason-tip {
   margin: 0 0 12px;
   font-size: 13px;
@@ -1220,6 +1609,55 @@ const replyTime = computed(() => {
   background: var(--el-color-primary-light-9);
   color: var(--el-color-primary);
   font-weight: 500;
+}
+
+.suggest-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 4px 2px 0;
+}
+
+.suggest-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.suggest-entry:hover .suggest-actions,
+.suggest-actions.has-active {
+  opacity: 1;
+}
+
+.suggest-act {
+  padding: 1px 7px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted, #6b7280);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.suggest-act:hover {
+  border-color: var(--el-color-primary, #409eff);
+  color: var(--el-color-primary, #409eff);
+}
+
+.suggest-act.track.active {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-weight: 500;
+}
+
+.suggest-act.ignore:hover {
+  border-color: var(--el-color-danger, #f56c6c);
+  color: var(--el-color-danger, #f56c6c);
 }
 
 .trace-rows {

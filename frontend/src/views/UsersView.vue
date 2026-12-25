@@ -21,6 +21,7 @@ import { ApiError } from '@/api/http'
 import type { AuthRole, AuthUser, CreditLogItem, OrgItem } from '@/api/types'
 import RoleAvatar from '@/components/common/RoleAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
+import { passwordPolicyError, passwordPolicyHint } from '@/utils/passwordPolicy'
 import { ROLE_LABELS, ROLE_OPTIONS, formatCredits, formatTokens } from '@/utils/credits'
 
 const authStore = useAuthStore()
@@ -226,7 +227,12 @@ async function submitCreate(): Promise<void> {
     return
   }
   if (createForm.password.length < 6) {
-    ElMessage.warning('初始密码至少 6 位')
+    ElMessage.warning(
+      passwordPolicyError(createForm.password, {
+        minLength: authStore.passwordMinLength,
+        requireComplexity: authStore.passwordRequireComplexity,
+      }) || '初始密码不符合要求',
+    )
     return
   }
   const initial = Number(createForm.initialCredits || 0)
@@ -349,8 +355,12 @@ function openPassword(user: AuthUser): void {
 async function submitPassword(): Promise<void> {
   const target = passwordTarget.value
   if (!target || saving.value) return
-  if (newPassword.value.length < 6) {
-    ElMessage.warning('新密码至少 6 位')
+  const policyError = passwordPolicyError(newPassword.value, {
+    minLength: authStore.passwordMinLength,
+    requireComplexity: authStore.passwordRequireComplexity,
+  })
+  if (policyError) {
+    ElMessage.warning(policyError)
     return
   }
   saving.value = true
@@ -514,7 +524,7 @@ onMounted(() => {
       <p v-if="errorText" class="users-error">{{ errorText }}</p>
 
       <el-table v-if="canManage" :data="items" class="users-table" row-key="id" size="default">
-        <el-table-column label="用户名" min-width="170">
+        <el-table-column label="用户名" min-width="140">
           <template #default="{ row }">
             <div class="user-cell">
               <RoleAvatar :name="row.username" :role="row.role" :size="28" />
@@ -523,7 +533,7 @@ onMounted(() => {
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="角色" width="150">
+        <el-table-column label="角色" width="140">
           <template #default="{ row }">
             <el-select
               :model-value="row.role"
@@ -541,7 +551,7 @@ onMounted(() => {
             </el-select>
           </template>
         </el-table-column>
-        <el-table-column label="可用积分" min-width="150">
+        <el-table-column label="可用积分" min-width="126">
           <template #default="{ row }">
             <div v-if="row.credits_exempt || row.role === 'super_admin'" class="credit-cell exempt">
               <span class="credit-main">不限</span>
@@ -553,7 +563,7 @@ onMounted(() => {
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="所属组织" min-width="160">
+        <el-table-column label="所属组织" min-width="138">
           <template #default="{ row }">
             <el-select
               :model-value="row.org_id || 'default'"
@@ -570,26 +580,26 @@ onMounted(() => {
             </el-select>
           </template>
         </el-table-column>
-        <el-table-column label="二次验证" width="100">
+        <el-table-column label="二次验证" width="86">
           <template #default="{ row }">
             <el-tag v-if="row.mfa_enabled" size="small" type="success" effect="light">已开启</el-tag>
             <el-tag v-else size="small" type="info" effect="plain">未开启</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="100">
+        <el-table-column label="状态" width="80">
           <template #default="{ row }">
             <span class="state-dot" :class="row.status === 'active' ? 'on' : 'off'">
               {{ row.status === 'active' ? '正常' : '已禁用' }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="创建时间" width="150">
+        <el-table-column label="创建时间" width="138">
           <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
         </el-table-column>
-        <el-table-column label="最近登录" width="150">
+        <el-table-column label="最近登录" width="138">
           <template #default="{ row }">{{ fmtTime(row.last_login_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" min-width="280" align="right">
+        <el-table-column label="操作" width="246" align="right" fixed="right">
           <template #default="{ row }">
             <el-button
               v-if="row.role !== 'super_admin' && !row.credits_exempt"
@@ -856,7 +866,7 @@ onMounted(() => {
         type="password"
         show-password
         maxlength="64"
-        placeholder="至少 6 位，纯数字也可以"
+        :placeholder="passwordPolicyHint({ minLength: authStore.passwordMinLength, requireComplexity: authStore.passwordRequireComplexity })"
       />
       <template #footer>
         <el-button @click="passwordVisible = false">取消</el-button>
@@ -931,8 +941,23 @@ onMounted(() => {
 }
 
 .users-table {
+  width: 100%;
+  max-width: 100%;
   border-radius: 12px;
   overflow: hidden;
+}
+
+.users-table :deep(.el-button.is-link) {
+  padding: 4px 0;
+  font-size: 13px;
+}
+
+.users-table :deep(.el-button + .el-button) {
+  margin-left: 9px;
+}
+
+.users-table :deep(.cell) {
+  white-space: nowrap;
 }
 
 .user-cell {

@@ -71,9 +71,17 @@ x-ad-agent-env: &ad-agent-env
   NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
   NOTIFY_WEBHOOK_ENABLED: ${NOTIFY_WEBHOOK_ENABLED:-true}
 
+# 内存限额（docker compose v2 直接生效，无需 swarm）：防止单个容器把宿主机内存
+# 拖垮（OOM 连坐）；按服务在 deploy/.env 覆盖，如 AGENT_MEM_LIMIT=2g。
+# 对话中视频解析（ffmpeg 抽帧）内存峰值较高，Web 服务默认给到 1536m。
+
 services:
   mysql:
     image: mysql:8.0
+    deploy:
+      resources:
+        limits:
+          memory: ${MYSQL_MEM_LIMIT:-1536m}
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
     restart: unless-stopped
     environment:
@@ -108,6 +116,10 @@ services:
         # 1 = 装真向量模型（镜像会多出 GB 级 torch 依赖，构建明显变慢）
         WITH_EMBEDDING: ${WITH_EMBEDDING:-0}
     environment: *ad-agent-env
+    deploy:
+      resources:
+        limits:
+          memory: ${AGENT_MEM_LIMIT:-1536m}
     # 默认单 worker；compose 已接好 REDIS_URL（流式会话/限流/锁定/验证码/去重/并发槽位
     # 全部共享），需要横向扩展时在 deploy/.env 设 WEB_WORKERS=2（或更多）即可
     command:
@@ -147,6 +159,10 @@ services:
   # 共享状态 Redis（仅容器网络内可达，不映射宿主机端口；状态丢失可重算故关闭持久化）
   redis:
     image: redis:7-alpine
+    deploy:
+      resources:
+        limits:
+          memory: ${REDIS_MEM_LIMIT:-256m}
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     restart: unless-stopped
     healthcheck:
@@ -164,6 +180,10 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         WITH_EMBEDDING: ${WITH_EMBEDDING:-0}
+    deploy:
+      resources:
+        limits:
+          memory: ${SCHEDULER_MEM_LIMIT:-768m}
     command: ["python", "scripts/run_scheduler.py"]
     environment: *ad-agent-env
     depends_on:
@@ -179,6 +199,10 @@ services:
     logging: *default-logging
 
   frontend:
+    deploy:
+      resources:
+        limits:
+          memory: ${FRONTEND_MEM_LIMIT:-128m}
     build:
       context: ../frontend
     ports:
@@ -203,6 +227,10 @@ services:
     volumes:
       - ./backup.sh:/backup.sh:ro
       - backup_data:/backups
+    deploy:
+      resources:
+        limits:
+          memory: 512m
     entrypoint: ["/bin/sh", "/backup.sh"]
     depends_on:
       mysql:
@@ -227,11 +255,16 @@ services:
   # Prometheus 指标抓取（演示可观测栈；--profile demo 启动）
   prometheus:
     image: prom/prometheus:v2.54.0
+    deploy:
+      resources:
+        limits:
+          memory: 512m
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.retention.time=2h"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
       - "127.0.0.1:9090:9090"
     profiles: ["demo"]
@@ -239,6 +272,10 @@ services:
   # Grafana 可视化（预配置 Prometheus 数据源；--profile demo 启动）
   grafana:
     image: grafana/grafana:11.4.0
+    deploy:
+      resources:
+        limits:
+          memory: 512m
     environment:
       GF_SECURITY_ADMIN_PASSWORD: admin
       GF_AUTH_ANONYMOUS_ENABLED: "true"

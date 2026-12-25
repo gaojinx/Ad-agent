@@ -39,8 +39,10 @@ def _login(client: TestClient, username: str, password: str) -> dict:
 def test_public_config_and_guard():
     client = TestClient(app)
     assert client.get("/auth/config").json()["auth_enabled"] is True
+    assert client.get("/auth/config").json()["password_min_length"] >= 6
     guarded = client.get("/sessions")
     assert guarded.status_code == 401
+    assert client.get("/auth/config").json()["password_require_complexity"] is False
 
 
 def test_login_and_me():
@@ -246,18 +248,21 @@ def test_memory_and_session_are_user_scoped():
     assert context_store.load("sess-a", "beta-id") is None
 
 
-def test_must_change_password_only_reminds_not_blocks():
+def test_must_change_password_blocks_business_apis():
     user = auth.create_user("temp_user", "abc12345", "user")
     auth.update_user(user.id, must_change_password=True)
     client = TestClient(app)
     data = _login(client, "temp_user", "abc12345")
     assert data["user"]["must_change_password"] is True
     headers = {"X-Auth-Token": data["token"]}
-    # 仅提醒不强制：标记为弱/临时口令时仍可正常调用业务接口
-    allowed = client.get("/auth/credits/logs", headers=headers)
-    assert allowed.status_code == 200
+    # 强制改密：标记未清除前，业务接口 403 + code，认证类接口照常放行
+    blocked = client.get("/auth/credits/logs", headers=headers)
+    assert blocked.status_code == 200, "/auth/* 属放行前缀"
+    blocked = client.get("/examples", headers=headers)
+    assert blocked.status_code == 403
+    assert blocked.json()["code"] == "must_change_password"
     assert client.get("/auth/me", headers=headers).status_code == 200
-    # 用户可自行修改密码，改密后提醒标记清除
+    # 用户可自行修改密码，改密后拦截解除
     changed = client.post(
         "/auth/password",
         headers=headers,
@@ -268,9 +273,21 @@ def test_must_change_password_only_reminds_not_blocks():
     assert fresh["user"]["must_change_password"] is False
     fresh_headers = {"X-Auth-Token": fresh["token"]}
     assert client.get("/auth/credits/logs", headers=fresh_headers).status_code == 200
+    assert client.get("/examples", headers=fresh_headers).status_code == 200
 
 
-def test_admin_reset_password_only_reminds_change():
+def test_must_change_password_can_be_downgraded_to_reminder(monkeypatch):
+    """AUTH_FORCE_PASSWORD_CHANGE=false 时退回旧「仅提醒」行为（部署可选）。"""
+    monkeypatch.setattr(get_settings(), "auth_force_password_change", False)
+    user = auth.create_user("temp_user2", "abc12345", "user")
+    auth.update_user(user.id, must_change_password=True)
+    client = TestClient(app)
+    data = _login(client, "temp_user2", "abc12345")
+    headers = {"X-Auth-Token": data["token"]}
+    assert client.get("/examples", headers=headers).status_code == 200
+
+
+def test_admin_reset_password_sets_change_flag():
     auth.create_user("boss_reset", "abc12345", "super_admin")
     target = auth.create_user("reset_target", "abc12345", "user")
     client = TestClient(app)
@@ -348,3 +365,19 @@ def test_usage_summary_scoped_by_user(monkeypatch, tmp_path):
     assert all_scope.status_code == 200, all_scope.text
     assert all_scope.json()["total_tokens"] == 485
     assert all_scope.json()["requests"] == 3
+
+
+def test_logout_all_invalidates_existing_tokens():
+    auth.create_user("multi_dev", "abc12345", "user")
+    client = TestClient(app)
+    first = _login(client, "multi_dev", "abc12345")
+    second = _login(client, "multi_dev", "abc12345")
+    headers_a = {"X-Auth-Token": first["token"]}
+    headers_b = {"X-Auth-Token": second["token"]}
+    assert client.get("/auth/me", headers=headers_a).status_code == 200
+
+    out = client.post("/auth/logout-all", headers=headers_a)
+    assert out.status_code == 200
+    assert out.json()["relogin"] is True
+    assert client.get("/auth/me", headers=headers_a).status_code == 401
+    assert client.get("/auth/me", headers=headers_b).status_code == 401

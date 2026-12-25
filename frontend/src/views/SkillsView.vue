@@ -4,7 +4,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 
-import { createSkill, getSkillVersions, rollbackSkill, updateSkill } from '@/api'
+import { approvePendingSkill, createSkill, getPendingSkills, getSkillVersions, rejectPendingSkill, rollbackSkill, updateSkill } from '@/api'
 import type { SkillItem, SkillVersionItem } from '@/api/types'
 import AsyncState from '@/components/common/AsyncState.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -14,6 +14,31 @@ const store = useSkillsStore()
 const authStore = useAuthStore()
 /** 技能属于全局配置：普通用户只能查看，启停/删除/重载仅管理员可用 */
 const canManage = computed(() => authStore.isAdmin || !authStore.authEnabled)
+const SKILL_KEYWORD_LIMIT = 5
+const expandedKeywordSkills = ref<Set<string>>(new Set())
+
+function visibleKeywords(skill: SkillItem): string[] {
+  if (expandedKeywordSkills.value.has(skill.name)) return skill.keywords
+  return skill.keywords.slice(0, SKILL_KEYWORD_LIMIT)
+}
+
+function toggleSkillKeywords(name: string): void {
+  const next = new Set(expandedKeywordSkills.value)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  expandedKeywordSkills.value = next
+}
+
+function skillSourceLabel(skill: SkillItem): string {
+  const raw = String(skill.source || '').trim()
+  if (skill.auto) return '自动学习'
+  if (!raw || raw === 'builtin' || raw.includes('/') || raw.includes('\\') || raw.endsWith('.md')) {
+    return '内置技能'
+  }
+  if (raw === 'custom') return '自定义'
+  return raw
+}
+
 const keyword = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 const detailVisible = ref(false)
@@ -34,6 +59,66 @@ const versions = ref<SkillVersionItem[]>([])
 const versionsLoading = ref(false)
 const versionsError = ref('')
 let versionSeq = 0
+
+/* 待审核的自动学习技能（M11）：系统自动沉淀的技能先待审核，通过后才参与路由 */
+const pendingSkills = ref<SkillItem[]>([])
+const pendingLoading = ref(false)
+const pendingActing = ref('')
+
+async function loadPendingSkills(): Promise<void> {
+  if (!canManage.value) {
+    pendingSkills.value = []
+    return
+  }
+  pendingLoading.value = true
+  try {
+    const result = await getPendingSkills()
+    pendingSkills.value = result.items
+  } catch {
+    pendingSkills.value = []
+  } finally {
+    pendingLoading.value = false
+  }
+}
+
+async function approveSkill(skill: SkillItem): Promise<void> {
+  const dirName = skill.dir_name || `auto_${skill.name}`
+  if (pendingActing.value) return
+  pendingActing.value = dirName
+  try {
+    await approvePendingSkill(dirName)
+    ElMessage.success(`已通过「${skill.title}」，技能已启用并参与路由`)
+    await store.load(true)
+    await loadPendingSkills()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '审核通过失败')
+  } finally {
+    pendingActing.value = ''
+  }
+}
+
+async function rejectSkill(skill: SkillItem): Promise<void> {
+  const dirName = skill.dir_name || `auto_${skill.name}`
+  try {
+    await ElMessageBox.confirm(
+      `丢弃待审核技能「${skill.title}」？丢弃后不会进入技能库，也不参与路由。`,
+      '丢弃待审核技能',
+      { type: 'warning', confirmButtonText: '丢弃', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  pendingActing.value = dirName
+  try {
+    await rejectPendingSkill(dirName)
+    ElMessage.success('已丢弃待审核技能')
+    await loadPendingSkills()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '丢弃失败')
+  } finally {
+    pendingActing.value = ''
+  }
+}
 
 const filteredSkills = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -185,6 +270,7 @@ async function restoreVersion(version: string): Promise<void> {
 
 onMounted(() => {
   void store.load()
+  void loadPendingSkills()
 })
 </script>
 
@@ -196,7 +282,10 @@ onMounted(() => {
           <h1>技能</h1>
           <p v-if="!store.loaded && store.loadError">技能列表加载失败</p>
           <p v-else-if="!store.loaded">正在加载技能列表…</p>
-          <p v-else>共 {{ store.skills.length }} 个 · 启用 {{ store.activeCount }} 个</p>
+          <p v-else>
+            共 {{ store.skills.length }} 个 · 启用 {{ store.activeCount }} 个 ·
+            技能是「取数与分析套路」，提问时会自动参考；行业解读类知识请到知识库维护
+          </p>
         </div>
         <div class="page-actions">
           <el-button v-if="canManage" type="primary" :icon="Plus" @click="openCreate">
@@ -224,6 +313,36 @@ onMounted(() => {
         />
       </div>
       <template v-else>
+      <!-- 待审核自动技能（M11）：默认不进入路由，管理员审核通过后才生效 -->
+      <section v-if="canManage && (pendingLoading || pendingSkills.length)" class="skill-pending-panel">
+        <div class="skill-pending-head">
+          <strong>待审核自动技能</strong>
+          <span class="muted">{{ pendingSkills.length }} 条 · 系统从对话中自动沉淀，通过后才会启用</span>
+        </div>
+        <p v-if="pendingLoading && !pendingSkills.length" class="muted">正在加载待审核技能…</p>
+        <div v-for="item in pendingSkills" :key="item.dir_name || item.name" class="skill-pending-row">
+          <div class="skill-pending-main">
+            <strong>{{ item.title }}</strong>
+            <span class="muted">{{ item.name }} · 关键词：{{ item.keywords.join('、') }}</span>
+          </div>
+          <div class="skill-pending-actions">
+            <el-button
+              size="small"
+              type="primary"
+              :loading="pendingActing === (item.dir_name || `auto_${item.name}`)"
+              @click="approveSkill(item)"
+            >通过并启用</el-button>
+            <el-button
+              size="small"
+              type="danger"
+              plain
+              :disabled="Boolean(pendingActing)"
+              @click="rejectSkill(item)"
+            >丢弃</el-button>
+          </div>
+        </div>
+      </section>
+
       <div class="list-toolbar">
         <el-input
           v-model="keyword"
@@ -267,13 +386,33 @@ onMounted(() => {
                   自动学习
                 </el-tag>
               </div>
-              <div class="list-cell-sub">{{ skill.name }} · {{ skill.source }}</div>
+              <div class="list-cell-sub">{{ skill.name }} · {{ skillSourceLabel(skill) }}</div>
             </div>
 
             <div class="list-cell skill-keywords">
-              <el-tag v-for="word in skill.keywords" :key="word" size="small" effect="plain" round>
+              <el-tag
+                v-for="word in visibleKeywords(skill)"
+                :key="word"
+                size="small"
+                effect="plain"
+                round
+                :title="word"
+                class="skill-kw-tag"
+              >
                 {{ word }}
               </el-tag>
+              <button
+                v-if="skill.keywords.length > SKILL_KEYWORD_LIMIT"
+                type="button"
+                class="skill-keyword-more"
+                @click="toggleSkillKeywords(skill.name)"
+              >
+                {{
+                  expandedKeywordSkills.has(skill.name)
+                    ? '收起'
+                    : `+${skill.keywords.length - SKILL_KEYWORD_LIMIT}`
+                }}
+              </button>
             </div>
 
             <div class="list-cell list-cell-strong skill-priority" data-label="优先级">
@@ -287,7 +426,7 @@ onMounted(() => {
             </div>
 
             <div class="list-cell list-actions skill-actions">
-              <button class="row-action" type="button" @click="openDetail(skill)">查看指引</button>
+              <button class="row-action pill" type="button" @click="openDetail(skill)">查看指引</button>
               <button
                 v-if="canManage"
                 class="row-action pill"
@@ -307,7 +446,7 @@ onMounted(() => {
               </button>
               <button
                 v-if="canManage"
-                class="row-action danger"
+                class="row-action pill danger"
                 type="button"
                 :disabled="store.savingName === skill.name"
                 @click="store.remove(skill)"
@@ -399,7 +538,7 @@ onMounted(() => {
           <el-input-number v-model="editForm.priority" :min="-100" :max="1000" />
           <el-switch v-model="editForm.enabled" active-text="启用" inactive-text="停用" class="skill-edit-switch" />
         </el-form-item>
-        <el-form-item label="指引正文（Markdown，会注入模型生成 SQL 与结论的过程）">
+        <el-form-item label="指引正文（Markdown，说明适用场景与分析口径）">
           <el-input v-model="editForm.guidance" type="textarea" :rows="10" maxlength="20000" show-word-limit />
         </el-form-item>
       </el-form>
@@ -412,6 +551,80 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.skill-kw-tag {
+  max-width: 124px;
+}
+
+.skill-kw-tag :deep(.el-tag__content) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-keyword-more {
+  padding: 0 7px;
+  height: 24px;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--brand);
+  font-size: 12px;
+  line-height: 22px;
+  cursor: pointer;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.skill-keyword-more:hover {
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 8%, transparent);
+}
+
+.skill-pending-panel {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning, #bf8700) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warning, #bf8700) 6%, var(--panel));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-pending-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.skill-pending-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.skill-pending-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.skill-pending-actions {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+
 .skill-versions {
   margin-top: 14px;
   padding-top: 12px;

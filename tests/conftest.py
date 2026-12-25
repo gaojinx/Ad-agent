@@ -4,6 +4,7 @@ from app.config import get_settings
 from app.core import attachments, mcp_hub, ratelimit, shared_state, sql_guard
 from app.core import auth as auth_store
 from app.core import context as context_store
+from app.core import corrections as correction_store
 from app.core import credits as credit_store
 from app.core import memory as memory_store
 from app.skills.registry import reload_skills
@@ -33,6 +34,8 @@ def isolate_log_dir(tmp_path, monkeypatch, request):
     monkeypatch.setenv("SKILL_LOAD_AUTO", "0")
     # 测试不启用账号体系，避免所有接口都要求登录
     monkeypatch.setenv("AUTH_ENABLED", "false")
+    # 既有用例按 NL2SQL 通道断言；数据 MCP 通道用例自行覆写 DATA_CHANNEL=mcp
+    monkeypatch.setenv("DATA_CHANNEL", "nl2sql")
     # 积分账本：测试显式允许 DB 不可用时走进程内存（生产默认 false，直接 503）
     monkeypatch.setenv("CREDIT_MEMORY_FALLBACK", "true")
 
@@ -55,6 +58,9 @@ def isolate_log_dir(tmp_path, monkeypatch, request):
     context_store.clear_memory()
     # 长期记忆：同样切断 MySQL，走进程内降级存储
     memory_store.clear()
+    # 纠错规则：切断 MySQL，走进程内降级存储并清空命中缓冲
+    correction_store.clear()
+    monkeypatch.setattr(correction_store, "_ensured", False)
     # 账号体系：切断 MySQL，走进程内用户表
     auth_store.clear()
     monkeypatch.setattr(auth_store, "_ensured", False)
@@ -77,6 +83,8 @@ def isolate_log_dir(tmp_path, monkeypatch, request):
     monkeypatch.setattr(context_store, "_rw_engine", _no_db)
     monkeypatch.setattr(memory_store, "_ro_engine", _no_db)
     monkeypatch.setattr(memory_store, "_rw_engine", _no_db)
+    monkeypatch.setattr(correction_store, "_ro_engine", _no_db)
+    monkeypatch.setattr(correction_store, "_rw_engine", _no_db)
     monkeypatch.setattr(auth_store, "_ro_engine", _no_db)
     monkeypatch.setattr(auth_store, "_rw_engine", _no_db)
     monkeypatch.setattr(credit_store, "_ro_engine", _no_db)
@@ -95,5 +103,6 @@ def isolate_log_dir(tmp_path, monkeypatch, request):
     reload_skills()
     context_store.clear_memory()
     memory_store.clear()
+    correction_store.clear()
     auth_store.clear()
     credit_store.clear()

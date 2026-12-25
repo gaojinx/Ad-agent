@@ -5,6 +5,7 @@ import { ElMessageBox } from 'element-plus'
 
 import router from '@/router'
 import {
+  actNoticeRemote,
   cancelChatStream,
   cancelFeedback,
   clearChatLiveState,
@@ -32,6 +33,7 @@ import {
   updateSessionMeta,
 } from '@/api'
 import type {
+  AnalysisContext,
   AttachmentMeta,
   ChatReference,
   ChatRequest,
@@ -99,6 +101,8 @@ export interface ChatMessage {
   contextSeed?: string
   /** 本轮回答模式：fast=快速，deep=深度思考；重新生成沿用 */
   thinkingMode?: ThinkingMode
+  /** 看板下钻携带的分析上下文（统计范围/渠道/计划）；服务端轮次恢复时带回 */
+  analysisContext?: AnalysisContext
   ts?: number
   /** 本轮后端返回的上下文预算 / 自动压缩状态 */
   contextMeta?: ContextMeta
@@ -146,6 +150,8 @@ export interface Conversation {
   contextModel?: string
   /** 摘要是否由模型压缩生成 */
   contextCompressed?: boolean
+  /** 会话当前的分析上下文：看板下钻或用户改时间后更新，后续追问继续沿用 */
+  analysisContext?: AnalysisContext
   /** 会话来自服务端数据库：消息为空时点开会从 /sessions/{id}/turns 懒加载 */
   serverBacked?: boolean
 }
@@ -165,6 +171,8 @@ export interface QueuedItem {
   source?: string
   quote?: QuoteRef
   thinkingMode?: ThinkingMode
+  /** 看板下钻携带的分析上下文：出队发送时沿用 */
+  analysisContext?: AnalysisContext
   /** 入队时所在的会话：出队发送必须回到该会话，不能跟着当前选中的会话跑 */
   conversationId?: string
 }
@@ -179,8 +187,15 @@ export interface AskOptions {
   source?: string
   /** 本轮回答模式；不传则走快速模式 */
   thinkingMode?: ThinkingMode
+  /** 看板下钻等场景携带的分析上下文：不传则沿用会话当前上下文 */
+  analysisContext?: AnalysisContext
   /** 指定目标会话（队列项出队时回到入队会话）；不传则用当前会话 */
   conversationId?: string
+}
+
+export interface NoticeAction {
+  key: string
+  label: string
 }
 
 export interface NoticeItem {
@@ -190,6 +205,16 @@ export interface NoticeItem {
   title: string
   detail: string
   read: boolean
+  /** 对应对象类型 / ID / 点击跳转路由（M06）：点击通知直达任务报告 / 简报正文 */
+  entityType?: string
+  entityId?: string
+  route?: string
+  /** 可用动作（立即处理 / 稍后提醒 / 忽略），缺省按类型给默认动作 */
+  actions?: NoticeAction[]
+  /** 稍后提醒到期时间（毫秒时间戳），到期前不计未读 */
+  snoozeUntil?: number
+  /** 已忽略 */
+  dismissed?: boolean
 }
 
 function newId(): string {
@@ -287,6 +312,7 @@ function persistableMessage(message: ChatMessage): ChatMessage {
     source: message.source,
     contextSeed: message.contextSeed,
     thinkingMode: message.thinkingMode,
+    analysisContext: message.analysisContext,
     requestId: message.requestId,
   }
 }
@@ -386,6 +412,25 @@ function savedReferences(raw: unknown): ChatReference[] | undefined {
   return refs.length ? refs : undefined
 }
 
+/** 还原随回答落库的分析上下文；字段缺失/类型不对时返回 null 不影响主流程。 */
+function savedAnalysisContext(raw: unknown): AnalysisContext | null {
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+  const context: AnalysisContext = {}
+  const textFields: Array<keyof AnalysisContext> = [
+    'date_start',
+    'date_end',
+    'data_source',
+    'channel',
+    'plan',
+  ]
+  for (const field of textFields) {
+    const value = String(record[field] ?? '').trim()
+    if (value) context[field] = value
+  }
+  return Object.keys(context).length ? context : null
+}
+
 /** 服务端 turns 还原成前端消息：一轮 = 提问 + 回答（AnswerCard 依赖 response.report） */
 export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMessage[] {
   const messages: ChatMessage[] = []
@@ -433,6 +478,8 @@ export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMe
         }
       })
     const savedRefs = savedReferences(responseData?.references)
+    // 看板下钻携带的分析上下文随 response 落库：刷新后回答卡片仍能识别统计范围
+    const savedAnalysis = savedAnalysisContext(responseData?.analysis_context)
     if (question) {
       messages.push({
         id: `${sessionId}:${turn.seq}:u`,
@@ -444,6 +491,7 @@ export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMe
         attachments: savedAttachments.length ? savedAttachments : undefined,
         references: savedRefs,
         thinkingMode: savedMode,
+        analysisContext: savedAnalysis ?? undefined,
       })
     }
     const answer = (turn.response?.report || turn.answer || '').trim()
@@ -486,6 +534,7 @@ export function turnsToMessages(sessionId: string, turns: SessionTurn[]): ChatMe
         requestId: response.request_id || turn.request_id || undefined,
         turnSeq: turn.seq,
         thinkingMode: savedMode,
+        analysisContext: savedAnalysis ?? undefined,
         feedback: turn.feedback,
         feedbackReason: turn.feedback_reason || undefined,
         response,
@@ -1195,7 +1244,13 @@ export const useChatStore = defineStore('chat', () => {
 
   // 通知以数据库为准：页面只保留内存列表，不再写 localStorage
   const notices = ref<NoticeItem[]>([])
-  const unreadNotices = computed(() => notices.value.filter((item) => !item.read).length)
+  const unreadNotices = computed(
+    () =>
+      notices.value.filter(
+        (item) =>
+          !item.read && !item.dismissed && !(item.snoozeUntil && item.snoozeUntil > Date.now()),
+      ).length,
+  )
   /** 网络失败暂未入库的通知，下次同步时重试（仅本次页面会话有效） */
   const pendingNotices: NoticeItem[] = []
 
@@ -1208,7 +1263,20 @@ export const useChatStore = defineStore('chat', () => {
   async function syncNoticesFromServer(): Promise<void> {
     let server: NoticeItem[] = []
     try {
-      server = (await getNotices(50)).map((item) => ({ ...item })) as NoticeItem[]
+      server = (await getNotices(50)).map((item) => ({
+        id: item.id,
+        ts: item.ts,
+        type: item.type,
+        title: item.title,
+        detail: item.detail,
+        read: item.read,
+        entityType: item.entity_type || undefined,
+        entityId: item.entity_id || undefined,
+        route: item.route || undefined,
+        actions: item.actions?.length ? item.actions : undefined,
+        snoozeUntil: item.snooze_until ? Date.parse(item.snooze_until) || undefined : undefined,
+        dismissed: item.dismissed || undefined,
+      }))
     } catch {
       // 后端不可达时先用旧版本地通知兜底展示，不阻塞页面
       const legacy = readLegacyNotices()
@@ -1263,12 +1331,67 @@ export const useChatStore = defineStore('chat', () => {
     notices.value = server.sort((left, right) => right.ts - left.ts).slice(0, 20)
   }
 
-  function pushNotice(type: NoticeItem['type'], title: string, detail: string): void {
-    const item: NoticeItem = { id: newId(), ts: Date.now(), type, title, detail, read: false }
+  /** 路由 + 实体信息（M06）：让通知点击能直达任务报告 / 简报正文 */
+  interface NoticeTarget {
+    entityType?: string
+    entityId?: string
+    route?: string
+    actions?: NoticeAction[]
+  }
+
+  function pushNotice(
+    type: NoticeItem['type'],
+    title: string,
+    detail: string,
+    target?: NoticeTarget,
+  ): void {
+    const item: NoticeItem = {
+      id: newId(),
+      ts: Date.now(),
+      type,
+      title,
+      detail,
+      read: false,
+      entityType: target?.entityType,
+      entityId: target?.entityId,
+      route: target?.route,
+      actions: target?.actions,
+    }
     notices.value = [item, ...notices.value].slice(0, 20)
-    void createNotice({ id: item.id, type, title, detail, ts: item.ts }).catch(() => {
+    void createNotice({
+      id: item.id,
+      type,
+      title,
+      detail,
+      ts: item.ts,
+      entity_type: target?.entityType,
+      entity_id: target?.entityId,
+      route: target?.route,
+      actions: target?.actions,
+    }).catch(() => {
       // 后端不可用时暂存页面内存，下次同步重试入库
       pendingNotices.push(item)
+    })
+  }
+
+  /** 通知动作（M06）：handle=已读；snooze=稍后提醒（延后未读）；dismiss=忽略 */
+  function actNotice(id: string, action: 'snooze' | 'dismiss' | 'handle', minutes = 60): void {
+    const target = notices.value.find((item) => item.id === id)
+    if (action === 'snooze') {
+      if (target) {
+        target.read = false
+        target.snoozeUntil = Date.now() + minutes * 60 * 1000
+      }
+    } else if (action === 'dismiss') {
+      if (target) {
+        target.read = true
+        target.dismissed = true
+      }
+    } else if (target) {
+      target.read = true
+    }
+    void actNoticeRemote(id, action, minutes).catch(() => {
+      /* 失败保留本地状态，下次同步以服务端为准 */
     })
   }
 
@@ -1479,6 +1602,7 @@ export const useChatStore = defineStore('chat', () => {
           context_seed: payload.context_seed,
           source: payload.source,
           thinking_mode: payload.thinking_mode,
+          analysis_context: payload.analysis_context,
         },
         requestId: streamId,
         attachmentIds: attachmentIds ?? undefined,
@@ -1617,6 +1741,17 @@ export const useChatStore = defineStore('chat', () => {
       flushStream()
       // 本轮回答已由后端写入数据库：后续删除/重算/重新生成需要同步操作服务端记录
       if (conversation) conversation.serverBacked = true
+      // 统计范围变化时同步会话级上下文：后续追问继续使用最新范围（M01）
+      const actualStart = target.response?.date_start ?? ''
+      const actualEnd = target.response?.date_end ?? ''
+      if (conversation && actualStart && actualEnd) {
+        const carried = target.analysisContext
+        conversation.analysisContext = {
+          ...(carried ?? {}),
+          date_start: actualStart,
+          date_end: actualEnd,
+        }
+      }
       target.reconnecting = false
       target.reconnectAttempt = undefined
       target.status = 'success'
@@ -1795,6 +1930,8 @@ export const useChatStore = defineStore('chat', () => {
     const question = text || (attachments?.length ? '请分析附件内容' : '')
     const quote = options?.quote
     const contextSeed = composeContextSeed(quote, conv.contextSeed)
+    // 分析上下文：显式传入优先，否则沿用会话当前上下文（看板下钻后追问保持同一范围）
+    const analysisContext = options?.analysisContext ?? conv.analysisContext
     const turnMeta = {
       quote,
       references: options?.references,
@@ -1802,6 +1939,7 @@ export const useChatStore = defineStore('chat', () => {
       source: options?.source,
       contextSeed,
       thinkingMode: options?.thinkingMode,
+      analysisContext,
     }
     conv.messages.push({
       id: newId(),
@@ -1839,6 +1977,7 @@ export const useChatStore = defineStore('chat', () => {
         context_seed: contextSeed,
         source: options?.source,
         thinking_mode: options?.thinkingMode ?? 'fast',
+        analysis_context: analysisContext,
       },
       attachments,
     )
@@ -1870,6 +2009,7 @@ export const useChatStore = defineStore('chat', () => {
           quote: next.quote,
           source: next.source,
           thinkingMode: next.thinkingMode,
+          analysisContext: next.analysisContext,
           conversationId: next.conversationId,
         })
         if (!started) {
@@ -1916,6 +2056,7 @@ export const useChatStore = defineStore('chat', () => {
           quote: options?.quote,
           source: options?.source,
           thinkingMode: options?.thinkingMode,
+          analysisContext: options?.analysisContext,
           conversationId: conv?.id,
         },
       ]
@@ -1937,6 +2078,7 @@ export const useChatStore = defineStore('chat', () => {
       quote: item.quote,
       source: item.source,
       thinkingMode: item.thinkingMode,
+      analysisContext: item.analysisContext,
       conversationId: item.conversationId,
     }
     if (!loading.value) {
@@ -2014,6 +2156,7 @@ export const useChatStore = defineStore('chat', () => {
     const references = target.references ?? previousUser?.references
     const skill = target.skill ?? previousUser?.skill
     const source = target.source ?? previousUser?.source
+    const analysisContext = target.analysisContext ?? previousUser?.analysisContext
     // 重新生成沿用本轮回答模式，避免深度思考的结论被快速模式覆盖
     const thinkingMode = target.thinkingMode ?? previousUser?.thinkingMode
     // 优先复用原始发送时的 context_seed；没有则按引用和任务续开重建
@@ -2059,6 +2202,7 @@ export const useChatStore = defineStore('chat', () => {
       source,
       contextSeed,
       thinkingMode,
+      analysisContext,
     })
     await run(
       assistantId,
@@ -2070,6 +2214,7 @@ export const useChatStore = defineStore('chat', () => {
         context_seed: contextSeed,
         source,
         thinking_mode: thinkingMode ?? 'fast',
+        analysis_context: analysisContext,
       },
       attachments,
     )
@@ -2094,16 +2239,24 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 跨页预填：切回问数页并把问题填进输入框，由用户确认后再发送 */
   const pendingPrefill = ref('')
-  function navigateCompose(question: string): void {
+  /** 跨页预填携带的分析上下文（看板下钻统计范围/渠道/计划），发送时随问题一起提交 */
+  const pendingAnalysisContext = ref<AnalysisContext | null>(null)
+  function navigateCompose(question: string, context?: AnalysisContext): void {
     const text = question.trim()
     if (!text) return
     pendingPrefill.value = text
+    pendingAnalysisContext.value = context ?? null
     if (router.currentRoute.value.path !== '/chat') void router.push('/chat')
   }
   function takePendingPrefill(): string {
     const text = pendingPrefill.value
     pendingPrefill.value = ''
     return text
+  }
+  function takePendingAnalysisContext(): AnalysisContext | null {
+    const context = pendingAnalysisContext.value
+    pendingAnalysisContext.value = null
+    return context
   }
 
   /** 任务页「脚本化」：跳到该任务对话并立即让 AI 生成脚本草稿，启用仍需人工确认。 */
@@ -2386,6 +2539,11 @@ export const useChatStore = defineStore('chat', () => {
         if (conv.messages.some((message) => message.status === 'pending')) return false
         const messages = turnsToMessages(id, turns)
         conv.messages = messages
+        // 刷新后恢复会话级分析上下文：最近一轮携带的统计范围，后续追问继续沿用（M01）
+        const lastContext = [...messages]
+          .reverse()
+          .find((message) => message.analysisContext)?.analysisContext
+        if (lastContext) conv.analysisContext = lastContext
         if (!conv.title || conv.title === '新对话' || conv.title === '对话') {
           conv.title = title?.trim() || titleFromMessages(messages)
         }
@@ -2609,6 +2767,7 @@ export const useChatStore = defineStore('chat', () => {
     unreadNotices,
     syncNoticesFromServer,
     pushNotice,
+    actNotice,
     markNoticesRead,
     markNoticeRead,
     removeNotice,
@@ -2642,6 +2801,7 @@ export const useChatStore = defineStore('chat', () => {
     navigateCompose,
     navigateTaskScriptize,
     takePendingPrefill,
+    takePendingAnalysisContext,
     stop,
     streamingMessage,
     stopActive,

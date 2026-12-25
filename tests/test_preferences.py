@@ -28,11 +28,27 @@ def test_preferences_validate_merge_and_isolate():
             "dashboard_view": {"days": 30, "custom": False, "metrics": ["cost", "leads"]},
             "known_auto_skills": ["自动技能A", " 自动技能A ", "自动技能B"],
             "notified_task_failures": ["t1"],
+            "send_key": "ctrl_enter",
+            "auto_scroll": False,
+            "reasoning_expanded": True,
+            "default_page": "dashboard",
+            "table_page_size": 100,
+            "table_density": "compact",
+            "reduced_motion": True,
+            "show_trace_rows": False,
             "unknown_field": "ignored",
         },
     )
-    assert first["theme"] == "dark"
+    assert first["theme"] == "dark" and first["sider_collapsed"] is True
     assert first["known_auto_skills"] == ["自动技能A", "自动技能B"]
+    assert first["send_key"] == "ctrl_enter"
+    assert first["auto_scroll"] is False
+    assert first["reasoning_expanded"] is True
+    assert first["default_page"] == "dashboard"
+    assert first["table_page_size"] == 100
+    assert first["table_density"] == "compact"
+    assert first["reduced_motion"] is True
+    assert first["show_trace_rows"] is False
     assert "unknown_field" not in first
 
     merged = pref_store.update_preferences("u1", {"thinking_mode": "fast"})
@@ -51,6 +67,15 @@ def test_preferences_validate_merge_and_isolate():
         {"sider_collapsed": "yes"},
         {"dashboard_view": {"days": 999}},
         {"known_auto_skills": "not-a-list"},
+        {"send_key": "space"},
+        {"auto_scroll": "yes"},
+        {"reasoning_expanded": 1},
+        {"default_page": "/admin"},
+        {"table_page_size": 77},
+        {"table_density": "ultra"},
+        {"reduced_motion": 1},
+        {"show_trace_rows": "no"},
+        {"default_page": "materials"},
     ],
 )
 def test_preferences_reject_bad_payload(patch):
@@ -125,3 +150,34 @@ def test_preferences_api_requires_login_and_persists(monkeypatch):
         auth.clear()
         monkeypatch.delenv("AUTH_ENABLED", raising=False)
         get_settings.cache_clear()
+
+
+def test_general_preferences_persist_through_api():
+    from app.core import preferences as pref_store
+    from app.main import app
+
+    pref_store.clear()
+    client = TestClient(app)
+    # 单机模式（AUTH_ENABLED 未开启）也能读写该设备偏好
+    saved = client.patch(
+        "/auth/preferences",
+        headers={"X-User-Id": "device-general"},
+        json={
+            "send_key": "ctrl_enter",
+            "default_page": "automation",
+            "table_page_size": 20,
+            "table_density": "compact",
+            "reduced_motion": True,
+            "show_trace_rows": False,
+        },
+    )
+    assert saved.status_code == 200
+    prefs = saved.json()["preferences"]
+    assert prefs["send_key"] == "ctrl_enter"
+    assert prefs["default_page"] == "automation"
+    assert prefs["table_page_size"] == 20
+    assert prefs["table_density"] == "compact"
+    assert prefs["reduced_motion"] is True
+    assert prefs["show_trace_rows"] is False
+    again = client.get("/auth/preferences", headers={"X-User-Id": "device-general"})
+    assert again.json()["preferences"]["send_key"] == "ctrl_enter"

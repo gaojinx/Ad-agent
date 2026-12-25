@@ -37,6 +37,9 @@ _PERMANENT_ERROR_HINTS = (
     "forbidden",
     "权限不足",
     "无权限",
+    "令牌无效或已过期",
+    "刷新令牌不存在或已过期",
+    "未配置哔哩哔哩",
     "任务不存在",
 )
 _TRANSIENT_ERROR_HINTS = (
@@ -144,6 +147,25 @@ def _run_context(task: dict[str, Any]) -> dict[str, Any]:
                 "base_url": str(settings.oceanengine_base_url or ""),
                 "token_configured": bool(str(settings.oceanengine_access_token or "").strip()),
                 "advertiser_configured": bool(str(settings.oceanengine_advertiser_id or "").strip()),
+            }
+        elif source == "bilibili":
+            facts["bilibili"] = {
+                "base_url": str(settings.bilibili_base_url or ""),
+                "client_configured": bool(str(settings.bilibili_client_id or "").strip()),
+                "token_configured": bool(
+                    str(settings.bilibili_access_token or "").strip()
+                    or str(settings.bilibili_refresh_token or "").strip()
+                ),
+                "refresh_token_configured": bool(
+                    str(settings.bilibili_refresh_token or "").strip()
+                ),
+                "account_ids_configured": bool(
+                    str(settings.bilibili_account_ids or "").strip()
+                ),
+                "subject_configured": bool(
+                    str(settings.bilibili_subject_type or "").strip()
+                    and str(settings.bilibili_subject_id or "").strip()
+                ),
             }
     facts["error"] = error[:600]
     try:

@@ -37,6 +37,8 @@ export async function getAuthConfig(): Promise<AuthConfig> {
     register_bonus_credits: Number(data.register_bonus_credits ?? 10),
     register_invite_required: Boolean(data.register_invite_required),
     tokens_per_credit: Number(data.tokens_per_credit ?? 10_000),
+    password_min_length: Number(data.password_min_length ?? 6),
+    password_require_complexity: Boolean(data.password_require_complexity),
     deploy_id: String(data.deploy_id ?? ''),
   }
 }
@@ -95,6 +97,11 @@ export async function promoteSession(): Promise<boolean> {
 
 export async function logout(): Promise<void> {
   await http.post('/auth/logout', undefined, { timeout: 8_000 })
+}
+
+/** 退出全部设备：后端提升令牌版本，其他设备/标签页的登录态立即失效 */
+export async function logoutAll(): Promise<void> {
+  await http.post('/auth/logout-all', undefined, { timeout: 8_000 })
 }
 
 export async function getMe(options?: { cookieOnly?: boolean }): Promise<AuthUser> {

@@ -1,0 +1,59 @@
+# 报表目录：一张报表 = 一条取数骨架 + 可用维度 + 可用指标 + 角色可见性
+#
+# get_report_schema_tool / list_reports_tool 直接由本文件生成；query_report_tool 只能在
+# 报表声明的维度/指标范围内取数，越界在编译期被拒绝。
+reports:
+  channel_summary:
+    display_name: 渠道汇总
+    description: 按投放渠道聚合的消耗、线索、CPL、CTR、ROI 等全量指标，适合渠道对比与渠道异常定位
+    from_clause: "ad_stat s\nJOIN ad_plan p ON p.plan_id = s.plan_id"
+    date_column: s.stat_date
+    dimensions: [channel]
+    metrics: [cost, impression, click, leads, conversion, revenue, cpl, ctr, cvr, cpm, roi]
+    default_metrics: [cost, leads, cpl, ctr, roi]
+    default_order: cost desc
+    roles: ["*"]
+
+  plan_performance:
+    display_name: 计划效果
+    description: 按计划维度的投放效果明细（含渠道列），适合计划排名、预算建议与计划级异常诊断
+    from_clause: "ad_stat s\nJOIN ad_plan p ON p.plan_id = s.plan_id"
+    date_column: s.stat_date
+    dimensions: [plan_id, plan_name, channel]
+    metrics: [cost, impression, click, leads, conversion, revenue, cpl, ctr, cvr, cpm, roi]
+    default_metrics: [cost, leads, cpl, ctr, roi]
+    default_order: cost desc
+    roles: ["*"]
+
+  creative_performance:
+    display_name: 创意效果
+    description: 按创意维度的投放效果明细（含所属计划与渠道），适合素材/创意优劣对比
+    from_clause: "ad_stat s\nJOIN ad_creative c ON c.creative_id = s.creative_id\nJOIN ad_plan p ON p.plan_id = s.plan_id"
+    date_column: s.stat_date
+    dimensions: [creative_id, creative_title, plan_name, channel, video_type]
+    metrics: [cost, impression, click, leads, conversion, revenue, cpl, ctr, cvr, cpm, roi]
+    default_metrics: [cost, leads, cpl, ctr, roi]
+    default_order: cost desc
+    roles: ["*"]
+
+  daily_trend:
+    display_name: 整体日趋势
+    description: 全账户按日聚合的核心指标，适合看整体走势与环比
+    from_clause: "ad_stat s"
+    date_column: s.stat_date
+    dimensions: [stat_date]
+    metrics: [cost, impression, click, leads, conversion, revenue, cpl, ctr, cvr, cpm, roi]
+    default_metrics: [cost, leads, cpl, roi]
+    default_order: stat_date asc
+    roles: ["*"]
+
+  channel_daily:
+    display_name: 渠道日趋势
+    description: 渠道 × 日期的交叉明细，适合看单渠道走势或多渠道同窗对比
+    from_clause: "ad_stat s\nJOIN ad_plan p ON p.plan_id = s.plan_id"
+    date_column: s.stat_date
+    dimensions: [stat_date, channel]
+    metrics: [cost, impression, click, leads, conversion, revenue, cpl, ctr, cvr, cpm, roi]
+    default_metrics: [cost, leads, cpl]
+    default_order: stat_date asc
+    roles: ["*"]

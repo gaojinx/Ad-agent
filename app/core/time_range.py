@@ -57,6 +57,31 @@ def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
     return index // 12, index % 12 + 1
 
 
+def _parse_abs_date(year: str, month: str, day: str) -> date | None:
+    try:
+        return date(int(year), int(month), int(day))
+    except ValueError:
+        return None
+
+
+# 绝对日期区间：2026-12-01 到 2026-12-23（连接词 到/至/~/—/→/止于/直到/之间）
+_ABS_RANGE_RE = re.compile(
+    r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*[日号]?\s*"
+    r"(?:到|至|~|～|—|–|→|-|止于|直到|之间)\s*"
+    r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*[日号]?"
+)
+
+
+def _resolve_abs_range(text: str) -> tuple[date, date] | None:
+    """「2026-12-01 到 2026-12-23」这类显式起止区间；无法成对解析时返回 None。"""
+    for match in _ABS_RANGE_RE.finditer(text):
+        first = _parse_abs_date(match.group(1), match.group(2), match.group(3))
+        second = _parse_abs_date(match.group(4), match.group(5), match.group(6))
+        if first and second:
+            return min(first, second), max(first, second)
+    return None
+
+
 def resolve_date_range_detail(
     question: str, base_date: date | None = None
 ) -> tuple[date, date, bool]:
@@ -64,14 +89,17 @@ def resolve_date_range_detail(
     base = base_date or date.today()
     text = question or ""
 
-    # 绝对日期优先：2026-11-20 / 2026年11月20日
+    # 绝对日期区间优先：2026-12-01 到 2026-12-23（看板自定义区间下钻等）
+    abs_range = _resolve_abs_range(text)
+    if abs_range:
+        return abs_range[0], abs_range[1], True
+
+    # 绝对日期：2026-11-20 / 2026年11月20日
     match = re.search(r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})", text)
     if match:
-        try:
-            value = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        value = _parse_abs_date(match.group(1), match.group(2), match.group(3))
+        if value:
             return value, value, True
-        except ValueError:
-            pass
 
     # 绝对月份：2026-11 / 2026年11月
     match = re.search(r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*月?(?!\s*[-/]?\s*\d)", text)

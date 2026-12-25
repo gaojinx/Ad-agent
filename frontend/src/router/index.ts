@@ -7,11 +7,10 @@ import ChatView from '@/views/ChatView.vue'
 
 import { useAuthStore } from '@/stores/auth'
 import { usePreferencesStore } from '@/stores/preferences'
+import { landingPath } from '@/utils/landing'
 
 const LoginView = () => import('@/views/LoginView.vue')
 const DashboardView = () => import('@/views/DashboardView.vue')
-const MaterialsView = () => import('@/views/MaterialsView.vue')
-const VideoStudioView = () => import('@/views/VideoStudioView.vue')
 const EvalView = () => import('@/views/EvalView.vue')
 const TasksView = () => import('@/views/TasksView.vue')
 const SkillsView = () => import('@/views/SkillsView.vue')
@@ -20,7 +19,6 @@ const TrashView = () => import('@/views/TrashView.vue')
 const SettingsHubView = () => import('@/views/SettingsHubView.vue')
 const ManualView = () => import('@/views/ManualView.vue')
 const ShareView = () => import('@/views/ShareView.vue')
-const ReviewView = () => import('@/views/ReviewView.vue')
 const ErrorView = () => import('@/views/ErrorView.vue')
 
 /**
@@ -29,8 +27,6 @@ const ErrorView = () => import('@/views/ErrorView.vue')
  */
 const IDLE_VIEWS: Array<() => Promise<unknown>> = [
   DashboardView,
-  MaterialsView,
-  VideoStudioView,
   EvalView,
   TasksView,
   SkillsView,
@@ -77,7 +73,13 @@ export { routeLoading }
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/', redirect: '/chat' },
+    {
+      path: '/',
+      name: 'root',
+      // 实际跳转在 beforeEach 里等偏好加载完成后处理：首次打开 / 也能进入账号设置的默认首页
+      component: ChatView,
+      meta: { title: '智能问数' },
+    },
     {
       path: '/login',
       name: 'login',
@@ -89,12 +91,6 @@ const router = createRouter({
       name: 'share',
       component: ShareView,
       meta: { title: '分享报告', publicRoute: true, blank: true },
-    },
-    {
-      path: '/review/:token',
-      name: 'review',
-      component: ReviewView,
-      meta: { title: '视频审片', publicRoute: true, blank: true },
     },
     {
       path: '/403',
@@ -120,13 +116,6 @@ const router = createRouter({
     },
     { path: '/chat', name: 'chat', component: ChatView, meta: { title: '智能问数' } },
     { path: '/dashboard', name: 'dashboard', component: DashboardView, meta: { title: '数据看板' } },
-    { path: '/materials', name: 'materials', component: MaterialsView, meta: { title: '素材分析' } },
-    {
-      path: '/video-studio',
-      name: 'video-studio',
-      component: VideoStudioView,
-      meta: { title: '视频工坊' },
-    },
     {
       path: '/eval',
       name: 'eval',
@@ -134,6 +123,12 @@ const router = createRouter({
       meta: { title: '评估报告', adminOnly: true },
     },
     { path: '/tasks', name: 'tasks', component: TasksView, meta: { title: '定时任务' } },
+    {
+      path: '/automation',
+      name: 'automation',
+      component: () => import('@/views/AutomationView.vue'),
+      meta: { title: '自动化与告警' },
+    },
     { path: '/skills', name: 'skills', component: SkillsView, meta: { title: '技能' } },
     {
       path: '/knowledge',
@@ -141,7 +136,14 @@ const router = createRouter({
       component: KnowledgeView,
       meta: { title: '知识库', adminOnly: true },
     },
-    { path: '/trash', name: 'trash', component: TrashView, meta: { title: '回收站', adminOnly: true } },
+    {
+      path: '/trash',
+      name: 'trash',
+      component: TrashView,
+      // 回收站展示当前账号自己的会话/任务（M05）：普通用户也需要恢复自己删错的内容；
+      // 技能回收站仍仅管理员（TrashView 内按角色隐藏技能页签）
+      meta: { title: '回收站' },
+    },
     { path: '/manual', name: 'manual', component: ManualView, meta: { title: '使用手册' } },
     { path: '/settings', redirect: '/settings/personal' },
     {
@@ -233,6 +235,7 @@ router.beforeEach(async (to, from) => {
   // 后端未启用账号体系（本地单机模式）：全部放行，但仍加载该设备的数据库偏好
   if (!auth.authEnabled) {
     await preferences.load()
+    if (to.path === '/') return landingPath(preferences.prefs.default_page)
     return true
   }
   if (to.meta.publicRoute) return true
@@ -251,6 +254,7 @@ router.beforeEach(async (to, from) => {
   // 账号资料确认后再加载账号偏好（主题/回答模式/看板筛选/新手引导等）
   preferences.reset(auth.user?.id || '')
   await preferences.load()
+  if (to.path === '/') return landingPath(preferences.prefs.default_page)
   // 初始/临时密码仅作提醒（顶栏展示「建议改密」），不强制改密、不拦截跳转
   if (to.meta.superAdminOnly && !auth.isSuperAdmin) {
     return { path: '/403', query: { from: to.fullPath, need: 'super_admin' } }

@@ -40,9 +40,6 @@ const ACTION_OPTIONS = [
   { value: 'knowledge_learn_mode', label: 'AI 学习方式' },
   { value: 'knowledge_manage', label: '知识库管理' },
   { value: 'knowledge_consolidate', label: 'AI 整合知识' },
-  { value: 'video_render', label: '视频渲染' },
-  { value: 'material_upload', label: '素材上传' },
-  { value: 'material_manage', label: '素材管理' },
 ]
 
 const ACTION_LABELS: Record<string, string> = {
@@ -64,9 +61,6 @@ const ACTION_LABELS: Record<string, string> = {
   knowledge_learn_mode: 'AI 学习方式',
   knowledge_manage: '知识库管理',
   knowledge_consolidate: 'AI 整合知识',
-  video_render: '视频渲染',
-  material_upload: '素材上传',
-  material_manage: '素材管理',
 }
 
 const logs = ref<AuditLogItem[]>([])

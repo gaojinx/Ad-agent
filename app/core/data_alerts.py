@@ -219,6 +219,9 @@ def run_check(
                             "anomaly",
                             issue["title"],
                             issue["detail"],
+                            entity_type="data",
+                            entity_id=str(issue.get("table") or ""),
+                            route="/automation?tab=alerts",
                         )
                         notified += 1
                     except Exception as exc:  # noqa: BLE001

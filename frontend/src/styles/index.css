@@ -880,6 +880,43 @@ body {
   color: var(--muted);
 }
 
+/* 通知动作（M06）：立即处理 / 稍后提醒 / 忽略 */
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.notice-act {
+  padding: 1px 8px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.notice-act:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.notice-act.handle:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+  background: var(--brand-soft, rgba(64, 158, 255, 0.08));
+}
+
+.notice-act.dismiss:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-bg, rgba(239, 68, 68, 0.08));
+}
+
 .notice-empty-wrap {
   display: flex;
   flex-direction: column;
@@ -982,7 +1019,25 @@ body {
 }
 
 .app-sider:not(.collapsed) .sider-main-menu .el-menu-item.is-active {
-  background: var(--hover-bg);
+  background: color-mix(in srgb, var(--brand) 11%, transparent);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.app-sider.collapsed .sider-main-menu .el-menu-item.is-active {
+  background: color-mix(in srgb, var(--brand) 12%, transparent);
+  color: var(--brand);
+}
+
+/* 折叠偏好异步加载完成前隐藏菜单主体，就位后整体淡入，避免先全展开再收起的跳动 */
+.sider-main-menu {
+  opacity: 1;
+  transition: opacity 0.22s ease;
+}
+
+.sider-main-menu.sider-prefs-pending {
+  opacity: 0;
+  transition: none;
 }
 
 /* 功能菜单同样支持悬停上浮；折叠态图标项也保留反馈 */
@@ -5218,11 +5273,51 @@ body.queue-dragging * {
   color: var(--muted);
 }
 
-/* 任务表列宽 */
+/* 任务表列宽：整体宽度收敛到常规桌面容器内，避免操作列被挤出屏幕 */
 .task-head,
 .task-row {
-  grid-template-columns: minmax(280px, 2.2fr) 110px 60px 150px 150px 292px;
-  min-width: 1056px;
+  grid-template-columns: minmax(180px, 1fr) 84px 62px 116px 116px 272px;
+  gap: 12px;
+  padding: 0 14px;
+  min-width: 920px;
+}
+
+/* 管理员视图多一列「归属账号」（M05）：头/行同一模板保持对齐 */
+.task-head.task-owner-cols,
+.task-row.task-owner-cols {
+  grid-template-columns: minmax(160px, 1fr) 96px 84px 62px 110px 110px 272px;
+  min-width: 1060px;
+}
+
+.task-row .list-actions {
+  flex-wrap: wrap;
+  gap: 3px 4px;
+}
+
+.task-row .row-action {
+  padding: 4px 5px;
+  gap: 3px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.task-owner-col {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.task-owner-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.task-owner-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .task-name-line {
@@ -6205,6 +6300,13 @@ body.queue-dragging * {
   border-color: color-mix(in srgb, var(--brand) 35%, transparent);
 }
 
+/* 看板下钻携带的统计范围标签（M01）：比实际区间 chip 更亮一点，提示范围由看板带入 */
+.range-chip.carry-chip {
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 30%, transparent);
+  background: color-mix(in srgb, var(--brand) 6%, var(--app-bg));
+}
+
 .skill-chip.auto {
   margin-left: 0;
   color: var(--brand);
@@ -6519,6 +6621,215 @@ body.queue-dragging * {
 
 /* ---------- MCP 外部工具（数据源页 + 回答卡 chip） ---------- */
 
+.mcp-builtin-card {
+  margin-top: 0;
+  margin-bottom: 16px;
+}
+
+.mcp-builtin-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-builtin-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: none;
+}
+
+.mcp-builtin-body {
+  min-height: 52px;
+}
+
+.mcp-builtin-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mcp-builtin-group {
+  min-width: 0;
+}
+
+.mcp-builtin-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mcp-builtin-group-head .muted {
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.mcp-builtin-tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mcp-builtin-tools li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--app-bg);
+}
+
+.mcp-builtin-tools code {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mcp-builtin-tools .muted {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mcp-builtin-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--danger);
+}
+
+@media (max-width: 720px) {
+  .mcp-builtin-tools {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- 内置 MCP 工具管理弹窗 ---------- */
+
+.mcp-manager-dialog {
+  max-width: calc(100vw - 32px);
+}
+
+.mcp-manager-dialog .el-dialog__body {
+  padding-top: 8px;
+}
+
+.mcp-manager-intro {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.mcp-manager-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.mcp-manager-search {
+  width: 240px;
+  max-width: 100%;
+}
+
+.mcp-manager-count {
+  margin-left: auto;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mcp-manager-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 460px;
+  min-height: 120px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.mcp-manager-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-manager-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--app-bg);
+  transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.mcp-manager-row.is-disabled {
+  opacity: 0.64;
+}
+
+.mcp-manager-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.mcp-manager-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcp-manager-row code {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.mcp-manager-desc {
+  margin: 5px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .mcp-manager-count {
+    margin-left: 0;
+  }
+
+  .mcp-manager-row {
+    align-items: flex-start;
+  }
+}
+
 .mcp-card {
   margin-top: 16px;
 }
@@ -6645,12 +6956,85 @@ body.queue-dragging * {
   margin: 4px 0 0;
 }
 
+.mcp-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mcp-result-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-result-meta {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--brand) 10%, transparent);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.mcp-test-result.bad .mcp-result-meta {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.mcp-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  flex: none;
+}
+
+.mcp-result-actions .el-button {
+  margin-left: 0;
+}
+
+.mcp-result-arrow {
+  margin-left: 4px;
+  transition: transform 0.28s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.mcp-result-arrow.open {
+  transform: rotate(180deg);
+}
+
+.mcp-tools-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.28s cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 0.22s ease;
+}
+
+.mcp-tools-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.mcp-tools-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
 .mcp-tool-list {
-  margin: 8px 0 0;
-  padding-left: 18px;
+  margin: 0;
+  padding: 10px 6px 2px 18px;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .mcp-tool-list code {
@@ -7120,6 +7504,57 @@ body.queue-dragging * {
   color: #fca5a5;
 }
 
+/* 对话页：看板下钻携带的统计范围条（输入框上方，M01） */
+.analysis-context-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 780px;
+  margin: 0 auto 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--el-color-primary, #409eff) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-primary, #409eff) 26%, transparent);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.analysis-context-label {
+  flex: none;
+  font-weight: 600;
+  color: var(--el-color-primary, #409eff);
+}
+
+.analysis-context-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--el-text-color-regular, #303133);
+}
+
+.analysis-context-clear {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted, #6e7681);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.analysis-context-clear:hover {
+  color: var(--el-color-danger, #f56c6c);
+  background: color-mix(in srgb, var(--el-color-danger, #f56c6c) 12%, transparent);
+}
+
 .credits-blocked-icon {
   flex: none;
   display: inline-flex;
@@ -7263,9 +7698,10 @@ body.queue-dragging * {
 
   .header-mobile-brand {
     display: inline-flex;
+    flex: 1 1 auto;
     align-items: center;
     gap: 6px;
-    margin-right: auto;
+    margin-right: 6px;
     padding-left: 2px;
     min-width: 0;
     overflow: hidden;
@@ -7283,20 +7719,27 @@ body.queue-dragging * {
   }
 
   .header-status {
+    flex: none;
     gap: 2px;
     margin-left: auto;
   }
 
+  /* 移动端顶栏减负：手册、任务、右侧面板、用量胶囊、主题切换收进侧栏/个人设置，避免图标挤断品牌名 */
+  .header-manual-btn,
+  .header-task-btn,
+  .header-panel-btn,
+  .usage-capsule,
+  .theme-toggle {
+    display: none;
+  }
+
   .theme-toggle,
   .notice-bell,
-  .header-panel-btn,
-  .header-search-btn,
-  .header-manual-btn,
-  .header-task-btn {
+  .header-search-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 34px;
+    width: 32px;
     height: 34px;
     padding: 0;
     border: none;
@@ -7307,38 +7750,26 @@ body.queue-dragging * {
     -webkit-tap-highlight-color: transparent;
   }
 
-  .header-manual-btn span,
-  .header-task-btn span,
+  .theme-toggle {
+    display: none;
+  }
+
   .header-search-btn span,
   .header-search-btn kbd {
     display: none;
   }
 
-  .header-task-badge {
-    top: 2px;
-    right: 1px;
-    box-shadow: 0 0 0 2px var(--app-bg);
-  }
-
-  .header-panel-btn:active {
-    background: var(--hover-bg);
-  }
-
   /* 健康状态只保留圆点，文案放到 tooltip 里 */
   .health {
     gap: 0;
-    padding: 0 5px;
+    padding: 0 4px;
     font-size: 0;
-  }
-
-  .usage-capsule {
-    padding: 2px 7px;
-    font-size: 11px;
   }
 
   .account-chip {
     height: 34px;
     padding: 0 2px;
+    margin-left: 2px;
     gap: 0;
   }
 
@@ -7526,11 +7957,22 @@ body.queue-dragging * {
 
   /* ---------- 对话页：欢迎区 ---------- */
   .chat-scroll {
-    padding: 14px 10px calc(var(--composer-h, 150px) + 18px);
+    padding: 14px 10px calc(var(--composer-h, 150px) + 24px);
   }
 
   .chat-inner {
     max-width: 100%;
+  }
+
+  .welcome {
+    min-height: 0;
+    align-items: flex-start;
+    padding: 6px 0 12px;
+  }
+
+  .welcome-card {
+    padding: 20px 16px 18px;
+    border-radius: 18px;
   }
 
   .context-warning-wrap {
@@ -9697,4 +10139,15 @@ html.dark .welcome-group-icon.tone-3 {
   .welcome-example-arrow {
     transition: none;
   }
+}
+
+
+/* 通用设置：减少动画（手动开关与系统 prefers-reduced-motion 共用同一套降级） */
+html.reduce-motion *,
+html.reduce-motion *::before,
+html.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }

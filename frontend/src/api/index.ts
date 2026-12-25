@@ -5,5 +5,5 @@
 export * from './chat'
 export * from './notices'
 export * from './auth'
-export * from './materials'
-export * from './videoStudio'
+export * from './bilibili'
+export * from './corrections'

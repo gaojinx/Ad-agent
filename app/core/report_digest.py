@@ -181,28 +181,6 @@ def _budget_section() -> str:
     return "预算建议：" + "、".join(segments) + tail
 
 
-def _material_health_section() -> str:
-    """简报「素材健康」一节：待换新/衰退计数 + 最急的两条创意名。"""
-    from app.core import material_lifecycle
-
-    result = material_lifecycle.lifecycle_overview(days=7)
-    summary = result.get("summary") or {}
-    exhausted = int(summary.get("exhausted") or 0)
-    declining = int(summary.get("declining") or 0)
-    if not exhausted and not declining:
-        return ""
-    need_refresh = result.get("need_refresh") or []
-    names = "、".join(
-        str(item.get("creative_title") or item.get("title") or item.get("creative_id"))
-        for item in need_refresh[:2]
-    )
-    head = f"素材健康：待换新 {exhausted} 条、衰退 {declining} 条"
-    if names:
-        suffix = " 等" if len(need_refresh) > 2 else ""
-        head += f"（{names}{suffix}）"
-    return head
-
-
 def build_digest(
     frequency: str = "daily", ref_date: dt.date | None = None
 ) -> dict[str, Any]:
@@ -276,20 +254,14 @@ def build_digest(
             suffix = f" 等 {len(targets)} 项" if len(targets) > 4 else ""
             lines.append("目标达成：" + "；".join(segments) + suffix)
 
-    # 行动建议两节：预算四档 + 素材健康，让简报从「发生了什么」升级为「该做什么」。
-    # 均为确定性模块；单项失败只丢该节，不影响简报主体。
+    # 行动建议：预算四档，让简报从「发生了什么」升级为「该做什么」。
+    # 确定性模块；失败只丢该节，不影响简报主体。
     try:
         budget_text = _budget_section()
     except Exception:  # noqa: BLE001 - 预算建议失败不影响简报主体
         budget_text = ""
     if budget_text:
         lines.append(budget_text)
-    try:
-        material_text = _material_health_section()
-    except Exception:  # noqa: BLE001 - 素材健康失败不影响简报主体
-        material_text = ""
-    if material_text:
-        lines.append(material_text)
 
     anomalies = summary.get("anomalies") or []
     if anomalies:
@@ -341,9 +313,23 @@ def run_digest(
     digest = build_digest(freq)
     sent = 0
     if digest.get("ok"):
+        digest_id = f"digest-{moment.strftime('%Y%m%d-%H%M%S')}-{freq}"
         for owner in _owners():
             try:
-                notices.add_notice(owner, "digest", str(digest["title"]), str(digest["detail"]))
+                # M06：点击简报通知打开看板简报正文（DashboardView?digest=1）
+                notices.add_notice(
+                    owner,
+                    "digest",
+                    str(digest["title"]),
+                    str(digest["detail"]),
+                    entity_type="digest",
+                    entity_id=digest_id,
+                    route="/dashboard?digest=1",
+                    actions=[
+                        {"key": "handle", "label": "查看简报"},
+                        {"key": "dismiss", "label": "忽略"},
+                    ],
+                )
                 sent += 1
             except Exception as exc:  # noqa: BLE001 - 单个接收人失败不影响其它人
                 logger.warning("写入投放简报通知失败 %s：%s", owner, exc)

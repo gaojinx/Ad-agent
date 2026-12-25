@@ -9,7 +9,6 @@ import {
   Delete,
   Document,
   DocumentChecked,
-  Film,
   Lock,
   MagicStick,
   Monitor,
@@ -20,11 +19,11 @@ import {
   Setting,
   Sunny,
   User,
-  VideoCamera,
 } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { searchSessions } from '@/api/chat'
+import { searchGlobal, searchSessions } from '@/api/chat'
+import type { GlobalSearchItem } from '@/api/chat'
 import type { SessionSearchItem } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
@@ -32,7 +31,7 @@ import { useThemeStore } from '@/stores/theme'
 
 interface PaletteItem {
   id: string
-  kind: 'page' | 'action' | 'session'
+  kind: 'page' | 'action' | 'session' | 'object'
   label: string
   description?: string
   meta?: string
@@ -41,7 +40,17 @@ interface PaletteItem {
   path?: string
   sessionId?: string
   sessionTitle?: string
+  /** 全局对象类型（M12）：task / knowledge / plan */
+  objectType?: string
   action?: () => void | Promise<void>
+}
+
+interface RecentObject {
+  id: string
+  label: string
+  description: string
+  path: string
+  objectType: string
 }
 
 interface PaletteGroup {
@@ -62,11 +71,101 @@ const activeIndex = ref(0)
 const inputRef = ref<{ focus: () => void } | null>(null)
 
 const sessionResults = ref<SessionSearchItem[]>([])
+const objectResults = ref<GlobalSearchItem[]>([])
 const searchedQuery = ref('')
 const searchLoading = ref(false)
 const searchError = ref('')
 let searchTimer: number | undefined
 let searchSeq = 0
+
+/* 最近访问对象（M12）：本地保存，空搜索时快捷回到最近查看的任务 / 计划等 */
+const RECENT_OBJECTS_KEY = 'ad-agent:recent-objects'
+const recentObjects = ref<RecentObject[]>([])
+
+function loadRecentObjects(): void {
+  try {
+    const raw = window.localStorage.getItem(RECENT_OBJECTS_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    if (!Array.isArray(parsed)) return
+    const rawItems = parsed as RecentObject[]
+    const validItems = rawItems.filter(
+      (item) =>
+        item &&
+        typeof item.path === 'string' &&
+        item.label &&
+        router.resolve(item.path).matched.length > 0,
+    )
+    // 历史记录可能指向已下线页面，读取时顺手清掉失效项，避免留下死链接
+    if (validItems.length !== rawItems.length) {
+      try {
+        window.localStorage.setItem(RECENT_OBJECTS_KEY, JSON.stringify(validItems))
+      } catch {
+        /* 存储不可用时忽略，仅内存过滤 */
+      }
+    }
+    recentObjects.value = validItems.slice(0, 8)
+  } catch {
+    recentObjects.value = []
+  }
+}
+
+function rememberRecentObject(item: PaletteItem): void {
+  if (!item.path) return
+  const entry: RecentObject = {
+    id: item.id,
+    label: item.label,
+    description: item.description || '',
+    path: item.path,
+    objectType: item.objectType || 'object',
+  }
+  const next = [entry, ...recentObjects.value.filter((old) => old.path !== entry.path)].slice(0, 8)
+  recentObjects.value = next
+  try {
+    window.localStorage.setItem(RECENT_OBJECTS_KEY, JSON.stringify(next))
+  } catch {
+    /* 存储不可用时仅本次会话生效 */
+  }
+}
+
+const OBJECT_ICONS: Record<string, Component> = {
+  task: AlarmClock,
+  knowledge: Document,
+  plan: DataAnalysis,
+}
+
+const OBJECT_LABELS: Record<string, string> = {
+  task: '定时任务',
+  knowledge: '知识',
+  plan: '计划',
+}
+
+const recentObjectItems = computed<PaletteItem[]>(() =>
+  recentObjects.value.map((item) => ({
+    id: `recent-${item.id}`,
+    kind: 'object' as const,
+    label: item.label,
+    description: item.description,
+    meta: `最近访问 · ${OBJECT_LABELS[item.objectType] || '对象'}`,
+    icon: OBJECT_ICONS[item.objectType] || Search,
+    path: item.path,
+    objectType: item.objectType,
+  })),
+)
+
+const objectItems = computed<PaletteItem[]>(() => {
+  const q = normalize(query.value)
+  if (!q || searchedQuery.value !== q) return []
+  return objectResults.value.map((item) => ({
+    id: `object-${item.type}-${item.id}`,
+    kind: 'object' as const,
+    label: item.title,
+    description: item.subtitle,
+    meta: `${OBJECT_LABELS[item.type] || '对象'}${item.meta ? ` · ${item.meta}` : ''}`,
+    icon: OBJECT_ICONS[item.type] || Search,
+    path: item.route,
+    objectType: item.type,
+  }))
+})
 
 const adminAccess = computed(() => authStore.isAdmin || !authStore.authEnabled)
 const superAdminAccess = computed(() => authStore.isSuperAdmin || !authStore.authEnabled)
@@ -90,24 +189,6 @@ const pageItems = computed<PaletteItem[]>(() => {
       keywords: 'dashboard 看板 指标 趋势 排行',
       icon: DataAnalysis,
       path: '/dashboard',
-    },
-    {
-      id: 'page-materials',
-      kind: 'page',
-      label: '素材分析',
-      description: '投流视频/图片素材体检、抽帧与分镜还原',
-      keywords: 'materials 素材 分析 视频 图片 体检 抽帧 分镜 还原',
-      icon: Film,
-      path: '/materials',
-    },
-    {
-      id: 'page-video-studio',
-      kind: 'page',
-      label: '视频工坊',
-      description: '可视化编辑分镜、口播配音、多尺寸渲染与投放预检',
-      keywords: 'video studio 视频 渲染 分镜 工坊 配音 口播 预检 批量 模板',
-      icon: VideoCamera,
-      path: '/video-studio',
     },
     {
       id: 'page-tasks',
@@ -144,6 +225,15 @@ const pageItems = computed<PaletteItem[]>(() => {
       keywords: 'settings 设置 个人 账号 密码 积分',
       icon: Setting,
       path: '/settings/personal',
+    },
+    {
+      id: 'page-settings-general',
+      kind: 'page',
+      label: '个人设置 · 通用设置',
+      description: '发送快捷键、自动滚动与思考过程展开',
+      keywords: 'general 通用 快捷键 发送 滚动 思考过程 偏好',
+      icon: Setting,
+      path: '/settings/personal?tab=general',
     },
     {
       id: 'page-settings-appearance',
@@ -437,6 +527,9 @@ const groups = computed<PaletteGroup[]>(() => {
       { key: 'actions', title: '快捷操作', items: actionItems.value },
       { key: 'pages', title: '页面与设置', items: pageItems.value },
     ]
+    if (recentObjectItems.value.length) {
+      result.push({ key: 'recent-objects', title: '最近访问', items: recentObjectItems.value })
+    }
     if (localSessionItems.value.length) {
       result.push({ key: 'sessions', title: '最近对话', items: localSessionItems.value })
     }
@@ -448,6 +541,9 @@ const groups = computed<PaletteGroup[]>(() => {
   const result: PaletteGroup[] = []
   if (actions.length || pages.length) {
     result.push({ key: 'results', title: '页面与功能', items: [...actions, ...pages] })
+  }
+  if (objectItems.value.length) {
+    result.push({ key: 'objects', title: '业务对象', items: objectItems.value })
   }
   result.push({ key: 'sessions', title: '对话记录', items: sessionItems.value })
   return result
@@ -468,6 +564,7 @@ watch(query, (value) => {
   searchError.value = ''
   if (!q) {
     sessionResults.value = []
+    objectResults.value = []
     searchedQuery.value = ''
     searchLoading.value = false
     return
@@ -485,16 +582,21 @@ watch(flatItems, (items) => {
 async function runSearch(q: string, seq: number): Promise<void> {
   searchLoading.value = true
   try {
-    const response = await searchSessions(q, 8)
+    const [response, objects] = await Promise.all([
+      searchSessions(q, 8),
+      searchGlobal(q, 5),
+    ])
     if (seq !== searchSeq) return
     sessionResults.value = response.items
+    objectResults.value = objects
     searchedQuery.value = q
     searchError.value = ''
   } catch {
     if (seq !== searchSeq) return
     sessionResults.value = []
+    objectResults.value = []
     searchedQuery.value = q
-    searchError.value = '对话搜索失败'
+    searchError.value = '搜索失败'
   } finally {
     if (seq === searchSeq) searchLoading.value = false
   }
@@ -527,11 +629,13 @@ watch(visible, (open) => {
   if (open) {
     query.value = ''
     sessionResults.value = []
+    objectResults.value = []
     searchedQuery.value = ''
     searchError.value = ''
     searchLoading.value = false
     activeIndex.value = 0
     searchSeq += 1
+    loadRecentObjects()
     return
   }
   if (searchTimer) window.clearTimeout(searchTimer)
@@ -576,6 +680,7 @@ async function runItem(item: PaletteItem | undefined): Promise<void> {
     return
   }
   if (item.path) {
+    if (item.kind === 'object') rememberRecentObject(item)
     if (route.fullPath !== item.path) await router.push(item.path)
   }
 }

@@ -17,11 +17,26 @@ from app.config import get_settings
 _READ_ENGINE: Engine | None = None
 _RW_ENGINE: Engine | None = None
 
+# 数仓查询绝不允许的账号：语义层 / 网关 / Agent 取数全部走只读引擎，
+# 这里在连接建立前做最后一道硬校验（误把只读账号配成 root 时直接拒绝启动查询）
+_FORBIDDEN_RO_USERS = {"root", "admin", "superuser", ""}
+
+
+def assert_readonly_user() -> None:
+    """数仓只读账号最小权限守卫：空账号或特权账号一律拒绝。"""
+    user = str(get_settings().mysql_user_ro or "").strip().lower()
+    if user in _FORBIDDEN_RO_USERS:
+        raise RuntimeError(
+            f"数仓只读账号配置非法（mysql_user_ro={user!r}）："
+            "查询通道绝不允许使用 root/特权账号，请为只读副本分配最小权限服务账号"
+        )
+
 
 def get_read_engine() -> Engine:
     global _READ_ENGINE
     if _READ_ENGINE is None:
         settings = get_settings()
+        assert_readonly_user()
         _READ_ENGINE = create_engine(
             settings.dsn(readonly=True),
             pool_pre_ping=True,

@@ -21,6 +21,8 @@ from app.skills.base import Skill
 logger = logging.getLogger(__name__)
 
 LIBRARY_DIR = Path(__file__).parent / "library"
+# 自动学习生成的技能先落待审核区（M11）：不在 LIBRARY_DIR 一级目录下，不会进入路由
+PENDING_DIR = LIBRARY_DIR / "_pending"
 SKILL_TRASH_DIR = BASE_DIR / "config" / "skill_trash"
 SKILL_TRASH_INDEX = BASE_DIR / "config" / "skill_trash_index.json"
 SKILL_TRASH_RETENTION_DAYS = 30
@@ -147,6 +149,15 @@ def _relative_source(path: str) -> str:
         return path
 
 
+def _skill_version(path: str) -> str:
+    try:
+        import hashlib
+
+        return hashlib.sha1(Path(path).read_bytes()).hexdigest()[:8]
+    except OSError:
+        return ""
+
+
 def _skill_payload(skill: Skill, enabled: bool = True) -> dict[str, object]:
     return {
         "name": skill.name,
@@ -158,6 +169,8 @@ def _skill_payload(skill: Skill, enabled: bool = True) -> dict[str, object]:
         "guidance": skill.guidance,
         "source": _relative_source(skill.source),
         "auto": skill.auto,
+        # 技能内容版本（M11）：回答引用技能时可展示来源与版本
+        "version": _skill_version(skill.source),
     }
 
 
@@ -168,8 +181,68 @@ def list_skills() -> list[dict[str, object]]:
     ]
 
 
+def get_skill_payload(name: str) -> dict[str, object] | None:
+    """按技能名取公开信息（来源/版本/是否自动学习），供回答引用展示（M11）。"""
+    disabled = _disabled_names()
+    for skill in load_skills():
+        if skill.name == name:
+            return _skill_payload(skill, enabled=skill.name not in disabled)
+    return None
+
+
 def reload_skills() -> None:
     load_skills.cache_clear()
+
+
+def _pending_skill_name(dir_name: str) -> str:
+    """待审核目录名 auto_<name> → 技能名 name。"""
+    return dir_name[5:] if dir_name.startswith("auto_") else dir_name
+
+
+def list_pending_skills() -> list[dict[str, object]]:
+    """待审核的自动学习技能（M11）：不影响路由；审核通过后才迁入技能库。"""
+    if not PENDING_DIR.is_dir():
+        return []
+    items: list[dict[str, object]] = []
+    for directory in sorted(PENDING_DIR.glob("auto_*")):
+        skill = _parse_skill(directory / "SKILL.md")
+        if skill is None:
+            continue
+        payload = _skill_payload(skill, enabled=False)
+        payload["pending"] = True
+        payload["dir_name"] = directory.name
+        items.append(payload)
+    return items
+
+
+def approve_pending_skill(dir_name: str) -> dict[str, object]:
+    """审核通过待审核技能：迁入技能库并立即参与路由。"""
+    if not re.match(r"^auto_[a-z][a-z0-9_]{1,63}$", dir_name or ""):
+        raise ValueError("待审核技能标识不合法")
+    source = PENDING_DIR / dir_name
+    if not (source / "SKILL.md").is_file():
+        raise FileNotFoundError("待审核技能不存在")
+    target = LIBRARY_DIR / dir_name
+    if target.exists():
+        raise FileExistsError("技能库中已存在同名技能")
+    shutil.move(str(source), str(target))
+    reload_skills()
+    # 直接解析迁移后的 SKILL.md：不受 SKILL_LOAD_AUTO 等路由加载开关影响
+    skill = _parse_skill(target / "SKILL.md")
+    if skill is None:
+        raise ValueError("待审核技能解析失败，请检查内容")
+    return _skill_payload(skill, enabled=skill.name not in _disabled_names())
+
+
+def reject_pending_skill(dir_name: str) -> bool:
+    """丢弃待审核技能（审核不通过）：直接从待审核区删除。"""
+    if not re.match(r"^auto_[a-z][a-z0-9_]{1,63}$", dir_name or ""):
+        raise ValueError("待审核技能标识不合法")
+    source = PENDING_DIR / dir_name
+    if not source.is_dir():
+        return False
+    shutil.rmtree(source, ignore_errors=True)
+    return True
 
 
 def _now() -> datetime:

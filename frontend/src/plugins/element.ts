@@ -18,7 +18,7 @@ import { ElIcon } from 'element-plus/es/components/icon/index'
 import { ElInput } from 'element-plus/es/components/input/index'
 import { ElInputNumber } from 'element-plus/es/components/input-number/index'
 import { ElLink } from 'element-plus/es/components/link/index'
-import { ElMenu, ElMenuItem, ElSubMenu } from 'element-plus/es/components/menu/index'
+import { ElMenu, ElMenuItem, ElMenuItemGroup, ElSubMenu } from 'element-plus/es/components/menu/index'
 
 import { ElPagination } from 'element-plus/es/components/pagination/index'
 import { ElPopover } from 'element-plus/es/components/popover/index'
@@ -101,6 +101,7 @@ const components: Component[] = [
   ElLink,
   ElMenu,
   ElMenuItem,
+  ElMenuItemGroup,
   ElOption,
   ElPagination,
   ElPopover,

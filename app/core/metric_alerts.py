@@ -722,9 +722,22 @@ def run_check(
             for breach in new_breaches:
                 title = f"指标提醒：{breach['object_name']} · {breach['metric_label']} {breach['value_text']}"
                 detail = f"{breach['message']}（数据日 {breach['data_date']}）"
+                rule_id = str(breach.get("rule_id") or "")
                 for owner in owners:
                     try:
-                        notices.add_notice(owner, "anomaly", title[:200], detail[:500])
+                        # M06：点击通知定位到自动化页的指标巡检，并带上对象名
+                        notices.add_notice(
+                            owner,
+                            "anomaly",
+                            title[:200],
+                            detail[:500],
+                            entity_type="metric_alert",
+                            entity_id=rule_id,
+                            route=(
+                                "/automation?tab=alerts"
+                                + (f"&object={breach.get('object_name', '')}" if breach.get("object_name") else "")
+                            ),
+                        )
                         notified += 1
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("指标巡检通知写入失败：%s", exc)

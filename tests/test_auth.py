@@ -16,12 +16,24 @@ def test_password_hash_roundtrip():
 
 
 def test_password_policy():
-    """只限制长度：6 位起，纯数字也允许。"""
+    """默认只限制长度：6 位起，纯数字也允许。"""
     assert auth.validate_password("abc12345") == ""
     assert auth.validate_password("123456") == ""
     assert auth.validate_password("aaaaaa") == ""
     assert auth.validate_password("12345") != ""
     assert auth.validate_password("x" * 65) != ""
+
+
+def test_password_policy_can_require_complexity(monkeypatch):
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(
+        auth_password_min_length=8, auth_password_require_complexity=True
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    assert "至少 8 位" in auth.validate_password("abc12345"[:7])
+    assert "字母和数字" in auth.validate_password("abcdefgh")
+    assert auth.validate_password("abc12345") == ""
 
 
 def test_token_roundtrip_and_tamper():

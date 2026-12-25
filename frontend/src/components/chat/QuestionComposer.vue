@@ -386,9 +386,13 @@ const canSubmit = computed(() => text.value.trim().length > 0 || attachments.val
 /** 回答生成中：空输入时显示暂停；用户开始输入（或有附件）后切换为发送按钮（追问进入队列） */
 const showPause = computed(() => props.loading && !canSubmit.value)
 
+const sendKeyHint = computed(() =>
+  preferences.prefs.send_key === 'ctrl_enter' ? 'Ctrl + Enter' : 'Enter',
+)
+
 const placeholder = computed(() =>
   props.loading
-    ? '正在生成回答，可继续输入追问，按 Enter 排队发送'
+    ? `正在生成回答，可继续输入追问，按 ${sendKeyHint.value} 排队发送`
     : '用一句话问投放数据，也可以粘贴或拖入图片 / 视频 / 文档',
 )
 
@@ -622,8 +626,14 @@ function submit(): void {
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Enter' || event.isComposing) return
-  // 带修饰键时保留换行（Ctrl / Cmd / Shift / Alt + Enter），单独 Enter 发送
-  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  const ctrlEnter = preferences.prefs.send_key === 'ctrl_enter'
+  if (ctrlEnter) {
+    // Ctrl / Cmd + Enter 发送，单独 Enter 换行（Shift/Alt 组合仍保留换行）
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
+  } else if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+    // 默认模式：带修饰键时保留换行，单独 Enter 发送
+    return
+  }
   event.preventDefault()
   submit()
 }
@@ -885,7 +895,15 @@ function onKeydown(event: KeyboardEvent): void {
       </el-popover>
 
       <span class="composer-hint">
-        {{ loading ? 'Enter 排队追问 · Ctrl + Enter 换行' : 'Enter 发送 · Ctrl + Enter 换行' }}
+        {{
+          preferences.prefs.send_key === 'ctrl_enter'
+            ? loading
+              ? 'Ctrl + Enter 排队追问 · Enter 换行'
+              : 'Ctrl + Enter 发送 · Enter 换行'
+            : loading
+              ? 'Enter 排队追问 · Ctrl + Enter 换行'
+              : 'Enter 发送 · Ctrl + Enter 换行'
+        }}
       </span>
 
       <el-tooltip

@@ -225,16 +225,16 @@ def test_notify_feishu_uses_text_payload(monkeypatch):
 
 
 def test_daily_routines_registered_for_every_module():
-    """每日例行检查注册表：素材换新提醒等 5 项全部登记，单项失败互不影响。"""
+    """每日例行检查注册表：各模块全部登记，单项失败互不影响。"""
     routines = scheduler._daily_routines()
     labels = [label for label, _callable in routines]
 
-    # 素材换新提醒必须接入每日调度：此前它只挂在手动接口上，同日去重逻辑形同虚设
-    assert "素材换新提醒" in labels
     assert "数据质量告警" in labels
     assert "业务指标巡检" in labels
     assert "目标达成风险" in labels
     assert "投放简报" in labels
+    # 建议回访（M02）：采纳建议设了 3/7 天回访的，到期自动重算指标并回填
+    assert "建议回访" in labels
     assert len(routines) == 5
     for _label, routine in routines:
         assert callable(routine)

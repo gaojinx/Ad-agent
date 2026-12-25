@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 
 import { Delete, Download, Key, RefreshLeft, Remove } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -9,8 +9,19 @@ import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
 import { getSessionTurns, getSettings, testNotifyWebhook, updateSettings } from '@/api'
 import { clearMemories, deleteMemory, listMemories } from '@/api/chat'
+import {
+  createCorrectionRule,
+  deleteCorrectionRule,
+  listCorrectionRules,
+  updateCorrectionRule,
+} from '@/api/corrections'
 import { getApiToken, setApiToken } from '@/api/http'
-import type { MemoryItem, SettingsUpdate } from '@/api/types'
+import type {
+  CorrectionNodeOption,
+  CorrectionRuleItem,
+  MemoryItem,
+  SettingsUpdate,
+} from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { turnsToMessages, useChatStore } from '@/stores/chat'
 
@@ -77,6 +88,164 @@ async function clearAllMemories(): Promise<void> {
   }
 }
 
+/* ---------- 纠错规则（自动沉淀 + 手动维护） ---------- */
+const FALLBACK_CORRECTION_NODES: CorrectionNodeOption[] = [
+  { value: 'all', label: '全部节点' },
+  { value: 'understand', label: '问题理解' },
+  { value: 'gen_sql', label: '取数生成' },
+  { value: 'gen_report', label: '报告回答' },
+  { value: 'general_answer', label: '通用问答' },
+  { value: 'config_answer', label: '配置指引' },
+]
+
+const correctionRules = ref<CorrectionRuleItem[]>([])
+const correctionNodes = ref<CorrectionNodeOption[]>([...FALLBACK_CORRECTION_NODES])
+const canManageGlobalCorrection = ref(false)
+const correctionLoading = ref(false)
+const correctionSaving = ref(false)
+const correctionAction = ref('')
+const correctionDialogOpen = ref(false)
+const editingCorrectionId = ref('')
+const correctionForm = reactive({
+  trigger: '',
+  wrong_behavior: '',
+  correct_behavior: '',
+  examples: '',
+  target_node: 'all',
+  priority: 50,
+  scope: 'user' as 'user' | 'global',
+})
+
+async function loadCorrections(notifyError = false): Promise<void> {
+  if (correctionLoading.value) return
+  correctionLoading.value = true
+  try {
+    const result = await listCorrectionRules()
+    correctionRules.value = result.items
+    canManageGlobalCorrection.value = result.can_manage_global
+    if (result.nodes.length) correctionNodes.value = result.nodes
+  } catch (error) {
+    correctionRules.value = []
+    if (notifyError) {
+      ElMessage.error(error instanceof Error ? error.message : '纠错规则加载失败')
+    }
+  } finally {
+    correctionLoading.value = false
+  }
+}
+
+function replaceCorrection(updated: CorrectionRuleItem): void {
+  const index = correctionRules.value.findIndex((item) => item.id === updated.id)
+  if (index >= 0) {
+    correctionRules.value.splice(index, 1, updated)
+  } else {
+    correctionRules.value.unshift(updated)
+  }
+}
+
+function openCreateCorrection(): void {
+  if (correctionLoading.value || correctionSaving.value || correctionAction.value) return
+  editingCorrectionId.value = ''
+  Object.assign(correctionForm, {
+    trigger: '',
+    wrong_behavior: '',
+    correct_behavior: '',
+    examples: '',
+    target_node: 'all',
+    priority: 50,
+    scope: 'user',
+  })
+  correctionDialogOpen.value = true
+}
+
+function openEditCorrection(item: CorrectionRuleItem): void {
+  if (!item.editable || correctionLoading.value || correctionSaving.value || correctionAction.value) return
+  editingCorrectionId.value = item.id
+  Object.assign(correctionForm, {
+    trigger: item.trigger,
+    wrong_behavior: item.wrong_behavior,
+    correct_behavior: item.correct_behavior,
+    examples: item.examples || '',
+    target_node: item.target_node || 'all',
+    priority: Number(item.priority ?? 50),
+    scope: item.scope === 'global' ? 'global' : 'user',
+  })
+  correctionDialogOpen.value = true
+}
+
+async function saveCorrection(): Promise<void> {
+  if (correctionSaving.value || correctionAction.value) return
+  const correctBehavior = correctionForm.correct_behavior.trim()
+  if (correctBehavior.length < 2) {
+    ElMessage.warning('请填写正确做法（至少 2 个字）')
+    return
+  }
+  const targetNode = correctionForm.target_node || 'all'
+  if (!correctionNodes.value.some((node) => node.value === targetNode)) {
+    ElMessage.warning('请选择有效的执行节点')
+    return
+  }
+  correctionSaving.value = true
+  try {
+    const payload = {
+      trigger: correctionForm.trigger.trim(),
+      wrong_behavior: correctionForm.wrong_behavior.trim(),
+      correct_behavior: correctBehavior,
+      examples: correctionForm.examples.trim(),
+      target_node: targetNode,
+      priority: Number(correctionForm.priority ?? 50),
+    }
+    if (editingCorrectionId.value) {
+      const updated = await updateCorrectionRule(editingCorrectionId.value, payload)
+      replaceCorrection(updated)
+      ElMessage.success('纠错规则已更新')
+    } else {
+      const created = await createCorrectionRule({
+        ...payload,
+        scope: canManageGlobalCorrection.value ? correctionForm.scope : 'user',
+      })
+      replaceCorrection(created)
+      ElMessage.success(created.scope === 'global' ? '全局纠错规则已添加' : '纠错规则已添加')
+    }
+    correctionDialogOpen.value = false
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存失败')
+  } finally {
+    correctionSaving.value = false
+  }
+}
+
+async function toggleCorrection(item: CorrectionRuleItem): Promise<void> {
+  if (!item.editable || correctionAction.value) return
+  const actionKey = `toggle:${item.id}`
+  correctionAction.value = actionKey
+  try {
+    const updated = await updateCorrectionRule(item.id, { enabled: !item.enabled })
+    replaceCorrection(updated)
+    ElMessage.success(updated.enabled ? '纠错规则已启用' : '纠错规则已停用')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '操作失败')
+  } finally {
+    correctionAction.value = ''
+  }
+}
+
+async function removeCorrection(item: CorrectionRuleItem): Promise<void> {
+  if (!item.editable || correctionAction.value) return
+  const actionKey = `delete:${item.id}`
+  correctionAction.value = actionKey
+  try {
+    if (!(await confirmAction(`删除这条纠错规则？\n“${item.correct_behavior}”`))) return
+    await deleteCorrectionRule(item.id)
+    correctionRules.value = correctionRules.value.filter((entry) => entry.id !== item.id)
+    ElMessage.success('纠错规则已删除')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '删除失败')
+  } finally {
+    correctionAction.value = ''
+  }
+}
+
 function scrollToNotifyPanel(): void {
   if (route.hash !== '#notify-push') return
   void nextTick(() => {
@@ -90,6 +259,7 @@ watch(() => route.hash, scrollToNotifyPanel)
 
 onMounted(() => {
   void loadMemories()
+  void loadCorrections()
   void loadNotifySettings()
   scrollToNotifyPanel()
 })
@@ -782,6 +952,189 @@ async function clearLocalSettings(): Promise<void> {
           </div>
         </div>
       </section>
+
+      <section class="memory-panel correction-panel">
+        <div class="memory-head">
+          <div>
+            <h2>纠错规则</h2>
+            <p>
+              聊天中指出“刚才错了，应该……”或点击回答下方「纠错」按钮都会沉淀规则；后续按执行节点注入，避免重复犯错。
+            </p>
+          </div>
+          <div class="memory-actions">
+            <el-button
+              size="small"
+              type="primary"
+              :disabled="correctionLoading || correctionSaving || Boolean(correctionAction)"
+              @click="openCreateCorrection"
+            >
+              新增规则
+            </el-button>
+            <el-button
+              size="small"
+              :loading="correctionLoading"
+              :disabled="Boolean(correctionAction)"
+              @click="loadCorrections(true)"
+            >
+              刷新
+            </el-button>
+          </div>
+        </div>
+        <div v-loading="correctionLoading" class="memory-list correction-list">
+          <div v-if="!correctionRules.length" class="memory-empty">
+            暂无纠错规则，聊天中说“刚才错了，应该……”或“以后不要……”会自动记录，也可以点「新增规则」。
+          </div>
+          <div
+            v-for="item in correctionRules"
+            :key="item.id"
+            class="memory-row correction-row"
+            :class="{ 'correction-row-disabled': !item.enabled }"
+          >
+            <div class="memory-body correction-body">
+              <div class="correction-title">
+                <span class="correction-correct">{{ item.correct_behavior }}</span>
+                <el-tag size="small" effect="plain">{{ item.target_node_label }}</el-tag>
+                <el-tag v-if="item.scope === 'global'" size="small" type="warning" effect="plain">
+                  全局
+                </el-tag>
+                <el-tag v-if="!item.enabled" size="small" type="info" effect="plain">已停用</el-tag>
+              </div>
+              <p v-if="item.trigger" class="correction-detail">场景：{{ item.trigger }}</p>
+              <p v-if="item.wrong_behavior" class="correction-detail">避免：{{ item.wrong_behavior }}</p>
+              <p
+                v-if="item.examples && item.examples !== item.trigger"
+                class="correction-detail correction-example"
+              >
+                原话：{{ item.examples }}
+              </p>
+              <span class="correction-meta">
+                {{ item.source === 'manual' ? '手动添加' : '自动沉淀' }} ·
+                {{ item.hit_count > 0 ? `命中 ${item.hit_count} 次` : '尚未命中' }} ·
+                优先级 {{ item.priority }} ·
+                更新于 {{ formatTime(item.updated_at || item.created_at) }}
+              </span>
+            </div>
+            <div class="correction-actions">
+              <template v-if="item.editable">
+                <el-button
+                  text
+                  :loading="correctionAction === 'toggle:' + item.id"
+                  :disabled="Boolean(correctionAction) && correctionAction !== 'toggle:' + item.id"
+                  @click="toggleCorrection(item)"
+                >
+                  {{ item.enabled ? '停用' : '启用' }}
+                </el-button>
+                <el-button
+                  text
+                  :disabled="Boolean(correctionAction)"
+                  @click="openEditCorrection(item)"
+                >
+                  编辑
+                </el-button>
+                <el-button
+                  text
+                  type="danger"
+                  :loading="correctionAction === 'delete:' + item.id"
+                  :disabled="Boolean(correctionAction) && correctionAction !== 'delete:' + item.id"
+                  @click="removeCorrection(item)"
+                >
+                  删除
+                </el-button>
+              </template>
+              <el-tag v-else size="small" type="info" effect="plain">只读</el-tag>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <el-dialog
+        v-model="correctionDialogOpen"
+        :title="editingCorrectionId ? '编辑纠错规则' : '新增纠错规则'"
+        width="min(560px, 92vw)"
+        append-to-body
+        :close-on-click-modal="!correctionSaving"
+      >
+        <el-form label-position="top" class="correction-form" @submit.prevent>
+          <el-form-item label="适用场景 / 触发条件">
+            <el-input
+              v-model="correctionForm.trigger"
+              placeholder="例如：点击「3天」切换时间范围时"
+              maxlength="300"
+              show-word-limit
+              clearable
+            />
+          </el-form-item>
+          <el-form-item label="作用节点">
+            <el-select v-model="correctionForm.target_node" class="correction-select">
+              <el-option
+                v-for="node in correctionNodes"
+                :key="node.value"
+                :label="node.label"
+                :value="node.value"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item
+            v-if="!editingCorrectionId && canManageGlobalCorrection"
+            label="生效范围"
+          >
+            <el-select v-model="correctionForm.scope" class="correction-select">
+              <el-option label="仅自己使用" value="user" />
+              <el-option label="全局生效（所有用户）" value="global" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="优先级（0-100，越高越优先）">
+            <el-input-number
+              v-model="correctionForm.priority"
+              :min="0"
+              :max="100"
+              :step="5"
+              controls-position="right"
+            />
+          </el-form-item>
+          <el-form-item label="错误做法">
+            <el-input
+              v-model="correctionForm.wrong_behavior"
+              type="textarea"
+              :rows="2"
+              placeholder="AI 之前哪里做错了，例如：点击「3天」后仍按 7 天查询"
+              maxlength="500"
+              show-word-limit
+            />
+          </el-form-item>
+          <el-form-item label="正确做法" required>
+            <el-input
+              v-model="correctionForm.correct_behavior"
+              type="textarea"
+              :rows="3"
+              placeholder="以后应该怎么做，例如：点击「3天」时输入框同步改为近 3 天，并按 3 天统计"
+              maxlength="500"
+              show-word-limit
+            />
+          </el-form-item>
+          <el-form-item label="示例原话（可选）">
+            <el-input
+              v-model="correctionForm.examples"
+              type="textarea"
+              :rows="2"
+              placeholder="例如：刚才回答错了，应该看 7 天"
+              maxlength="800"
+              show-word-limit
+            />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button :disabled="correctionSaving" @click="correctionDialogOpen = false">取消</el-button>
+          <el-button
+            type="primary"
+            :loading="correctionSaving"
+            :disabled="Boolean(correctionAction)"
+            @click="saveCorrection"
+          >
+            保存
+          </el-button>
+        </template>
+      </el-dialog>
     </div>
   </div>
 </template>
@@ -865,6 +1218,73 @@ async function clearLocalSettings(): Promise<void> {
   margin-top: 4px;
   color: var(--el-text-color-secondary);
   font-size: 12px;
+}
+
+/* 纠错规则：沿用长期记忆面板样式，补充场景/错误/正确做法层级 */
+.correction-row {
+  align-items: flex-start;
+}
+
+.correction-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.correction-title {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.correction-correct {
+  flex: 1 1 220px;
+  min-width: 0;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.correction-detail {
+  margin: 6px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.correction-example {
+  color: var(--el-text-color-placeholder);
+}
+
+.correction-meta {
+  display: block;
+  margin-top: 6px;
+  color: var(--el-text-color-placeholder);
+  font-size: 12px;
+}
+
+.correction-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.correction-row-disabled .correction-correct {
+  opacity: 0.62;
+}
+
+.correction-select {
+  width: 100%;
+}
+
+.correction-form :deep(.el-form-item) {
+  margin-bottom: 14px;
 }
 
 /* 通知推送：正向配置区块，放在列表上方 */
@@ -956,6 +1376,20 @@ async function clearLocalSettings(): Promise<void> {
 
   .memory-row {
     gap: 10px;
+  }
+
+  .correction-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .correction-actions {
+    justify-content: flex-start;
+    padding-top: 2px;
+  }
+
+  .correction-correct {
+    flex-basis: 100%;
   }
 }
 </style>

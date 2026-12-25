@@ -198,14 +198,4 @@ def test_detect_budget_review_intent():
     # 普通取数问题不误伤
     for question in ("昨天抖音消耗多少", "预算超支的计划消耗", "上月各渠道线索量"):
         action = detect_action(question)
-        assert action is None or action.type not in {"budget_review", "material_health"}, question
-
-
-def test_detect_material_health_intent():
-    """素材健康类问句截进确定性模块（material_lifecycle），不再误入 NL2SQL。"""
-    for question in ("有没有素材该换了", "素材疲劳", "素材健康度", "哪些素材要换新", "素材什么时候该换"):
-        action = detect_action(question)
-        assert action is not None and action.type == "material_health", question
-    for question in ("素材分析", "看下素材视频", "3月创意消耗排行"):
-        action = detect_action(question)
-        assert action is None or action.type not in {"budget_review", "material_health"}, question
+        assert action is None or action.type != "budget_review", question

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import threading
 import uuid
@@ -58,11 +59,39 @@ def ensure_table() -> bool:
                         "title VARCHAR(200) NOT NULL DEFAULT '', "
                         "detail VARCHAR(500) NOT NULL DEFAULT '', "
                         "read_flag TINYINT NOT NULL DEFAULT 0, "
+                        # 跳转与处理动作（M06）：对象类型/对象 ID/前端路由/可用动作 JSON
+                        "entity_type VARCHAR(32) NOT NULL DEFAULT '', "
+                        "entity_id VARCHAR(128) NOT NULL DEFAULT '', "
+                        "route VARCHAR(255) NOT NULL DEFAULT '', "
+                        "actions JSON NULL, "
+                        "snooze_until DATETIME NULL, "
+                        "dismissed TINYINT NOT NULL DEFAULT 0, "
                         "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                         "KEY idx_notice_owner_time (owner_id, created_at), "
                         "KEY idx_notice_owner_read (owner_id, read_flag))"
                     )
                 )
+                # 老库补列：entity_type / entity_id / route / actions / snooze_until / dismissed
+                existing = {
+                    row[0]
+                    for row in conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = DATABASE() AND table_name = :table"
+                        ),
+                        {"table": _TABLE},
+                    ).fetchall()
+                }
+                for column, ddl in (
+                    ("entity_type", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                    ("entity_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+                    ("route", "VARCHAR(255) NOT NULL DEFAULT ''"),
+                    ("actions", "JSON NULL"),
+                    ("snooze_until", "DATETIME NULL"),
+                    ("dismissed", "TINYINT NOT NULL DEFAULT 0"),
+                ):
+                    if column not in existing:
+                        conn.execute(text(f"ALTER TABLE {_TABLE} ADD COLUMN {column} {ddl}"))
             _ensured = True
         except Exception as exc:  # 建表失败不阻断业务
             logger.warning("通知表初始化失败，降级为进程内存：%s", exc)
@@ -80,6 +109,20 @@ def _row(row: Any) -> dict[str, Any]:
         ts = int(created.timestamp() * 1000)
     else:
         ts = int(dt.datetime.now().timestamp() * 1000)
+    raw_actions = mapping.get("actions")
+    if isinstance(raw_actions, str):
+        try:
+            raw_actions = json.loads(raw_actions)
+        except ValueError:
+            raw_actions = None
+    actions = [
+        {
+            "key": str(item.get("key") or ""),
+            "label": str(item.get("label") or ""),
+        }
+        for item in (raw_actions or [])
+        if isinstance(item, dict) and item.get("key")
+    ]
     return {
         "id": str(mapping.get("id") or ""),
         "ts": ts,
@@ -87,7 +130,19 @@ def _row(row: Any) -> dict[str, Any]:
         "title": str(mapping.get("title") or ""),
         "detail": str(mapping.get("detail") or ""),
         "read": bool(mapping.get("read_flag")),
+        "entity_type": str(mapping.get("entity_type") or ""),
+        "entity_id": str(mapping.get("entity_id") or ""),
+        "route": str(mapping.get("route") or ""),
+        "actions": actions,
+        "snooze_until": _iso(mapping.get("snooze_until")),
+        "dismissed": bool(mapping.get("dismissed")),
     }
+
+
+def _iso(value: Any) -> str:
+    if isinstance(value, dt.datetime):
+        return value.isoformat(timespec="seconds")
+    return str(value or "")[:19]
 
 
 def _memory_list(owner_id: str) -> list[dict[str, Any]]:
@@ -104,7 +159,9 @@ def list_notices(owner_id: str, limit: int = _DEFAULT_LIMIT) -> list[dict[str, A
         with _ro_engine().connect() as conn:
             rows = conn.execute(
                 text(
-                    f"SELECT id, kind, title, detail, read_flag, created_at FROM {_TABLE} "
+                    f"SELECT id, kind, title, detail, read_flag, created_at, "
+                    "entity_type, entity_id, route, actions, snooze_until, dismissed "
+                    f"FROM {_TABLE} "
                     "WHERE owner_id = :owner ORDER BY created_at DESC, id DESC LIMIT :limit"
                 ),
                 {"owner": owner_id, "limit": limit},
@@ -113,6 +170,28 @@ def list_notices(owner_id: str, limit: int = _DEFAULT_LIMIT) -> list[dict[str, A
     except Exception as exc:
         logger.warning("通知读取失败，回退进程内存：%s", exc)
         return _memory_list(owner_id)[:limit]
+
+
+# 可用动作：M06 通知支持「立即处理 / 稍后提醒 / 忽略」，由各通知来源按对象类型声明
+DEFAULT_ACTIONS = [
+    {"key": "handle", "label": "立即处理"},
+    {"key": "snooze", "label": "稍后提醒"},
+    {"key": "dismiss", "label": "忽略"},
+]
+
+
+def _clean_actions(actions: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    if not actions:
+        return [dict(item) for item in DEFAULT_ACTIONS]
+    cleaned: list[dict[str, str]] = []
+    for item in actions[:5]:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()[:16]
+        label = str(item.get("label") or "").strip()[:32]
+        if key and label:
+            cleaned.append({"key": key, "label": label})
+    return cleaned or [dict(item) for item in DEFAULT_ACTIONS]
 
 
 def _push(notice: dict[str, Any], owner_id: str) -> None:
@@ -138,8 +217,18 @@ def add_notice(
     detail: str,
     notice_id: str | None = None,
     ts: int | None = None,
+    *,
+    entity_type: str = "",
+    entity_id: str = "",
+    route: str = "",
+    actions: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """写入一条通知；id/ts 可由前端补传，用于迁移历史本地通知。"""
+    """写入一条通知；id/ts 可由前端补传，用于迁移历史本地通知。
+
+    M06 扩展：entity_type / entity_id / route / actions 让点击通知直达对应对象
+    （任务报告 / 简报正文 / 目标等），actions 声明「立即处理 / 稍后提醒 / 忽略」。
+    """
+    clean_actions = _clean_actions(actions)
     notice = {
         "id": (notice_id or uuid.uuid4().hex)[:64],
         "ts": int(ts or int(1000 * dt.datetime.now().timestamp())),
@@ -147,6 +236,12 @@ def add_notice(
         "title": (title or "")[:200],
         "detail": (detail or "")[:500],
         "read": False,
+        "entity_type": str(entity_type or "")[:32],
+        "entity_id": str(entity_id or "")[:128],
+        "route": str(route or "")[:255],
+        "actions": clean_actions,
+        "snooze_until": "",
+        "dismissed": False,
     }
     created_at = dt.datetime.fromtimestamp(notice["ts"] / 1000)
 
@@ -162,8 +257,10 @@ def add_notice(
             # 主键是客户端可传的 id：仅当记录归属同一 owner 时才覆盖，避免越过账号改写他人通知
             conn.execute(
                 text(
-                    f"INSERT INTO {_TABLE} (id, owner_id, kind, title, detail, read_flag, created_at) "
-                    "VALUES (:id, :owner, :kind, :title, :detail, 0, :created_at) "
+                    f"INSERT INTO {_TABLE} (id, owner_id, kind, title, detail, read_flag, created_at, "
+                    "entity_type, entity_id, route, actions) "
+                    "VALUES (:id, :owner, :kind, :title, :detail, 0, :created_at, "
+                    ":entity_type, :entity_id, :route, :actions) "
                     "ON DUPLICATE KEY UPDATE "
                     "title = IF(owner_id = VALUES(owner_id), VALUES(title), title), "
                     "detail = IF(owner_id = VALUES(owner_id), VALUES(detail), detail)"
@@ -175,6 +272,10 @@ def add_notice(
                     "title": notice["title"],
                     "detail": notice["detail"],
                     "created_at": created_at,
+                    "entity_type": notice["entity_type"],
+                    "entity_id": notice["entity_id"],
+                    "route": notice["route"],
+                    "actions": json.dumps(clean_actions, ensure_ascii=False) if clean_actions else None,
                 },
             )
             # 单账号最多保留 MAX_KEEP 条，超出部分按时间淘汰
@@ -255,6 +356,62 @@ def clear_notices(owner_id: str) -> int:
     except Exception as exc:
         logger.warning("通知清空失败：%s", exc)
         return 0
+
+
+def snooze_notice(owner_id: str, notice_id: str, minutes: int = 60) -> dict[str, Any]:
+    """稍后提醒（M06）：把通知标记为未读并设置 snooze_until，到期前不计入未读判断。"""
+    minutes = max(5, min(int(minutes or 60), 7 * 24 * 60))
+    until = dt.datetime.now() + dt.timedelta(minutes=minutes)
+    if not ensure_table():
+        with _memory_lock:
+            for item in _memory.get(owner_id, []):
+                if item["id"] == notice_id:
+                    item["read"] = False
+                    item["snooze_until"] = until.isoformat(timespec="seconds")
+                    return {
+                        "ok": True,
+                        "snooze_until": item["snooze_until"],
+                        "item": item,
+                    }
+        return {"ok": False, "reason": "通知不存在"}
+    try:
+        with _rw_engine().begin() as conn:
+            result = conn.execute(
+                text(
+                    f"UPDATE {_TABLE} SET read_flag = 0, snooze_until = :until "
+                    "WHERE owner_id = :owner AND id = :id"
+                ),
+                {"until": until, "owner": owner_id, "id": notice_id},
+            )
+        return {"ok": bool(result.rowcount), "snooze_until": until.isoformat(timespec="seconds")}
+    except Exception as exc:  # noqa: BLE001 - 更新失败返回失败原因
+        logger.warning("通知稍后提醒设置失败：%s", exc)
+        return {"ok": False, "reason": "稍后提醒设置失败"}
+
+
+def dismiss_notice(owner_id: str, notice_id: str) -> bool:
+    """忽略（M06）：标记 dismissed 并置已读，列表中保留但不再提醒。"""
+    if not ensure_table():
+        with _memory_lock:
+            for item in _memory.get(owner_id, []):
+                if item["id"] == notice_id:
+                    item["read"] = True
+                    item["dismissed"] = True
+                    return True
+        return False
+    try:
+        with _rw_engine().begin() as conn:
+            result = conn.execute(
+                text(
+                    f"UPDATE {_TABLE} SET read_flag = 1, dismissed = 1 "
+                    "WHERE owner_id = :owner AND id = :id"
+                ),
+                {"owner": owner_id, "id": notice_id},
+            )
+        return bool(result.rowcount)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("通知忽略失败：%s", exc)
+        return False
 
 
 def reset_memory() -> None:

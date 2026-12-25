@@ -177,12 +177,18 @@ class Settings(BaseSettings):
     auth_bootstrap_password: str = "admin123456"
     # 是否开放登录页自助注册（注册即普通用户，赠送注册积分）
     auth_register_enabled: bool = True
+    # 强制改密：带 must_change_password 标记（初始弱口令/超管重置）的账号在改密前
+    # 只能访问 /auth/* 与公开路径；false 退回「仅提醒不拦截」的旧行为
+    auth_force_password_change: bool = True
     # 注册赠送积分（0 表示不赠送；1 积分 = 10,000 tokens）
     auth_register_bonus_credits: float = 10.0
     # 注册邀请码：非空时注册必须填写正确邀请码（对外部署建议设置，防止批量注册刷积分）
     auth_register_invite_code: str = ""
     # 同一 IP 每日最多成功注册账号数（0 表示不限制）
     auth_register_daily_limit_per_ip: int = 5
+    # 密码策略：最小长度（至少 6）；开启复杂度后要求同时包含字母与数字
+    auth_password_min_length: int = 6
+    auth_password_require_complexity: bool = False
     # 每轮 AI 对话开工前预扣（冻结）的 token 预算基数：按激活模型权重/思考模式估算单轮预算上限，
     # 结束时按实际用量多退少补；余额不足时按余额截断本轮 LLM max_tokens，杜绝超额白用
     credit_turn_reserve_tokens: int = 20_000
@@ -213,6 +219,27 @@ class Settings(BaseSettings):
     # 密钥（如飞书 App Secret）存 env/headers，随 runtime_settings.json 持久化（已 gitignore）
     mcp_servers: list[dict[str, Any]] = []
 
+    # ---- 语义层 / MCP 数据面（AI 会话 → MCP 网关 → 瘦工具 → 语义层 → 只读数仓）----
+    # Agent 取数通道：mcp（默认，经网关按数据域调用数据库工具）| semantic（语义报表工具）| nl2sql（直连生成 SQL）
+    data_channel: str = "mcp"
+    # 语义层声明文件目录（指标/维度/报表/权限，声明式定义并带版本号）
+    semantic_manifest_dir: str = "config/semantic"
+    # 只读副本地址：数仓查询一律走只读副本；留空回退 mysql_host（最小权限账号 ad_ro，绝不用 root）
+    mysql_ro_host: str = ""
+    mysql_ro_port: int = 0
+    # MCP 网关：鉴权（API Key → 会话/角色）、限流、审计、工具白名单、语义层版本管理
+    mcp_gateway_enabled: bool = True
+    # 每个网关 Key 每分钟最多工具调用次数（0 表示关闭）
+    mcp_gateway_rate_per_min: int = 60
+    # MCP 协议端点允许的 Host 头（逗号分隔，* 放行全部）。网关自身有 Key 鉴权，
+    # 默认放行以免域名/反代部署被 SDK 的 DNS 重绑定防护误拦（421）；收紧则填具体域名
+    mcp_gateway_allowed_hosts: str = "*"
+    # 已停用的内置 MCP 工具名清单（设置页管理；热生效，所有入口统一不可见/不可调用）
+    mcp_disabled_tools: list[str] = []
+    # 网关 Key 清单：[{key, name, role, enabled, created_at}]，role ∈ analyst/viewer/agent
+    # 随 runtime_settings.json 持久化（已 gitignore），经设置令牌的管理接口增删
+    mcp_gateway_keys: list[dict[str, Any]] = []
+
     # 元信息
     embedding_enabled: bool = True
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
@@ -239,6 +266,12 @@ class Settings(BaseSettings):
     memory_max_prompt_chars: int = 900
     # 生产多租户建议设为 true：缺少认证用户标识时拒绝记忆读写
     memory_require_user: bool = False
+
+    # 纠错规则库（用户纠错持久化 → 按节点注入提示词）
+    corrections_enabled: bool = True
+    corrections_top_k: int = 5
+    corrections_max_prompt_chars: int = 900
+    corrections_max_items_per_user: int = 200
     # 按需问题理解：仅引用续问、短句指代、省略追问等场景触发
     understanding_enabled: bool = True
 
@@ -249,6 +282,10 @@ class Settings(BaseSettings):
     knowledge_top_k: int = 2
     # 从成功取数对话中自动沉淀行业知识（KNOWLEDGE_AUTOLEARN=0 可关闭）
     knowledge_autolearn: bool = True
+    # 自动学习生成的技能是否直接启用（False=先落待审核区，管理员在技能页通过后才参与路由）
+    skill_autolearn_auto_enable: bool = False
+    # 被停用的知识条目名（仍保留在库中，仅不参与 select_knowledge 引用）
+    disabled_knowledge: list[str] = []
     # AI 外部学习结果是否直接启用（True=学习完成即参与回答引用；False=先落待审核区人工通过。
     # 外部网页内容不可信，公网/多用户部署建议设 False，防提示注入内容被持久化进提示词）
     knowledge_web_learn_auto_enable: bool = True
@@ -263,6 +300,20 @@ class Settings(BaseSettings):
     oceanengine_access_token: str = ""
     oceanengine_advertiser_id: str = ""
     oceanengine_timeout_sec: int = 30
+    # 哔哩哔哩商业化 MAPI（三连竞价推广）：OAuth 2.0 授权码模式 + 自定义报表 v3
+    bilibili_base_url: str = "https://cm.bilibili.com"
+    bilibili_client_id: str = ""
+    bilibili_client_secret: str = ""
+    bilibili_redirect_uri: str = ""
+    bilibili_access_token: str = ""
+    bilibili_refresh_token: str = ""
+    bilibili_token_expires_at: str = ""
+    bilibili_refresh_expires_at: str = ""
+    bilibili_account_ids: str = ""
+    bilibili_subject_type: str = ""
+    bilibili_subject_id: str = ""
+    bilibili_scope: str = ""
+    bilibili_timeout_sec: int = 30
 
     # 文件夹半自动通道（推式）：后台导出的 CSV 丢进目录即自动入库
     folder_watch_enabled: bool = True
@@ -277,6 +328,8 @@ class Settings(BaseSettings):
     log_dir: str = "logs"
     # trace-*.jsonl 保留天数，超过的启动时清理；0 = 不清理
     log_retention_days: int = 30
+    # 结构化 JSON 日志（生产集中采集建议开启）；默认纯文本
+    log_json: bool = False
 
     # 交付保障
     # 默认只放行本地开发前端；跨域部署时在 .env 里显式列出来源，生产不要写 *
@@ -334,10 +387,16 @@ class Settings(BaseSettings):
     def dsn(self, *, readonly: bool, with_db: bool = True) -> str:
         user = self.mysql_user_ro if readonly else self.mysql_user_rw
         password = self.mysql_password_ro if readonly else self.mysql_password_rw
+        # 数仓查询走只读副本（配置了 mysql_ro_host 时），读写仍走主库
+        if readonly:
+            host = self.mysql_ro_host or self.mysql_host
+            port = self.mysql_ro_port or self.mysql_port
+        else:
+            host, port = self.mysql_host, self.mysql_port
         db = f"/{self.mysql_db}" if with_db else "/"
         return (
             f"mysql+pymysql://{quote_plus(user)}:{quote_plus(password)}"
-            f"@{self.mysql_host}:{self.mysql_port}{db}?charset=utf8mb4"
+            f"@{host}:{port}{db}?charset=utf8mb4"
         )
 
     @property

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onMounted, reactive, ref } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
 
 import {
   Delete,
@@ -14,13 +14,14 @@ import {
   View,
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import type { ImportedTableItem, ScheduledTask, ScheduledTaskPayload } from '@/api/types'
 import { getImportedTables } from '@/api'
 import AsyncState from '@/components/common/AsyncState.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
+import { can } from '@/utils/permissions'
 import { usePreferencesStore } from '@/stores/preferences'
 import { useTasksStore } from '@/stores/tasks'
 
@@ -29,6 +30,7 @@ const chatStore = useChatStore()
 const authStore = useAuthStore()
 const preferences = usePreferencesStore()
 const router = useRouter()
+const route = useRoute()
 /** 任务脚本通道会在服务端执行 Python，仅超级管理员可用（与后端 403 校验保持一致） */
 const canUseScript = computed(() => authStore.isSuperAdmin || !authStore.authEnabled)
 
@@ -45,6 +47,26 @@ const keyword = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 const frequencyFilter = ref<'all' | 'daily' | 'weekdays' | 'weekly'>('all')
 
+/** 管理员能看到全部账号任务：归属账号列 + 筛选让「谁的任务」一目了然（M05） */
+const seesAllTasks = computed(() => can(authStore, 'seeAllTasks'))
+const ownerFilter = ref('all')
+
+/** 归属账号下拉：来自当前任务列表里出现过的账号（按 owner_id 去重） */
+const ownerOptions = computed(() => {
+  const seen = new Map<string, { value: string; label: string }>()
+  for (const task of store.tasks) {
+    const name = (task.owner_name || '').trim()
+    const key = task.owner_id || name || '-'
+    if (!seen.has(key)) seen.set(key, { value: key, label: name || key || '未归属' })
+  }
+  return [...seen.values()]
+})
+
+function ownerLabelOf(task: ScheduledTask): string {
+  const name = (task.owner_name || '').trim()
+  return name || task.owner_id || '本机'
+}
+
 const filteredTasks = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return store.tasks.filter((task) => {
@@ -55,7 +77,11 @@ const filteredTasks = computed(() => {
       (statusFilter.value === 'enabled' ? task.enabled : !task.enabled)
     const matchFrequency =
       frequencyFilter.value === 'all' || task.frequency === frequencyFilter.value
-    return matchKeyword && matchStatus && matchFrequency
+    const matchOwner =
+      !seesAllTasks.value ||
+      ownerFilter.value === 'all' ||
+      (task.owner_id || '') === ownerFilter.value
+    return matchKeyword && matchStatus && matchFrequency && matchOwner
   })
 })
 
@@ -123,6 +149,7 @@ const draft = reactive<ScheduledTaskPayload>({
 const SYNC_SOURCES = [
   { value: 'mock_oceanengine', label: '巨量引擎（模拟契约）' },
   { value: 'oceanengine', label: '巨量引擎（真实 API）' },
+  { value: 'bilibili', label: '哔哩哔哩 MAPI' },
 ]
 
 /** 已导入的表，作为同步任务目标表的候选 */
@@ -239,6 +266,14 @@ function onSyncToggle(checked: boolean | string | number): void {
     ? { source: SYNC_SOURCES[0].value, table_name: '', display_name: '', lookback_days: 7 }
     : null
   if (draft.sync && !syncTables.value.length) void loadSyncTables()
+}
+
+function onSyncSourceChange(source: string | number | boolean): void {
+  if (!draft.sync) return
+  if (source === 'bilibili' && !draft.sync.table_name.trim()) {
+    draft.sync.table_name = 'imp_bilibili'
+    if (!(draft.sync.display_name ?? '').trim()) draft.sync.display_name = '哔哩哔哩投放日报'
+  }
 }
 
 function validateDraft(): string | null {
@@ -397,11 +432,31 @@ function consumeTaskDraft(): boolean {
     const raw = window.sessionStorage.getItem(TASK_DRAFT_KEY)
     if (!raw) return false
     window.sessionStorage.removeItem(TASK_DRAFT_KEY)
-    const draftData = JSON.parse(raw) as { name?: string; question?: string }
+    const draftData = JSON.parse(raw) as {
+      name?: string
+      question?: string
+      frequency?: string
+      time?: string
+      weekday?: number
+    }
     if (draftData.question?.trim()) {
       resetDraft()
       draft.name = (draftData.name ?? '').slice(0, 64) || '定时分析任务'
       draft.question = draftData.question.trim().slice(0, 500)
+      // 自动化内置模板（M06）：带上频率 / 时间 / 星期，建任务时直接沿用
+      if (
+        draftData.frequency === 'daily' ||
+        draftData.frequency === 'weekdays' ||
+        draftData.frequency === 'weekly'
+      ) {
+        draft.frequency = draftData.frequency
+      }
+      if (draftData.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(draftData.time)) {
+        draft.time = draftData.time
+      }
+      if (typeof draftData.weekday === 'number' && draftData.weekday >= 0 && draftData.weekday <= 6) {
+        draft.weekday = draftData.weekday
+      }
       return true
     }
   } catch {
@@ -419,10 +474,21 @@ function notifyFailedTasks(): void {
     : []
   const fresh = failed.filter((task) => !seen.includes(task.id))
   for (const task of fresh) {
+    // M06：点击任务失败通知直达任务报告（TasksView?report=<taskId>）
     chatStore.pushNotice(
       'error',
       `定时任务「${task.name}」运行失败`,
       task.last_error || '执行失败，请查看任务详情',
+      {
+        entityType: 'task',
+        entityId: task.id,
+        route: `/tasks?report=${encodeURIComponent(task.id)}`,
+        actions: [
+          { key: 'handle', label: '查看报告' },
+          { key: 'snooze', label: '稍后提醒' },
+          { key: 'dismiss', label: '忽略' },
+        ],
+      },
     )
   }
   // 仍失败的保留已提醒标记，已恢复成功的不保留（下次再失败会重新提醒）
@@ -433,14 +499,28 @@ function notifyFailedTasks(): void {
   }
 }
 
+/** 从通知跳转：?report=<taskId> 加载完成后打开对应任务报告（M06） */
+async function openNotificationReport(): Promise<void> {
+  const wanted = typeof route.query.report === 'string' ? route.query.report : ''
+  if (!wanted) return
+  if (!store.loaded) await store.load()
+  const task = store.tasks.find((item) => item.id === wanted)
+  if (task) viewTaskConversation(task)
+}
+
 onMounted(() => {
   const hasDraft = consumeTaskDraft()
-  void store.load().then(notifyFailedTasks)
+  void store.load().then(notifyFailedTasks).then(() => openNotificationReport())
   if (hasDraft) {
     editingId.value = ''
     editorVisible.value = true
   }
 })
+
+watch(
+  () => route.query.report,
+  () => void openNotificationReport(),
+)
 
 // 从任务对话脚本化后返回，重新拉取草稿状态
 onActivated(() => {
@@ -482,6 +562,20 @@ onActivated(() => {
         >
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
+        <el-select
+          v-if="seesAllTasks && ownerOptions.length > 1"
+          v-model="ownerFilter"
+          class="list-filter"
+          title="按归属账号筛选任务"
+        >
+          <el-option label="全部账号" value="all" />
+          <el-option
+            v-for="item in ownerOptions"
+            :key="item.value"
+            :label="`账号：${item.label}`"
+            :value="item.value"
+          />
+        </el-select>
         <el-select v-model="statusFilter" class="list-filter">
           <el-option label="全部状态" value="all" />
           <el-option label="启用中" value="enabled" />
@@ -509,8 +603,9 @@ onActivated(() => {
 
       <div class="list-panel">
         <div class="list-panel-scroll">
-          <div class="list-head task-head">
+          <div class="list-head task-head" :class="{ 'task-owner-cols': seesAllTasks }">
             <span>任务</span>
+            <span v-if="seesAllTasks" class="task-owner-col">归属账号</span>
             <span>频率</span>
             <span>状态</span>
             <span>上次运行</span>
@@ -518,7 +613,12 @@ onActivated(() => {
             <span>操作</span>
           </div>
 
-          <div v-for="task in filteredTasks" :key="task.id" class="list-row task-row">
+          <div
+            v-for="task in filteredTasks"
+            :key="task.id"
+            class="list-row task-row"
+            :class="{ 'task-owner-cols': seesAllTasks }"
+          >
             <div class="list-cell task-main">
               <div class="task-name-line">
                 <el-tooltip
@@ -561,6 +661,12 @@ onActivated(() => {
                 </span>
               </div>
               <p class="task-question" :title="task.question">{{ task.question }}</p>
+            </div>
+
+            <div v-if="seesAllTasks" class="list-cell task-owner-cell" data-label="归属账号">
+              <span class="task-owner-name" :title="`任务归属：${ownerLabelOf(task)}`">
+                {{ ownerLabelOf(task) }}
+              </span>
             </div>
 
             <div class="list-cell" data-label="频率">
@@ -753,7 +859,7 @@ onActivated(() => {
         <template v-if="draft.sync">
           <div class="form-grid">
             <el-form-item label="数据源">
-              <el-select v-model="draft.sync.source" class="full-width">
+              <el-select v-model="draft.sync.source" class="full-width" @change="onSyncSourceChange">
                 <el-option
                   v-for="item in SYNC_SOURCES"
                   :key="item.value"

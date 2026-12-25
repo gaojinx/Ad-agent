@@ -24,7 +24,15 @@ from typing import Any, Callable
 from sqlalchemy import text
 
 from app.config import BASE_DIR, get_settings
-from app.core import data_alerts, db, material_lifecycle, metric_alerts, notifier, report_digest, targets
+from app.core import (
+    data_alerts,
+    db,
+    metric_alerts,
+    notifier,
+    report_digest,
+    suggestion_track,
+    targets,
+)
 from app.core.notifier import build_payload
 
 logger = logging.getLogger("ad_agent.scheduler")
@@ -1703,10 +1711,10 @@ def _daily_routines() -> list[tuple[str, Callable[[], Any]]]:
         ("业务指标巡检", metric_alerts.maybe_run_daily),
         # 目标达成风险：周期尾声（月最后 3 天 / 周最后 2 天）仍未达成写通知，同一周期只提醒一次
         ("目标达成风险", targets.maybe_run_daily),
-        # 素材换新提醒：新进入衰退/待换新的创意写管理员通知 + 换新替换回访，同日去重
-        ("素材换新提醒", material_lifecycle.check_declining_daily),
         # 投放简报订阅：到点且当天未发送时生成日报/周报 → 管理员站内通知 + webhook 外发
         ("投放简报", report_digest.maybe_run),
+        # 建议回访（M02）：采纳建议设了 3/7 天回访的，到期自动重算指标并回填前后变化
+        ("建议回访", suggestion_track.maybe_run_daily),
     ]
 
 

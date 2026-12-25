@@ -9,11 +9,13 @@ import {
   getMyCredits,
   login as apiLogin,
   logout as apiLogout,
+  logoutAll as apiLogoutAll,
   promoteSession,
   register as apiRegister,
 } from '@/api/auth'
 import {
   AUTH_EXPIRED_EVENT,
+  MUST_CHANGE_PASSWORD_EVENT,
   getAuthToken,
   setAccountAuthEnabled,
   setAccountSession,
@@ -93,6 +95,8 @@ export const useAuthStore = defineStore('auth', () => {
   const registerBonusCredits = ref(10)
   const registerInviteRequired = ref(false)
   const tokensPerCredit = ref(10_000)
+  const passwordMinLength = ref(6)
+  const passwordRequireComplexity = ref(false)
   /** 本轮部署标识（/auth/config 下发）：仅用于标识部署版本，不再触发新手引导重弹 */
   const deployId = ref('')
 
@@ -129,6 +133,8 @@ export const useAuthStore = defineStore('auth', () => {
       registerBonusCredits.value = Number(config.register_bonus_credits ?? 10)
       registerInviteRequired.value = Boolean(config.register_invite_required)
       tokensPerCredit.value = Number(config.tokens_per_credit ?? 10_000)
+      passwordMinLength.value = Number(config.password_min_length ?? 6) || 6
+      passwordRequireComplexity.value = Boolean(config.password_require_complexity)
       deployId.value = String(config.deploy_id ?? '')
       // 后端关掉账号体系时，把本地登录痕迹清掉，避免旧令牌造成 401 抖动
       if (!config.auth_enabled) {
@@ -260,6 +266,17 @@ export const useAuthStore = defineStore('auth', () => {
     clearSession()
   }
 
+  /** 退出全部设备：让该账号在其他设备/浏览器上的登录态一并失效 */
+  async function logoutAllDevices(): Promise<void> {
+    await clearChatLiveState()
+    try {
+      await apiLogoutAll()
+    } catch {
+      /* 后端不可达时本地登出依旧生效 */
+    }
+    clearSession()
+  }
+
   function clearSession(): void {
     token.value = ''
     sessionActive.value = false
@@ -278,6 +295,16 @@ export const useAuthStore = defineStore('auth', () => {
       sessionValidated.value = false
       user.value = null
     })
+
+    // 强制改密：403 + must_change_password 时不清登录态，直接带到账号安全页改密；
+    // 路由模块动态引入，避免 router → stores/auth → router 的静态循环依赖
+    window.addEventListener(MUST_CHANGE_PASSWORD_EVENT, () => {
+      import('@/router').then(({ default: router }) => {
+        if (router.currentRoute.value.path !== '/settings/account') {
+          void router.push('/settings/account')
+        }
+      })
+    })
   }
 
   return {
@@ -292,6 +319,8 @@ export const useAuthStore = defineStore('auth', () => {
     registerBonusCredits,
     registerInviteRequired,
     tokensPerCredit,
+    passwordMinLength,
+    passwordRequireComplexity,
     deployId,
     loggedIn,
     isAdmin,
@@ -307,6 +336,7 @@ export const useAuthStore = defineStore('auth', () => {
     register,
     refreshMe,
     logout,
+    logoutAllDevices,
     clearSession,
     applyCreditUsage,
     refreshCredits,
