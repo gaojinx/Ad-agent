@@ -816,7 +816,7 @@ def test_attachment_and_mcp_answer_inject_general_answer_rules_and_strip_tables(
         "trace": [],
     }
 
-    captured: dict[str, str] = {}
+    display_prompts: list[str] = []
     calls: list[str] = []
 
     class FakeLLM:
@@ -839,7 +839,7 @@ def test_attachment_and_mcp_answer_inject_general_answer_rules_and_strip_tables(
             return "| 会议室 | 容纳 |\n| --- | --- |\n| 梦想大会议室 | 20 人 |"
 
     def fake_reply(system, user, **kwargs):
-        captured["attachment_user"] = user
+        display_prompts.append(user)
         return "| 会议室 | 容纳 |\n| --- | --- |\n| 梦想大会议室 | 20 人 |"
 
     monkeypatch.setattr(nodes, "llm_client", FakeLLM())
@@ -847,8 +847,8 @@ def test_attachment_and_mcp_answer_inject_general_answer_rules_and_strip_tables(
     attachment = nodes.attachment_answer_node(
         {**state, "attachment_context": "梦想大会议室可容纳 20 人"}
     )
-    assert "纠错规则" in captured["attachment_user"]
-    assert rule["correct_behavior"] in captured["attachment_user"]
+    assert display_prompts and "纠错规则" in display_prompts[0]
+    assert rule["correct_behavior"] in display_prompts[0]
     assert "梦想大会议室" in attachment["report"]
     assert not corrections.has_markdown_table(attachment["report"])
 
@@ -867,9 +867,9 @@ def test_attachment_and_mcp_answer_inject_general_answer_rules_and_strip_tables(
     monkeypatch.setattr(mcp_hub, "call_tool", lambda *a, **k: "梦想大会议室可容纳 20 人")
     monkeypatch.setattr(nodes, "llm_client", FakeLLM())
     mcp_result = nodes.mcp_answer_node(dict(state))
-    answer_prompts = [item for item in calls if "外部工具路由助手" not in item]
-    assert answer_prompts and "纠错规则" in answer_prompts[0]
-    assert rule["correct_behavior"] in answer_prompts[0]
+    mcp_answer_prompts = display_prompts[1:]
+    assert mcp_answer_prompts and "纠错规则" in mcp_answer_prompts[0]
+    assert rule["correct_behavior"] in mcp_answer_prompts[0]
     assert "梦想大会议室" in mcp_result["report"]
     assert not corrections.has_markdown_table(mcp_result["report"])
 
